@@ -183,6 +183,13 @@ std::vector<double> GenerateAr1Source(size_t count, double meanMs, double stdMs,
     return out;
 }
 
+std::vector<double> NormalizeFrametimePattern(std::span<const double> frametimesMs, double meanMs) {
+    std::vector<double> pattern;
+    pattern.reserve(frametimesMs.size());
+    for (double ms : frametimesMs) pattern.push_back(ms / meanMs);
+    return pattern;
+}
+
 WarpResult WarpFrametimeSequence(const std::vector<double>& sourceMs, const WarpOptions& options) {
     WarpResult res;
     res.targetAvgMs = FpsToMs(options.targetAvgFps);
@@ -346,12 +353,8 @@ WarpResult WarpFrametimeSequence(const std::vector<double>& sourceMs, const Warp
     double actualMean = 0.0;
     for (double v : res.warpedMs) actualMean += v;
     actualMean /= static_cast<double>(N);
-    res.alphaPattern.resize(N);
-    if (actualMean > 0.0) {
-        for (size_t i = 0; i < N; ++i) res.alphaPattern[i] = res.warpedMs[i] / actualMean;
-    } else {
-        res.alphaPattern.assign(N, 1.0);
-    }
+    if (actualMean > 0.0) res.alphaPattern = NormalizeFrametimePattern(res.warpedMs, actualMean);
+    else res.alphaPattern.assign(N, 1.0);
     res.ok = true;
     return res;
 }

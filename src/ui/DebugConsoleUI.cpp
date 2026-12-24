@@ -1,4 +1,5 @@
 #include "vrr/ui/DebugConsoleUI.hpp"
+#include "vrr/core/BuiltinCaptureSamples.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_dx12.h>
@@ -274,10 +275,41 @@ void PlotMs(const char* id, std::span<const T> samples, float height, int offset
         {ImGui::GetContentRegionAvail().x, height});
 }
 
+void WaveformSource(WaveformTabState& s, ConsoleActions& actions) {
+    Section("波形来源");
+    const auto& samples = core::kBuiltinCaptureSamples;
+    {
+        ButtonRow row(9.4f, IM_ARRAYSIZE(samples));
+        for (int i = 0; i < IM_ARRAYSIZE(samples); ++i) {
+            if (row.Button(samples[i].label, s.sourceLabel == samples[i].label)) actions.loadBuiltinSample = i;
+        }
+    }
+    if (s.sourceFrames > 0) ImGui::TextWrapped("%s · %zu 帧", s.sourceLabel.c_str(), s.sourceFrames);
+    {
+        ButtonRow row(9.4f, 2);
+        ImGui::BeginDisabled(s.sourceFrames == 0);
+        if (row.Button("原样 1:1 回放", s.rawReplay) && !s.rawReplay) actions.replayModeChanged = true;
+        ImGui::EndDisabled();
+        if (row.Button("保序映射至目标", !s.rawReplay) && s.rawReplay) actions.replayModeChanged = true;
+    }
+    if (s.sourceFrames == 0) Notice("原样回放需先导入采集。");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputTextWithHint("##importPath", "CapFrameX / PresentMon 文件", s.importPath.data(), s.importPath.size());
+    {
+        ButtonRow row(8.0f);
+        ImGui::BeginDisabled(s.importPath.front() == '\0');
+        actions.importCapture = row.Button("导入采集");
+        ImGui::EndDisabled();
+        actions.generateAr = row.Button("生成 AR(1)");
+    }
+    Status(s.status);
+}
+
 void WaveformTab(WaveformTabState& s, ConsoleActions& actions) {
     const auto spacing = ImGui::GetStyle().ItemSpacing;
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing.x, spacing.y * 0.72f});
     ImGui::PushStyleVar(ImGuiStyleVar_SeparatorTextPadding, {0, 3});
+    WaveformSource(s, actions);
     Section("波形预览");
     if (s.profile.empty()) {
         s.previewOffset = 0;
@@ -336,6 +368,8 @@ void WaveformTab(WaveformTabState& s, ConsoleActions& actions) {
         const double ceiling = 0.98 * e.displayHz * s.stats.avgFps / core::MsToFps(s.stats.minMs);
         ImGui::TextWrapped("无撞顶上限 %.1f FPS / 宽尾标准 %.1f FPS", ceiling, e.standardAvgFpsForHz);
     }
+    if (s.rawReplay) Notice("当前为原样 1:1 回放，切换至「保序映射至目标」后可调节目标帧率。");
+    ImGui::BeginDisabled(s.rawReplay);
     const char* const presets[] = {
         "理想恒定 · 300 / 300 / 300 FPS",
         "紧凑抖动 · 240 / 300 / 360 FPS",
@@ -365,25 +399,10 @@ void WaveformTab(WaveformTabState& s, ConsoleActions& actions) {
         }
     }
 
-    Section("波形来源");
-    if (s.sourceFrames > 0) {
-        ImGui::Text("来源 %s · %zu 帧", s.sourceFormat.c_str(), s.sourceFrames);
-    } else {
-        Notice("尚未导入源数据");
-    }
-    Field("CapFrameX / PresentMon 文件");
-    ImGui::InputText("##importPath", s.importPath.data(), s.importPath.size());
-    {
-        ButtonRow row(8.0f);
-        ImGui::BeginDisabled(s.importPath.front() == '\0');
-        actions.importCapture = row.Button("导入采集");
-        ImGui::EndDisabled();
-        actions.generateAr = row.Button("生成 AR(1)");
-        if (actions.importCapture || actions.generateAr) s.previewOffset = 0;
-    }
-    Status(s.status);
+    ImGui::EndDisabled();
 
     if (ImGui::CollapsingHeader("高级波形参数")) {
+        ImGui::BeginDisabled(s.rawReplay);
         Notice("数值输入按 Enter 应用。P1 ≤ 平均 ≤ 1% High。");
         auto& o = s.options;
         const double minFps = core::MsToFps(o.maxFrametimeMs);
@@ -416,11 +435,14 @@ void WaveformTab(WaveformTabState& s, ConsoleActions& actions) {
         edited |= CommitNumber("##seed", "AR(1) 随机种子", o.syntheticSeed, uint32_t{0},
                                (std::numeric_limits<uint32_t>::max)(), "%u");
         actions.profileChanged |= edited;
+        ImGui::EndDisabled();
     }
     if (ImGui::CollapsingHeader("负载与卡顿注入", ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (ImGui::RadioButton("CPU 步调主导", !s.gpuBound)) s.gpuBound = false;
-        if (ImGui::RadioButton("GPU 满载主导", s.gpuBound)) s.gpuBound = true;
-        if (s.gpuBound) Notice("由 GPU 负载控制节拍，旁路 CPU 等待。");
+        if (s.rawReplay) Notice("原样回放使用 CPU 步调，不叠加负载或卡顿。");
+        ImGui::BeginDisabled(s.rawReplay);
+        if (ImGui::RadioButton("CPU 步调主导", s.rawReplay || !s.gpuBound)) s.gpuBound = false;
+        if (ImGui::RadioButton("GPU 满载主导", !s.rawReplay && s.gpuBound)) s.gpuBound = true;
+        if (!s.rawReplay && s.gpuBound) Notice("由 GPU 负载控制节拍，旁路 CPU 等待。");
         ImGui::BeginDisabled(!s.gpuBound);
         DoubleSlider("##gpuTarget", "目标 GPU 负载", s.gpuTargetMs, 0.5, 12.0, "%.2f ms");
         ImGui::EndDisabled();
@@ -438,6 +460,7 @@ void WaveformTab(WaveformTabState& s, ConsoleActions& actions) {
             actions.hitchFrames = 3;
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) ImGui::SetTooltip("连续 3 帧，每帧增加 4 ms。");
+        ImGui::EndDisabled();
     }
     ImGui::PopStyleVar(2);
 }
@@ -641,16 +664,25 @@ void BlindTab(BlindTabState& s, ConsoleActions& actions, std::span<const core::E
             if (row.Button(names[i], s.preset == i)) s.preset = i;
         }
     }
-    if (s.phase == core::BlindPhase::Idle) {
-        const auto& preset = presets[static_cast<size_t>(s.preset)];
+    const bool hasSource = !s.importedSourceName.empty();
+    ImGui::BeginDisabled(!hasSource);
+    ImGui::Checkbox("使用当前已导入波形", &s.useImportedWaveform);
+    ImGui::EndDisabled();
+    if (!hasSource) Notice("未导入外部波形");
+
+    const auto& preset = presets[static_cast<size_t>(s.preset)];
+    const char* load = preset.gpuBound ? "GPU 满载" : "CPU 步调";
+    if (hasSource && s.useImportedWaveform) {
+        ImGui::TextWrapped("来源：%s · %s（%.1f FPS）· %s", s.importedSourceName.c_str(),
+                          s.importedRawReplay ? "原样 1:1" : "保序映射", s.importedAvgFps, load);
+    } else {
         ImGui::TextWrapped("目标 %.1f FPS · %s · %s", preset.targetAvgFps,
-                          kStabilityLabels[static_cast<int>(preset.stability)],
-                          preset.gpuBound ? "GPU 满载" : "CPU 步调");
-        const char* modeA = kSyncLabels[static_cast<int>(preset.modeA)];
-        const char* modeB = kSyncLabels[static_cast<int>(preset.modeB)];
-        if (preset.allowHitch) ImGui::TextWrapped("%s 对照 %s · 卡顿 %.0f ms", modeA, modeB, preset.hitchMs);
-        else ImGui::TextWrapped("%s 对照 %s · 无注入卡顿", modeA, modeB);
+                          kStabilityLabels[static_cast<int>(preset.stability)], load);
     }
+    const char* modeA = kSyncLabels[static_cast<int>(preset.modeA)];
+    const char* modeB = kSyncLabels[static_cast<int>(preset.modeB)];
+    if (preset.allowHitch) ImGui::TextWrapped("%s 对照 %s · 卡顿 %.0f ms", modeA, modeB, preset.hitchMs);
+    else ImGui::TextWrapped("%s 对照 %s · 无注入卡顿", modeA, modeB);
     Notice("含约 20% 对照轮。播放阶段隐藏控制台，每轮结束后作答。");
     actions.startBlind = ImGui::Button("开始正式盲测", {-FLT_MIN, 0});
     Status(s.status);

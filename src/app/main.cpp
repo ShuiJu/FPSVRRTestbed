@@ -357,6 +357,7 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         if (!window.ProcessMessages()) return false;
         frames.Render(i * 0.003, &lab);
     }
+    if (!lab.LoadBuiltinSample(0)) std::fprintf(stderr, "Built-in sample unavailable; capturing the default waveform.\n");
     bool allOk = true;
     for (const auto& shot : shots) {
         scene.SetLightingPreset(shot.preset);

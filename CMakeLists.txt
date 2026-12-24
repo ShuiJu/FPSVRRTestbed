@@ -74,6 +74,7 @@ if(VRR_BUILD_TESTS)
     )
     target_compile_definitions(vrr_tests PRIVATE
         VRR_CS2_SAMPLE_JSON="C:/Users/Admin/Documents/CapFrameX/Captures/CapFrameX-cs2.exe-2026-07-20T155531.json"
+        VRR_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples"
     )
 
     set(VRR_TEST_SUITES
@@ -165,7 +166,17 @@ if(VRR_BUILD_APP AND WIN32)
         src/ui/DebugConsoleUI.cpp
     )
     target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency vrr_imgui)
-    target_compile_definitions(FPSVRRTestbed PRIVATE VRR_REPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/reports")
+    target_compile_definitions(FPSVRRTestbed PRIVATE
+        VRR_REPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/reports"
+        VRR_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples"
+    )
+    if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/samples")
+        add_custom_command(TARGET FPSVRRTestbed POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/samples"
+                    "$<TARGET_FILE_DIR:FPSVRRTestbed>/samples"
+            VERBATIM
+        )
+    endif()
     target_compile_options(FPSVRRTestbed PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
     )

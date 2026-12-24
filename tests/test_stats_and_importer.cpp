@@ -1,13 +1,20 @@
 #include "TestHarness.hpp"
+#include "vrr/core/BuiltinCaptureSamples.hpp"
 #include "vrr/core/CapFrameXImporter.hpp"
 #include "vrr/core/FrametimeStats.hpp"
+#include "vrr/core/LoadModulator.hpp"
+#include "vrr/core/QuantileWarper.hpp"
 #include "vrr/core/Types.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <numeric>
 #include <random>
+#include <string_view>
+#include <utility>
 
 using namespace vrr::core;
 
@@ -166,6 +173,98 @@ VRR_TEST(stats_and_importer, capframex_real_file) {
     VRR_CHECK(r.data.presentMode.size() == 2346);
     VRR_CHECK(r.data.presentMode[0] == "Hardware: Independent Flip");
     VRR_CHECK(r.data.dropped.size() == 2346);
+}
+
+VRR_TEST(stats_and_importer, builtin_cs2_100fps_samples) {
+    const std::filesystem::path samples(u8"" VRR_SAMPLES_DIR);
+    for (const auto& sample : kBuiltinCaptureSamples) {
+        if (!std::filesystem::exists(samples / sample.filename)) {
+            VRR_SKIP(std::string("built-in sample not found: ") + sample.filename);
+        }
+    }
+
+    double reflexStdDevMs = 0.0;
+    for (const auto& sample : kBuiltinCaptureSamples) {
+        const auto path = samples / sample.filename;
+        {
+            std::ifstream input(path, std::ios::binary);
+            char bom[3]{};
+            VRR_CHECK(static_cast<bool>(input.read(bom, sizeof(bom))));
+            VRR_CHECK(std::string_view(bom, sizeof(bom)) == "\xEF\xBB\xBF");
+        }
+        const auto utf8 = path.u8string();
+        const auto imported = ImportCaptureFile(std::string(utf8.begin(), utf8.end()));
+        VRR_CHECK(imported.ok);
+        if (!imported.ok) return;
+
+        const auto& data = imported.data;
+        const auto& frames = data.msBetweenPresents;
+        const auto s = ComputeFrametimeStats(frames);
+        VRR_CHECK(frames.size() == 301);
+        if (frames.size() != 301) return;
+        VRR_CHECK(s.avgFps >= 99.0 && s.avgFps <= 101.0);
+        VRR_CHECK(s.low1P1Fps > 0.0 && s.low1AverageFps > 0.0 && s.low1IntegralFps > 0.0);
+        VRR_CHECK(data.presentMode.size() == frames.size());
+        VRR_CHECK(std::all_of(data.presentMode.begin(), data.presentMode.end(), [](const auto& mode) {
+            return mode == "Hardware Composed: Independent Flip";
+        }));
+        const auto finite = [](double value) { return std::isfinite(value); };
+        VRR_CHECK(data.animationError.size() == frames.size());
+        VRR_CHECK(data.pcLatency.size() == frames.size());
+        VRR_CHECK(std::all_of(data.animationError.begin(), data.animationError.end(), finite));
+        VRR_CHECK(std::all_of(data.pcLatency.begin(), data.pcLatency.end(), finite));
+        if (&sample == kBuiltinCaptureSamples) reflexStdDevMs = s.stdDevMs;
+        else VRR_CHECK(reflexStdDevMs > s.stdDevMs);
+
+        auto alpha = NormalizeFrametimePattern(frames, s.avgMs);
+        VRR_CHECK(alpha.size() == frames.size());
+        const double alphaError = std::abs(std::accumulate(alpha.begin(), alpha.end(), 0.0) / alpha.size() - 1.0);
+        VRR_CHECK(alphaError < 1e-12);
+        LoadModulator playback;
+        LoadModulatorConfig config;
+        config.baseFps = s.avgFps;
+        playback.Configure(config);
+        playback.SetAlphaPattern(std::move(alpha));
+        for (int pass = 0; pass < 2; ++pass) {
+            playback.Reset(); // A / B / X starts from the same first frame, regardless of preceding playback.
+            for (double interval : frames) VRR_CHECK_NEAR(playback.NextTargetFrametimeMs(0, 0, 0), interval, 1e-12);
+            VRR_CHECK_NEAR(playback.NextTargetFrametimeMs(0, 0, 0), frames.front(), 1e-12);
+        }
+
+        const double totalAbsAe = std::accumulate(data.animationError.begin(), data.animationError.end(), 0.0,
+            [](double sum, double value) { return sum + std::abs(value); });
+        if (data.pcLatency.empty()) return; // the size assertion above already failed
+        const double pcLatency = std::accumulate(data.pcLatency.begin(), data.pcLatency.end(), 0.0) / data.pcLatency.size();
+        std::printf("  %s: %zu frames; mean=%.4f ms / %.3f FPS, P1=%.2f, low1-avg=%.2f, low1-integral=%.2f, "
+                    "High=%.2f, sd=%.4f ms, Total|AE|=%.2f ms, PcLatency=%.2f ms, alpha mean error=%.3g\n",
+                    sample.label, s.count, s.avgMs, s.avgFps, s.low1P1Fps, s.low1AverageFps, s.low1IntegralFps,
+                    s.high1Fps, s.stdDevMs, totalAbsAe, pcLatency, alphaError);
+
+        if (&sample != &kBuiltinCaptureSamples[1]) continue;
+        std::vector<size_t> bySourceRank(frames.size());
+        std::iota(bySourceRank.begin(), bySourceRank.end(), size_t{0});
+        std::sort(bySourceRank.begin(), bySourceRank.end(), [&](size_t a, size_t b) { return frames[a] < frames[b]; });
+        for (const auto preset : {StabilityPreset::TightJitter, StabilityPreset::WideTail}) {
+            const auto target = StabilityProfile::FromPreset(preset);
+            WarpOptions opts;
+            opts.targetLow1Fps = target.low1Fps;
+            opts.targetAvgFps = target.targetAvgFps;
+            opts.targetHigh1Fps = target.high1Fps;
+            const auto mapped = WarpFrametimeSequence(frames, opts);
+            VRR_CHECK(mapped.ok && mapped.warpedMs.size() == frames.size());
+            if (!mapped.ok || mapped.warpedMs.size() != frames.size()) return;
+            VRR_CHECK(std::all_of(mapped.warpedMs.begin(), mapped.warpedMs.end(), finite));
+            VRR_CHECK(std::all_of(mapped.alphaPattern.begin(), mapped.alphaPattern.end(), finite));
+            VRR_CHECK(std::is_sorted(bySourceRank.begin(), bySourceRank.end(),
+                [&](size_t a, size_t b) { return mapped.warpedMs[a] < mapped.warpedMs[b]; }));
+            const auto m = ComputeFrametimeStats(mapped.warpedMs);
+            const double errorRatio = std::abs(m.avgFps / opts.targetAvgFps - 1.0);
+            VRR_CHECK(errorRatio < 0.01);
+            std::printf("  %s -> %.0f/%.0f/%.0f: mean=%.3f FPS, P1=%.2f, High=%.2f, mean error=%.4f%%\n",
+                        sample.label, opts.targetLow1Fps, opts.targetAvgFps, opts.targetHigh1Fps,
+                        m.avgFps, m.low1P1Fps, m.high1Fps, errorRatio * 100.0);
+        }
+    }
 }
 
 VRR_TEST(stats_and_importer, presentmon_csv_v1_v2) {

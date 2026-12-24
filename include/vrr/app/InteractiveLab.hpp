@@ -20,6 +20,7 @@ public:
     bool Initialize(std::string* outError);
     void StartInteraction(bool gpuCalibrationReady, double initialGpuMs);
     void SelectScreenshot(std::optional<ui::ConsoleTab> tab, bool playback = false);
+    bool LoadBuiltinSample(size_t index);
     void Pace();
     void PrepareFrame(double timeSec, const RawInputSnapshot& input);
     void RenderConsole();
@@ -53,7 +54,11 @@ private:
         int hitchFrames = 0;
     };
 
-    void UpdateProfile(bool useSource);
+    bool UpdateProfile(bool rawReplay, std::optional<std::vector<double>> replacement = std::nullopt,
+                       std::string sourceLabel = {});
+    void RefreshProfile();
+    bool ImportWaveform(const std::string& path, std::string sourceLabel, bool rawReplay);
+    bool ConfigureBlindWaveform(const core::ExperimentPreset& preset);
     void ApplyScale(int hz);
     void ApplyActions(ui::ConsoleActions actions, double timeSec);
     void UpdateStimulus(double timeSec);

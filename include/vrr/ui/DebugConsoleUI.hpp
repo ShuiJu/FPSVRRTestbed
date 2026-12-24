@@ -29,8 +29,9 @@ struct WaveformTabState {
     std::span<const float> liveMs;
     int liveOffset = 0;
     int previewOffset = 0;
-    std::array<char, 1024> importPath = {R"(C:\Users\Admin\Documents\CapFrameX\Captures\CapFrameX-cs2.exe-2026-07-20T155531.json)"};
-    std::string sourceFormat;
+    std::array<char, 1024> importPath{};
+    bool rawReplay = false;
+    std::string sourceLabel;
     size_t sourceFrames = 0;
     std::optional<double> psdR;
     std::string status;
@@ -87,6 +88,10 @@ struct BlindTabState {
     std::optional<core::BlindAnalysisSummary> result;
     std::optional<core::LinearRegressionResult> regression;
     std::string status;
+    bool useImportedWaveform = false;
+    std::string importedSourceName;
+    double importedAvgFps = 0.0;
+    bool importedRawReplay = false;
 };
 
 struct ConsoleState {
@@ -100,6 +105,8 @@ struct ConsoleState {
 struct ConsoleActions {
     bool profileChanged = false;
     bool importCapture = false;
+    int loadBuiltinSample = -1;
+    bool replayModeChanged = false;
     bool generateAr = false;
     int scaleForHz = 0;
     double hitchMs = 0.0;

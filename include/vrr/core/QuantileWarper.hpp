@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,9 @@ struct WarpResult {
 
 // AR(1) noise source: x_t = mean + rho * (x_{t-1} - mean) + eps_t.
 std::vector<double> GenerateAr1Source(size_t count, double meanMs, double stdMs, double rho, uint32_t seed);
+
+// Normalize positive frame intervals by their mean for use with LoadModulator.
+std::vector<double> NormalizeFrametimePattern(std::span<const double> frametimesMs, double meanMs);
 
 // Order-preserving asymmetric piecewise power quantile mapping.
 WarpResult WarpFrametimeSequence(const std::vector<double>& sourceMs, const WarpOptions& options);

@@ -1,4 +1,5 @@
 #include "vrr/app/InteractiveLab.hpp"
+#include "vrr/core/BuiltinCaptureSamples.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +22,46 @@ constexpr size_t kSyntheticFrames = 4096;
 std::string PathUtf8(const std::filesystem::path& path) {
     const auto text = path.u8string();
     return {text.begin(), text.end()};
+}
+
+std::filesystem::path ResolveSamplePath(const char* filename) {
+    const auto probe = [filename](const std::filesystem::path& dir) -> std::filesystem::path {
+        auto candidate = dir / "samples" / filename;
+        std::error_code ec;
+        return std::filesystem::is_regular_file(candidate, ec) ? candidate : std::filesystem::path{};
+    };
+    std::wstring module(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+        if (length == 0) break;
+        if (length == module.size()) {
+            module.resize(module.size() * 2);
+            continue;
+        }
+        module.resize(length);
+        auto dir = std::filesystem::path(module).parent_path();
+        for (int level = 0; level < 3; ++level) {
+            if (auto result = probe(dir); !result.empty()) return result;
+            if (dir == dir.root_path()) break;
+            dir = dir.parent_path();
+        }
+        break;
+    }
+    std::error_code ec;
+    const auto cwd = std::filesystem::current_path(ec);
+    if (!ec) {
+        if (auto result = probe(cwd); !result.empty()) return result;
+    }
+    auto bundled = std::filesystem::path(u8"" VRR_SAMPLES_DIR) / filename;
+    return std::filesystem::is_regular_file(bundled, ec) ? bundled : std::filesystem::path{};
+}
+
+void ScaleWarpOptions(WarpOptions& options, double fpsScale) {
+    options.targetLow1Fps *= fpsScale;
+    options.targetAvgFps *= fpsScale;
+    options.targetHigh1Fps *= fpsScale;
+    options.minFrametimeMs /= fpsScale;
+    options.maxFrametimeMs /= fpsScale;
 }
 
 WarpOptions PresetOptions(StabilityPreset preset, double avgFps) {
@@ -66,8 +107,9 @@ bool InteractiveLab::Initialize(std::string* outError) {
     state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
     state_.latency.cap = latency::ComputeReflexAutoCap(ctx_.GetAdapterInfo().refreshHz);
     state_.latency.telemetry = backend_.PollTelemetry();
-    UpdateProfile(false);
-    return true;
+    if (UpdateProfile(false)) return true;
+    if (outError) *outError = state_.wave.status;
+    return false;
 }
 
 void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGpuMs) {
@@ -84,6 +126,7 @@ void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGp
 void InteractiveLab::SelectScreenshot(std::optional<ui::ConsoleTab> tab, bool playback) {
     visible_ = tab.has_value();
     if (tab) console_.SelectTab(*tab);
+    if (tab == ui::ConsoleTab::Blind) state_.blind.useImportedWaveform = !wave_.source.empty();
     console_.SkipFrame();
     ui::ConsoleActions actions;
     actions.playScore = playback;
@@ -91,28 +134,81 @@ void InteractiveLab::SelectScreenshot(std::optional<ui::ConsoleTab> tab, bool pl
     motion_.Apply(state_, actions, 0.0);
 }
 
-void InteractiveLab::UpdateProfile(bool useSource) {
-    auto& tab = state_.wave;
-    const bool imported = useSource && !wave_.source.empty();
-    auto result = imported ? WarpFrametimeSequence(wave_.source, tab.options)
-                           : GenerateWarpedProfile(kSyntheticFrames, tab.options);
-    if (!result.ok) {
-        tab.status = "无法生成波形：请确认帧率为正，且 1% Low ≤ 平均值 ≤ 1% High。\n" + result.error;
-        return;
+bool InteractiveLab::LoadBuiltinSample(size_t index) {
+    const auto& sample = kBuiltinCaptureSamples[index];
+    const auto path = ResolveSamplePath(sample.filename);
+    if (path.empty()) {
+        state_.wave.status = std::string("找不到内置采集：") + sample.label;
+        return false;
     }
-    tab.status.clear();
-    tab.stats = ComputeFrametimeStats(result.warpedMs);
-    tab.envelope = CheckRefreshEnvelope(tab.stats.avgFps, tab.stats.high1Fps, ctx_.GetAdapterInfo().refreshHz);
-    tab.envelope.estimatedCapHitRatio = EstimateCapHitRatio(result.warpedMs, tab.envelope.displayHz);
-    tab.envelope.willCapHit = tab.envelope.willCapHit || tab.envelope.estimatedCapHitRatio > 0.0;
-    tab.psdR = imported && result.warpedMs.size() > 2
-        ? std::optional(ComputePsdCorrelation(result.detrendedSourceMs, result.warpedMs)) : std::nullopt;
-    tab.sourceFrames = imported ? wave_.source.size() : 0;
-    if (!imported) tab.sourceFormat.clear();
+    const auto utf8 = PathUtf8(path);
+    auto& field = state_.wave.importPath;
+    if (utf8.size() >= field.size()) {
+        state_.wave.status = "采集路径过长，请移至较短的路径。";
+        return false;
+    }
+    *std::copy(utf8.begin(), utf8.end(), field.begin()) = '\0';
+    return ImportWaveform(utf8, sample.label, true);
+}
+
+bool InteractiveLab::ImportWaveform(const std::string& path, std::string sourceLabel, bool rawReplay) {
+    auto imported = ImportCaptureFile(path);
+    if (!imported.ok) {
+        state_.wave.status = "未能导入帧时间：" + imported.error;
+        return false;
+    }
+    return UpdateProfile(rawReplay, std::move(imported.data.msBetweenPresents), std::move(sourceLabel));
+}
+
+bool InteractiveLab::UpdateProfile(bool rawReplay, std::optional<std::vector<double>> replacement,
+                                   std::string sourceLabel) {
+    auto& tab = state_.wave;
+    const auto& source = replacement ? *replacement : wave_.source;
+    const bool imported = !source.empty();
+    rawReplay = rawReplay && imported;
+    if (rawReplay) {
+        tab.psdR = 1.0;
+        wave_.profile.clear();
+    } else {
+        auto result = imported ? WarpFrametimeSequence(source, tab.options)
+                               : GenerateWarpedProfile(kSyntheticFrames, tab.options);
+        if (!result.ok) {
+            tab.status = "无法生成波形：请检查目标帧率是否满足 P1 ≤ 平均值 ≤ 1% High。";
+            return false;
+        }
+        tab.psdR = imported && result.warpedMs.size() > 2
+            ? std::optional(ComputePsdCorrelation(result.detrendedSourceMs, result.warpedMs)) : std::nullopt;
+        wave_.profile = std::move(result.warpedMs);
+    }
+    if (replacement) {
+        wave_.source = std::move(*replacement);
+        tab.sourceLabel = std::move(sourceLabel);
+    }
+    tab.rawReplay = rawReplay;
     tab.previewOffset = 0;
-    wave_.profile = std::move(result.warpedMs);
-    tab.profile = wave_.profile;
+    RefreshProfile();
+    return true;
+}
+
+void InteractiveLab::RefreshProfile() {
+    auto& tab = state_.wave;
+    const auto& profile = tab.rawReplay ? wave_.source : wave_.profile;
+    tab.profile = profile;
+    tab.stats = ComputeFrametimeStats(profile);
+    tab.envelope = CheckRefreshEnvelope(tab.stats.avgFps, tab.stats.high1Fps, ctx_.GetAdapterInfo().refreshHz);
+    tab.envelope.estimatedCapHitRatio = EstimateCapHitRatio(profile, tab.envelope.displayHz);
+    tab.envelope.willCapHit |= tab.envelope.estimatedCapHitRatio > 0.0;
+    tab.sourceFrames = wave_.source.size();
+    tab.status.clear();
     wave_.profileIndex = 0;
+    refreshRemainder_ = 0.0;
+    pacer_.Reset();
+
+    auto& blind = state_.blind;
+    if (wave_.source.empty()) blind.useImportedWaveform = false;
+    blind.importedSourceName = tab.sourceLabel;
+    blind.importedAvgFps = wave_.source.empty() ? 0.0 : tab.stats.avgFps;
+    blind.importedRawReplay = tab.rawReplay;
 }
 
 void InteractiveLab::ApplyScale(int hz) {
@@ -121,21 +217,18 @@ void InteractiveLab::ApplyScale(int hz) {
     const auto envelope = CheckRefreshEnvelope(settings.targetAvgFps, settings.targetHigh1Fps, hz);
     const double displayHz = ctx_.GetAdapterInfo().refreshHz;
     const double ceiling = 0.98 * std::min(static_cast<double>(hz), displayHz);
-    if (wave_.profile.empty() || ceiling <= 0.0) return;
+    if (tab.rawReplay || wave_.profile.empty() || ceiling <= 0.0) return;
     // Uniform scaling preserves the captured pattern (including PSD and alpha) and protects even its fastest frame.
     const double scale = std::min(envelope.standardAvgFpsForHz / tab.stats.avgFps,
                                   ceiling / MsToFps(tab.stats.minMs));
     settings.targetLow1Fps = tab.stats.low1P1Fps * scale;
     settings.targetHigh1Fps = tab.stats.high1Fps * scale;
     settings.targetAvgFps = tab.stats.avgFps * scale;
+    settings.minFrametimeMs /= scale;
+    settings.maxFrametimeMs /= scale;
     tab.preset = StabilityPreset::Custom;
     for (double& ms : wave_.profile) ms /= scale;
-    tab.stats = ComputeFrametimeStats(wave_.profile);
-    tab.envelope = CheckRefreshEnvelope(tab.stats.avgFps, tab.stats.high1Fps, displayHz);
-    tab.envelope.estimatedCapHitRatio = EstimateCapHitRatio(wave_.profile, displayHz);
-    tab.envelope.willCapHit = tab.envelope.willCapHit || tab.envelope.estimatedCapHitRatio > 0.0;
-    tab.status.clear();
-    wave_.profileIndex = 0;
+    RefreshProfile();
 }
 
 void InteractiveLab::RecordFrameInterval() {
@@ -154,25 +247,24 @@ void InteractiveLab::RecordFrameInterval() {
 
 void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
     auto& tab = state_.wave;
-    if (actions.importCapture) {
-        auto imported = ImportCaptureFile(tab.importPath.data());
-        if (imported.ok && !imported.data.msBetweenPresents.empty()) {
-            wave_.source = std::move(imported.data.msBetweenPresents);
-            tab.sourceFormat = std::move(imported.data.sourceFormat);
-            UpdateProfile(true);
-        } else {
-            tab.status = "未能导入帧时间：" + imported.error;
-        }
+    if (actions.loadBuiltinSample >= 0) {
+        LoadBuiltinSample(static_cast<size_t>(actions.loadBuiltinSample));
+    } else if (actions.importCapture) {
+        const std::string path = tab.importPath.data();
+        const std::filesystem::path file(std::u8string(path.begin(), path.end()));
+        ImportWaveform(path, PathUtf8(file.filename()), tab.rawReplay);
     } else if (actions.generateAr) {
-        wave_.source.clear();
         ++tab.options.syntheticSeed;
-        UpdateProfile(false);
+        if (UpdateProfile(false, std::vector<double>{})) wave_.hitchFrames = 0;
+    } else if (actions.replayModeChanged && !wave_.source.empty()) {
+        UpdateProfile(!tab.rawReplay);
     } else if (actions.scaleForHz > 0) {
         ApplyScale(actions.scaleForHz);
-    } else if (actions.profileChanged) {
-        UpdateProfile(!wave_.source.empty());
+    } else if (actions.profileChanged && !tab.rawReplay) {
+        UpdateProfile(false);
     }
-    if (actions.hitchFrames > 0 && actions.hitchMs > 0.0) {
+    if (tab.rawReplay) wave_.hitchFrames = 0;
+    else if (actions.hitchFrames > 0 && actions.hitchMs > 0.0) {
         wave_.hitchMs = actions.hitchMs;
         wave_.hitchFrames = actions.hitchFrames;
     }
@@ -185,10 +277,53 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
     }
     motion_.Apply(state_, actions, timeSec);
     if (actions.startBlind && motion_.ActivePreset()) {
-        const auto& preset = *motion_.ActivePreset();
-        LoadModulatorConfig config;
-        config.bottleneck = preset.gpuBound ? BottleneckMode::GpuBound : BottleneckMode::CpuPaced;
-        if (preset.allowHitch) config.hitches.push_back({HitchTriggerType::Timestamp, 0.8, 0.0, preset.hitchMs});
+        if (ConfigureBlindWaveform(*motion_.ActivePreset())) {
+            scene_.SetLightingPreset(render::LightingPreset::BrightNeutral);
+        } else {
+            ui::ConsoleActions cancel;
+            cancel.abortBlind = true;
+            motion_.Apply(state_, cancel, timeSec);
+            state_.blind.status = "无法生成盲测波形，请检查当前映射目标。";
+        }
+    }
+    requestFlash_ = actions.flash;
+}
+
+bool InteractiveLab::ConfigureBlindWaveform(const ExperimentPreset& preset) {
+    LoadModulatorConfig config;
+    config.bottleneck = preset.gpuBound ? BottleneckMode::GpuBound : BottleneckMode::CpuPaced;
+    if (preset.allowHitch) config.hitches.push_back({HitchTriggerType::Timestamp, 0.8, 0.0, preset.hitchMs});
+    std::vector<double> alpha;
+    if (state_.blind.useImportedWaveform && !wave_.source.empty()) {
+        const auto extendBounds = [&](const FrametimeSummary& stats) {
+            config.minFrametimeMs = std::min(config.minFrametimeMs, stats.minMs);
+            config.maxFrametimeMs = std::max(config.maxFrametimeMs,
+                                             stats.maxMs + (preset.allowHitch ? preset.hitchMs : 0.0));
+        };
+        if (state_.wave.rawReplay) {
+            const auto& stats = state_.wave.stats;
+            config.baseFps = stats.avgFps;
+            alpha = NormalizeFrametimePattern(wave_.source, stats.avgMs);
+            extendBounds(stats);
+        } else {
+            auto options = state_.wave.options;
+            auto profile = WarpFrametimeSequence(wave_.source, options);
+            if (!profile.ok) return false;
+            auto stats = ComputeFrametimeStats(profile.warpedMs);
+            if (!preset.intentionalCapHit) {
+                const auto envelope = CheckRefreshEnvelope(stats.avgFps, MsToFps(stats.minMs), preset.displayHz);
+                if (envelope.willCapHit) {
+                    ScaleWarpOptions(options, envelope.recommendedScale);
+                    profile = WarpFrametimeSequence(wave_.source, options);
+                    if (!profile.ok) return false;
+                    stats = ComputeFrametimeStats(profile.warpedMs);
+                }
+            }
+            config.baseFps = stats.avgFps;
+            alpha = std::move(profile.alphaPattern);
+            extendBounds(stats);
+        }
+    } else {
         auto options = PresetOptions(preset.stability, preset.targetAvgFps);
         if (!preset.intentionalCapHit) {
             const auto envelope = CheckRefreshEnvelope(options.targetAvgFps, options.targetHigh1Fps, preset.displayHz);
@@ -197,12 +332,13 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
             options.targetLow1Fps *= envelope.recommendedScale;
         }
         config.baseFps = options.targetAvgFps;
-        wave_.blindModulator.Configure(config);
         auto profile = GenerateWarpedProfile(kSyntheticFrames, options);
-        wave_.blindModulator.SetAlphaPattern(std::move(profile.alphaPattern));
-        scene_.SetLightingPreset(render::LightingPreset::BrightNeutral);
+        if (!profile.ok) return false;
+        alpha = std::move(profile.alphaPattern);
     }
-    requestFlash_ = actions.flash;
+    wave_.blindModulator.Configure(config);
+    wave_.blindModulator.SetAlphaPattern(std::move(alpha));
+    return true;
 }
 
 void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input) {
@@ -297,7 +433,8 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
     }
 
     const double refreshMs = FpsToMs(ctx_.GetAdapterInfo().refreshHz);
-    const bool gpu = !black && calibratedGpu_ && (preset ? preset->gpuBound : state_.wave.gpuBound);
+    const bool rawReplay = !preset && state_.wave.rawReplay;
+    const bool gpu = !black && calibratedGpu_ && (preset ? preset->gpuBound : (!rawReplay && state_.wave.gpuBound));
     if (black) {
         load_.SetEnabled(false);
         nextIntervalMs_ = refreshMs;
@@ -314,12 +451,14 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
         }
         interval = wave_.blindModulator.NextTargetFrametimeMs(pose.yawDeg, pose.pitchDeg, SceneTime(timeSec));
     } else {
-        const double yaw = std::remainder(pose.yawDeg - 42.5, 360.0);
-        const double weight = std::exp(-(yaw * yaw) / (2.0 * 15.0 * 15.0));
-        const double multiplier = tab.yawSector ? 1.0 / (1.0 - tab.fpsDropRatio * weight) : 1.0;
-        interval = wave_.profile[wave_.profileIndex] * multiplier;
-        if (++wave_.profileIndex == wave_.profile.size()) wave_.profileIndex = 0;
-        if (wave_.hitchFrames > 0) {
+        interval = tab.profile[wave_.profileIndex];
+        if (++wave_.profileIndex == tab.profile.size()) wave_.profileIndex = 0;
+        if (!rawReplay && tab.yawSector) {
+            const double yaw = std::remainder(pose.yawDeg - 42.5, 360.0);
+            const double weight = std::exp(-(yaw * yaw) / (2.0 * 15.0 * 15.0));
+            interval /= 1.0 - tab.fpsDropRatio * weight;
+        }
+        if (!rawReplay && wave_.hitchFrames > 0) {
             interval += wave_.hitchMs;
             --wave_.hitchFrames;
         }
@@ -337,7 +476,7 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
         nextIntervalMs_ = 0.0;
         return;
     }
-    if (sync == SyncMode::Fixed_VSyncOn && refreshMs > 0.0) {
+    if (!rawReplay && sync == SyncMode::Fixed_VSyncOn && refreshMs > 0.0) {
         // Model a fixed refresh lattice while preserving the long-term average within one refresh.
         const double ticks = std::max(1.0, interval / refreshMs) + refreshRemainder_;
         const double steps = std::round(ticks);
