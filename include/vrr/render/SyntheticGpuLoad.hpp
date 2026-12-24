@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "vrr/render/Dx12Context.hpp"
@@ -30,8 +31,9 @@ public:
     bool Initialize(Dx12Context& ctx, std::string* outError = nullptr);
     void Shutdown();
 
-    // Calibrates iterations vs measured GPU dispatch time (OLS fit + trim).
-    bool Calibrate(Dx12Context& ctx, double targetMs = 4.0, std::string* outError = nullptr);
+    // Fits the dispatch cost in isolation, then trims against GPU timestamps from the real frame pipeline.
+    bool Calibrate(Dx12Context& ctx, double targetMs, const std::function<double()>& measureFrameMs,
+                   std::string* outError = nullptr);
 
     void SetTargetGpuMs(double ms);
     double GetTargetGpuMs() const { return targetMs_; }

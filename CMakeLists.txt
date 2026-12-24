@@ -7,9 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(VRR_BUILD_TESTS "Build vrr_tests unit test suite" ON)
 option(VRR_BUILD_APP "Build DX12 FPSVRRTestbed executable" ON)
-# Reserved for later milestones (intentionally OFF / not wired to missing sources yet):
-# option(VRR_ENABLE_REFLEX   "M3 NVIDIA Reflex via Streamline / NVAPI" OFF)
-# option(VRR_ENABLE_ANTILAG2 "M3 AMD Anti-Lag 2 via ffx_antilag2_dx12.h" OFF)
+option(VRR_ENABLE_REFLEX "Enable NVIDIA Reflex via official NVAPI" ON)
+option(VRR_ENABLE_ANTILAG2 "Enable AMD Anti-Lag 2 header-only DX12 SDK" ON)
 
 include(cmake/Dependencies.cmake)
 
@@ -28,7 +27,7 @@ target_include_directories(vrr_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(vrr_core PUBLIC nlohmann_json::nlohmann_json)
 
 if(WIN32)
-    target_link_libraries(vrr_core PUBLIC winmm)
+    target_link_libraries(vrr_core PUBLIC winmm PRIVATE advapi32)
 endif()
 
 target_compile_options(vrr_core PUBLIC
@@ -37,6 +36,24 @@ target_compile_options(vrr_core PUBLIC
 target_compile_definitions(vrr_core PUBLIC
     $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE>
 )
+
+add_library(vrr_latency STATIC
+    src/latency/ILowLatencyBackend.cpp
+    src/latency/NvidiaReflexBackend.cpp
+    src/latency/AmdAntiLag2Backend.cpp
+)
+target_link_libraries(vrr_latency PUBLIC vrr_core)
+if(WIN32)
+    target_link_libraries(vrr_latency PRIVATE d3d12 dxgi)
+endif()
+if(TARGET vrr_nvapi)
+    target_compile_definitions(vrr_latency PUBLIC VRR_HAS_NVAPI=1)
+    target_link_libraries(vrr_latency PRIVATE vrr_nvapi)
+endif()
+if(TARGET vrr_antilag2)
+    target_compile_definitions(vrr_latency PUBLIC VRR_HAS_ANTILAG2=1)
+    target_link_libraries(vrr_latency PRIVATE vrr_antilag2)
+endif()
 
 if(VRR_BUILD_TESTS)
     enable_testing()
@@ -49,8 +66,9 @@ if(VRR_BUILD_TESTS)
         tests/test_input_score.cpp
         tests/test_telemetry.cpp
         tests/test_blind_controller.cpp
+        tests/test_low_latency.cpp
     )
-    target_link_libraries(vrr_tests PRIVATE vrr_core)
+    target_link_libraries(vrr_tests PRIVATE vrr_latency)
     target_compile_options(vrr_tests PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
     )
@@ -66,6 +84,7 @@ if(VRR_BUILD_TESTS)
         input_score
         telemetry
         blind_controller
+        low_latency
     )
     foreach(suite IN LISTS VRR_TEST_SUITES)
         add_test(NAME ${suite} COMMAND vrr_tests --suite ${suite})
@@ -138,7 +157,7 @@ if(VRR_BUILD_APP AND WIN32)
         src/app/Win32Window.cpp
         src/app/main.cpp
     )
-    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render)
+    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency)
     target_compile_options(FPSVRRTestbed PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
     )

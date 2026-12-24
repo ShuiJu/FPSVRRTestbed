@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace vrr::app {
 
@@ -55,6 +56,7 @@ private:
     int height_ = 0;
     bool quitRequested_ = false;
     bool rawInputRegistered_ = false;
+    std::vector<uint64_t> rawInputBuffer_;
     bool keyDown_[256] = {};
     bool keyPressedEdge_[256] = {};
 };

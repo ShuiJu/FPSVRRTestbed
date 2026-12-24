@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -27,7 +28,7 @@ std::string PresentModeIntToString(int mode) {
 namespace {
 
 std::string ReadWholeFile(const std::string& path, std::string* err) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
     if (!in) {
         if (err) *err = "cannot open file: " + path;
         return {};
@@ -260,18 +261,23 @@ ImportResult ImportPresentMonCsvString(const std::string& csvText) {
         return -1;
     };
 
-    const int colPresents = findCol({"msbetweenpresents"});
-    const int colDisplay = findCol({"msbetweendisplaychange"});
+    // Explicit v2 output reports CPU frame cadence and display durations, not legacy present deltas.
+    const int colPresents = findCol({"msbetweenpresents", "frametime", "msbetweenappstart"});
+    const int colDisplay = findCol({"msbetweendisplaychange", "displayedtime"});
+    const int colDisplayedTime = findCol({"displayedtime"});
     const int colUntilDisp = findCol({"msuntildisplayed"});
+    const int colDispLatency = findCol({"displaylatency"});
+    const int colCpuBusy = findCol({"cpubusy", "mscpubusy"});
     const int colPresentMode = findCol({"presentmode"});
     const int colDropped = findCol({"dropped"});
-    const int colAnimErr = findCol({"animationerror"});
-    const int colPcLat = findCol({"msclicktophotonlatency", "pclatency"});
-    const int colTimeSec = findCol({"timeinseconds"});
+    const int colAnimErr = findCol({"animationerror", "msanimationerror"});
+    const int colPcLat = findCol({"mspclatency", "pclatency"});
+    const int colTimeSec = findCol({"timeinseconds", "cpustarttimeinseconds"});
+    const int colTimeMs = findCol({"timeinms", "cpustarttime", "cpustarttimeinms"});
     const int colApp = findCol({"application"});
 
     if (colPresents < 0) {
-        res.error = "missing MsBetweenPresents column";
+        res.error = "missing MsBetweenPresents or FrameTime column";
         return res;
     }
 
@@ -299,10 +305,22 @@ ImportResult ImportPresentMonCsvString(const std::string& csvText) {
         if (!(ParseDouble(field(colPresents), v) && v > 0.0)) continue;
         d.msBetweenPresents.push_back(v);
         if (colDisplay >= 0 && ParseDouble(field(colDisplay), v)) d.msBetweenDisplayChange.push_back(v);
-        if (colUntilDisp >= 0 && ParseDouble(field(colUntilDisp), v)) d.msUntilDisplayed.push_back(v);
+        if (colUntilDisp >= 0) {
+            if (ParseDouble(field(colUntilDisp), v)) d.msUntilDisplayed.push_back(v);
+        } else if (colDispLatency >= 0 && colCpuBusy >= 0) {
+            // DisplayLatency starts at CPU start; CPUBusy ends at the present call.
+            double busy = 0.0;
+            if (ParseDouble(field(colDispLatency), v) && ParseDouble(field(colCpuBusy), busy) && v >= busy) {
+                d.msUntilDisplayed.push_back(v - busy);
+            }
+        }
         if (colAnimErr >= 0 && ParseDouble(field(colAnimErr), v)) d.animationError.push_back(v);
         if (colPcLat >= 0 && ParseDouble(field(colPcLat), v)) d.pcLatency.push_back(v);
-        if (colTimeSec >= 0 && ParseDouble(field(colTimeSec), v)) d.timeInSeconds.push_back(v);
+        if (colTimeSec >= 0) {
+            if (ParseDouble(field(colTimeSec), v)) d.timeInSeconds.push_back(v);
+        } else if (colTimeMs >= 0 && ParseDouble(field(colTimeMs), v)) {
+            d.timeInSeconds.push_back(v * 0.001);
+        }
         if (colPresentMode >= 0) {
             const std::string pm = field(colPresentMode);
             double pv = 0.0;
@@ -315,6 +333,10 @@ ImportResult ImportPresentMonCsvString(const std::string& csvText) {
         if (colDropped >= 0) {
             bool bval = false;
             if (ParseBoolField(field(colDropped), bval)) d.dropped.push_back(bval);
+        } else if (colDisplayedTime >= 0) {
+            const auto time = field(colDisplayedTime);
+            if (ParseDouble(time, v)) d.dropped.push_back(false);
+            else if (ToLowerTrim(time) == "na") d.dropped.push_back(true);
         }
     }
     if (d.msBetweenPresents.empty()) {

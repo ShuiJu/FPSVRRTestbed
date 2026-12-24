@@ -97,7 +97,7 @@ VRR_TEST(telemetry, presentmon_command_line) {
     PresentMonLaunchConfig cfg;
     cfg.processName = "cs2.exe";
     cfg.outputCsvPath = R"(C:\Users\Admin\captures\my capture.csv)";
-    cfg.stopAfterSec = 30.0;
+    cfg.stopAfterSec = 30.25;
     const std::string cmd = PresentMonSession::BuildCommandLine(cfg);
     std::printf("  PresentMon cmd: %s\n", cmd.c_str());
     VRR_CHECK(cmd.find("\"C:\\Program Files\\Intel\\PresentMon\\PresentMonConsoleApplication\\PresentMon-2.4.1-x64.exe\"") !=
@@ -106,9 +106,11 @@ VRR_TEST(telemetry, presentmon_command_line) {
     VRR_CHECK(cmd.find("--process_name cs2.exe") != std::string::npos);
     VRR_CHECK(cmd.find("--v2_metrics") != std::string::npos);
     VRR_CHECK(cmd.find("--no_console_stats") != std::string::npos);
-    VRR_CHECK(cmd.find("--stop_existing_session") != std::string::npos);
-    VRR_CHECK(cmd.find("--timed 30.00") != std::string::npos);
-    VRR_CHECK(cmd.find("--terminate_after_timed") != std::string::npos);
+    VRR_CHECK(cmd.find("--session_name VRR-") != std::string::npos);
+    VRR_CHECK(cmd.find("--stop_existing_session") == std::string::npos);
+    VRR_CHECK(cmd.find("--restart_as_admin") == std::string::npos);
+    VRR_CHECK(cmd.find("--timed 31 --terminate_after_timed") != std::string::npos);
+    VRR_CHECK(cmd != PresentMonSession::BuildCommandLine(cfg));
 
     PresentMonLaunchConfig cfgPid;
     cfgPid.exePath = "C:/PresentMon/PresentMon.exe";
@@ -125,15 +127,23 @@ VRR_TEST(telemetry, presentmon_command_line) {
     VRR_CHECK(cmd2.find("--no_console_stats") == std::string::npos);
     VRR_CHECK(cmd2.find("--timed") == std::string::npos);
 
-    // Do not start real ETW; verify safe failure on missing executable.
+    // A failed launch must neither destroy nor import the prior capture at the same path.
     PresentMonSession sess;
     PresentMonLaunchConfig badCfg;
     badCfg.exePath = R"(C:\DoesNotExist\NoPresentMon.exe)";
-    badCfg.outputCsvPath = "x.csv";
+    badCfg.outputCsvPath = "vrr_test_tmp_missing_presentmon.csv";
+    std::ofstream(badCfg.outputCsvPath) << "Application,MsBetweenPresents\nprior.exe,4\n";
     std::string err;
-    VRR_CHECK(!sess.Start(badCfg, &err));
+    const bool started = sess.Start(badCfg, &err);
+    const bool running = sess.IsRunning();
+    const ImportResult failed = sess.ReadCapturedCsv();
+    const ImportResult prior = ImportPresentMonCsv(badCfg.outputCsvPath);
+    std::error_code ec;
+    std::filesystem::remove(badCfg.outputCsvPath, ec);
+    VRR_CHECK(!started);
     VRR_CHECK(!err.empty());
-    VRR_CHECK(!sess.IsRunning());
-    VRR_CHECK(!sess.ReadCapturedCsv().ok);
+    VRR_CHECK(!running);
+    VRR_CHECK(!failed.ok);
+    VRR_CHECK(prior.ok && prior.data.processName == "prior.exe");
     VRR_CHECK(sess.Stop());
 }

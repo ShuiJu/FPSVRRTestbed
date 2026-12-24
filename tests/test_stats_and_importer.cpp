@@ -172,7 +172,7 @@ VRR_TEST(stats_and_importer, presentmon_csv_v1_v2) {
     const std::string csv =
         "\xEF\xBB\xBF"
         "Application,ProcessID,MsBetweenPresents,MsBetweenDisplayChange,MsUntilDisplayed,PresentMode,"
-        "Dropped,AnimationError,MsClickToPhotonLatency,TimeInSeconds\n"
+        "Dropped,AnimationError,MsPCLatency,TimeInSeconds\n"
         "\"cs2.exe\",1234,4.0,4.1,0.2,3,0,-0.1,10.5,0.000\n"
         "cs2.exe,1234,4.2,4.3,0.3,\"3\",true,0.2,10.6,0.004\n"
         "cs2.exe,1234,4.4,4.5,0.4,8,False,0.0,10.7,0.008\n";
@@ -204,6 +204,25 @@ VRR_TEST(stats_and_importer, presentmon_csv_v1_v2) {
     VRR_CHECK(r1.data.msBetweenPresents.size() == 1);
     VRR_CHECK_NEAR(r1.data.msBetweenPresents[0], 3.5, 1e-12);
     VRR_CHECK(r1.data.processName == "game.exe");
+
+    // PresentMon 2.4.1's explicit --v2_metrics output, including an undisplayed frame.
+    const std::string csvV2 =
+        "Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,"
+        "CPUStartTime,FrameTime,CPUBusy,CPUWait,GPULatency,GPUTime,GPUBusy,GPUWait,DisplayLatency,DisplayedTime,"
+        "AnimationError,AnimationTime,MsFlipDelay,AllInputToPhotonLatency,ClickToPhotonLatency\r\n"
+        "game.exe,55,0x1,DXGI,0,0,1,Hardware: Independent Flip,1000,4.0,3.8,0.2,0.1,1.0,1.0,0,4.4,8.0,-0.1,0,NA,NA,15\r\n"
+        "game.exe,55,0x1,DXGI,0,0,1,Composed: Flip,1004,4.2,4.0,0.2,0.1,1.0,1.0,0,NA,NA,NA,NA,NA,NA,NA\r\n";
+    const ImportResult r2 = ImportPresentMonCsvString(csvV2);
+    VRR_CHECK(r2.ok);
+    VRR_CHECK(r2.data.msBetweenPresents == std::vector<double>({4.0, 4.2}));
+    VRR_CHECK(r2.data.msBetweenDisplayChange == std::vector<double>({8.0}));
+    VRR_CHECK(r2.data.msUntilDisplayed.size() == 1);
+    if (!r2.data.msUntilDisplayed.empty()) VRR_CHECK_NEAR(r2.data.msUntilDisplayed[0], 0.6, 1e-12);
+    VRR_CHECK(r2.data.animationError == std::vector<double>({-0.1}));
+    VRR_CHECK(r2.data.pcLatency.empty());
+    VRR_CHECK(r2.data.dropped == std::vector<bool>({false, true}));
+    VRR_CHECK(r2.data.timeInSeconds.size() == 2);
+    if (r2.data.timeInSeconds.size() == 2) VRR_CHECK_NEAR(r2.data.timeInSeconds[1], 1.004, 1e-12);
 }
 
 VRR_TEST(stats_and_importer, refresh_envelope) {

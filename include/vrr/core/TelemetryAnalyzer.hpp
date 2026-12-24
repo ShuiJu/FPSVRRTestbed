@@ -60,13 +60,17 @@ public:
 
     static std::string BuildCommandLine(const PresentMonLaunchConfig& cfg);
     bool Start(const PresentMonLaunchConfig& cfg, std::string* outError = nullptr);
-    bool Stop(uint32_t timeoutMs = 5000);
+    bool Stop(uint32_t timeoutMs = 5000, std::string* outError = nullptr);
     bool IsRunning() const;
     ImportResult ReadCapturedCsv() const;
 
 private:
     void* processHandle_ = nullptr; // HANDLE
+    void* diagnosticHandle_ = nullptr; // HANDLE
     std::string outputCsvPath_;
+    std::wstring stagedCsvPath_;
+    std::wstring sessionName_;
+    bool captureComplete_ = false;
 };
 
 } // namespace vrr::core

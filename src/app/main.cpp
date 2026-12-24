@@ -3,13 +3,20 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
-#include <iostream>
+#include <fstream>
+#include <optional>
 #include <string>
-#include <thread>
-#include <vector>
+#include <string_view>
+#include <utility>
+
+#include <nlohmann/json.hpp>
 
 #include "vrr/app/Win32Window.hpp"
+#include "vrr/core/FramePacer.hpp"
+#include "vrr/core/TelemetryAnalyzer.hpp"
+#include "vrr/latency/ILowLatencyBackend.hpp"
 #include "vrr/render/Dx12Context.hpp"
 #include "vrr/render/FrameReadbackExporter.hpp"
 #include "vrr/render/OslttFlashOverlay.hpp"
@@ -18,352 +25,481 @@
 
 using namespace vrr::render;
 using namespace vrr::app;
+using namespace vrr::latency;
+using vrr::core::SyncMode;
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+using Json = nlohmann::json;
+
 struct Options {
     bool selfTest = false;
-    bool captureScreenshots = false;
-    std::string screenshotDir;
+    std::filesystem::path screenshotDir;
+    std::filesystem::path latencyReport;
+    std::filesystem::path presentMonCsv;
     double runSeconds = 0.0;
-    std::string syncMode = "vrr";
-    std::string lighting = "bright";
     double gpuLoadMs = 0.0;
+    double flashIntervalMs = 0.0;
+    SyncMode syncMode = SyncMode::VRR_VSyncOn;
+    LightingPreset lighting = LightingPreset::BrightNeutral;
+    LowLatencyMode latencyMode = LowLatencyMode::Off;
     int width = 0;
     int height = 0;
 };
 
-Options ParseArgs(int argc, char** argv) {
+SyncMode ParseSyncMode(std::wstring_view value) {
+    if (value == L"vsync_off" || value == L"tearing") return SyncMode::Fixed_VSyncOff_Tearing;
+    if (value == L"vsync_on") return SyncMode::Fixed_VSyncOn;
+    if (value == L"fastsync") return SyncMode::Fixed_FastSync_Sim;
+    return SyncMode::VRR_VSyncOn;
+}
+
+const char* SyncModeName(SyncMode mode) {
+    switch (mode) {
+    case SyncMode::Fixed_VSyncOff_Tearing: return "vsync_off";
+    case SyncMode::Fixed_VSyncOn: return "vsync_on";
+    case SyncMode::Fixed_FastSync_Sim: return "fastsync";
+    case SyncMode::VRR_VSyncOn: return "vrr";
+    }
+    return "vrr";
+}
+
+Options ParseArgs(int argc, wchar_t** argv) {
     Options o;
     for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto needVal = [&](const char* name) -> std::string {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "missing value for %s\n", name);
+        const std::wstring_view arg = argv[i];
+        auto needValue = [&] {
+            if (i + 1 >= argc || std::wstring_view(argv[i + 1]).empty() ||
+                std::wstring_view(argv[i + 1]).starts_with(L"--")) {
+                std::fwprintf(stderr, L"Missing value for %ls\n", arg.data());
                 std::exit(2);
             }
             return argv[++i];
         };
-        if (a == "--self-test") o.selfTest = true;
-        else if (a == "--capture-screenshots") { o.captureScreenshots = true; o.screenshotDir = needVal("--capture-screenshots"); }
-        else if (a == "--run-seconds") o.runSeconds = std::atof(needVal("--run-seconds").c_str());
-        else if (a == "--sync-mode") o.syncMode = needVal("--sync-mode");
-        else if (a == "--lighting") o.lighting = needVal("--lighting");
-        else if (a == "--gpu-load-ms") o.gpuLoadMs = std::atof(needVal("--gpu-load-ms").c_str());
-        else if (a == "--width") o.width = std::atoi(needVal("--width").c_str());
-        else if (a == "--height") o.height = std::atoi(needVal("--height").c_str());
+        auto number = [&](bool allowZero) {
+            const wchar_t* text = needValue();
+            wchar_t* end = nullptr;
+            const double n = std::wcstod(text, &end);
+            if (end == text || *end != L'\0' || !std::isfinite(n) || n < 0.0 || (!allowZero && n == 0.0)) {
+                std::fprintf(stderr, "Invalid %s number for %ls: %ls\n",
+                             allowZero ? "non-negative" : "positive", arg.data(), text);
+                std::exit(2);
+            }
+            return n;
+        };
+        if (arg == L"--self-test") o.selfTest = true;
+        else if (arg == L"--capture-screenshots") o.screenshotDir = needValue();
+        else if (arg == L"--capture-latency-report") o.latencyReport = needValue();
+        else if (arg == L"--presentmon-csv") o.presentMonCsv = needValue();
+        else if (arg == L"--trigger-flash-interval-ms") o.flashIntervalMs = number(false);
+        else if (arg == L"--run-seconds") o.runSeconds = number(false);
+        else if (arg == L"--gpu-load-ms") o.gpuLoadMs = number(true);
+        else if (arg == L"--sync-mode") o.syncMode = ParseSyncMode(needValue());
+        else if (arg == L"--lighting") {
+            o.lighting = std::wstring_view(needValue()) == L"dark" ? LightingPreset::DarkStress : LightingPreset::BrightNeutral;
+        } else if (arg == L"--width") o.width = _wtoi(needValue());
+        else if (arg == L"--height") o.height = _wtoi(needValue());
+        else if (arg == L"--low-latency") {
+            const std::wstring_view mode = needValue();
+            if (mode == L"off") o.latencyMode = LowLatencyMode::Off;
+            else if (mode == L"on") o.latencyMode = LowLatencyMode::On;
+            else if (mode == L"boost") o.latencyMode = LowLatencyMode::OnBoost;
+            else {
+                std::fprintf(stderr, "--low-latency expects off, on, or boost (got %ls)\n", mode.data());
+                std::exit(2);
+            }
+        } else {
+            std::fprintf(stderr, "Unknown argument: %ls\n", arg.data());
+            std::exit(2);
+        }
     }
     return o;
 }
 
-vrr::core::SyncMode ParseSyncMode(const std::string& s) {
-    if (s == "vsync_off" || s == "tearing") return vrr::core::SyncMode::Fixed_VSyncOff_Tearing;
-    if (s == "vsync_on") return vrr::core::SyncMode::Fixed_VSyncOn;
-    if (s == "fastsync") return vrr::core::SyncMode::Fixed_FastSync_Sim;
-    return vrr::core::SyncMode::VRR_VSyncOn;
+std::string PathUtf8(const std::filesystem::path& path) {
+    const auto utf8 = path.u8string();
+    return {utf8.begin(), utf8.end()};
 }
 
-struct FrameStats {
-    int frames = 0;
-    double meanSubmitMs = 0.0;
-    double maxAbsDeviationMs = 0.0;
+class FrameRenderer {
+public:
+    FrameRenderer(Dx12Context& ctx, Win32Window& window, ShootingRangeScene& scene,
+                  OslttFlashOverlay& overlay, SyntheticGpuLoad& load, ILowLatencyBackend& backend,
+                  double flashIntervalMs)
+        : ctx_(ctx), window_(window), scene_(scene), overlay_(overlay), load_(load), backend_(backend),
+          flashIntervalMs_(flashIntervalMs) {}
+
+    uint32_t Render(double timeSec) {
+        const uint32_t slot = RecordAndSubmit(timeSec, FrameOutput::Present, false);
+        Present();
+        return slot;
+    }
+
+    double MeasureGpuLoad(double timeSec) {
+        const uint32_t slot = Render(timeSec);
+        ctx_.WaitForGpuIdle();
+        return load_.GetLastMeasuredGpuMs(slot);
+    }
+
+    bool Capture(double timeSec, bool forceFlash, const std::filesystem::path& path, std::string* outError) {
+        RecordAndSubmit(timeSec, FrameOutput::Readback, forceFlash);
+        ctx_.WaitForGpuIdle();
+        const bool ok = FrameReadbackExporter::ExportBackBufferToPng(ctx_, path.string(), outError);
+        ctx_.PrepareReadbackForPresent();
+        Present();
+        return ok;
+    }
+
+private:
+    uint32_t RecordAndSubmit(double timeSec, FrameOutput output, bool forceFlash) {
+        ++frameId_;
+        backend_.BeginFrameSleep(frameId_);
+
+        RawInputSnapshot input;
+        window_.DrainRawInput(input);
+        backend_.MarkInputSample(frameId_);
+
+        const double nowMs = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+        overlay_.BeginFrame(nowMs);
+        const bool periodicFlash = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
+        if (forceFlash) {
+            overlay_.ForceFlashForCapture();
+        } else if (periodicFlash || input.leftButtonClicked || window_.WasKeyPressed('F')) {
+            if (overlay_.Trigger(nowMs) && periodicFlash) nextFlashMs_ = nowMs + flashIntervalMs_;
+        }
+        if (overlay_.WasTriggeredThisFrame()) backend_.MarkTriggerFlash(frameId_);
+
+        backend_.MarkSimulationStart(frameId_);
+        constexpr double degreesPerCount = 0.05;
+        camera_.yawDeg = std::remainder(camera_.yawDeg + input.dx * degreesPerCount, 360.0);
+        camera_.pitchDeg = std::clamp(camera_.pitchDeg - input.dy * degreesPerCount, -85.0, 85.0);
+        if (window_.WasKeyPressed('1')) scene_.SetLightingPreset(LightingPreset::BrightNeutral);
+        if (window_.WasKeyPressed('2')) scene_.SetLightingPreset(LightingPreset::DarkStress);
+        backend_.MarkSimulationEnd(frameId_);
+
+        backend_.MarkRenderSubmitStart(frameId_);
+        ctx_.BeginFrame();
+        scene_.Render(ctx_, camera_, timeSec); // Includes the MSAA resolve into the back buffer.
+        const auto slot = static_cast<uint32_t>((frameId_ - 1) % ctx_.GetBufferCount());
+        if (load_.IsEnabled()) load_.RecordLoadPass(ctx_, slot);
+        overlay_.Render(ctx_);
+        ctx_.SubmitFrame(output);
+        backend_.MarkRenderSubmitEnd(frameId_);
+        backend_.MarkEndOfFrameRendering(frameId_);
+        return slot;
+    }
+
+    void Present() {
+        backend_.MarkPresentStart(frameId_);
+        ctx_.PresentSubmittedFrame();
+        backend_.MarkPresentEnd(frameId_);
+    }
+
+    Dx12Context& ctx_;
+    Win32Window& window_;
+    ShootingRangeScene& scene_;
+    OslttFlashOverlay& overlay_;
+    SyntheticGpuLoad& load_;
+    ILowLatencyBackend& backend_;
+    const double flashIntervalMs_;
+    const Clock::time_point start_ = Clock::now();
+    SceneCameraInput camera_;
+    double nextFlashMs_ = 0.0;
+    uint64_t frameId_ = 0;
 };
 
-FrameStats RunFrames(Dx12Context& ctx, ShootingRangeScene& scene, OslttFlashOverlay& overlay,
-                     SyntheticGpuLoad* load, int frames, double targetIntervalMs, bool measureInterval) {
-    FrameStats fs;
-    std::vector<double> intervals;
-    intervals.reserve(static_cast<size_t>(frames));
-    double lastTimeSec = 0.0;
-    for (int f = 0; f < frames; ++f) {
-        const auto t0 = std::chrono::steady_clock::now();
-        ctx.BeginFrame();
-        const double nowMs = std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count();
-        const double timeSec = nowMs * 0.001;
-        overlay.BeginFrame(nowMs);
-        SceneCameraInput cam{};
-        scene.Render(ctx, cam, timeSec);
-        if (load && load->IsEnabled()) {
-            // Record query into the current frame slot (swapchain index tracked internally).
-            load->RecordLoadPass(ctx, static_cast<uint32_t>(f % 3));
-        }
-        overlay.Render(ctx);
-        ctx.EndFrameAndPresent();
-        const auto t1 = std::chrono::steady_clock::now();
-        const double submitMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        if (measureInterval) {
-            intervals.push_back(submitMs);
-        }
-        if (f > 0) {
-            const double d = std::abs(submitMs - targetIntervalMs);
-            if (d > fs.maxAbsDeviationMs) fs.maxAbsDeviationMs = d;
-        }
-        (void)lastTimeSec;
-    }
-    fs.frames = frames;
-    if (!intervals.empty()) {
-        double sum = 0;
-        for (double v : intervals) sum += v;
-        fs.meanSubmitMs = sum / static_cast<double>(intervals.size());
-    }
-    return fs;
+Json AdapterJson(const AdapterInfo& adapter) {
+    return {{"description", adapter.description}, {"vendorId", adapter.vendorId}, {"deviceId", adapter.deviceId},
+            {"dedicatedVideoMemoryMb", adapter.dedicatedVideoMemoryMb}, {"outputName", adapter.outputName},
+            {"refreshHz", adapter.refreshHz}, {"width", adapter.desktopWidth}, {"height", adapter.desktopHeight},
+            {"desktopLeft", adapter.desktopLeft}, {"desktopTop", adapter.desktopTop}};
 }
 
-// Renders exactly one frame (scene + overlay + optional load), closes/submits the frame command
-// list, exports the back buffer to PNG, then presents via a separate present-only path.
-// To keep the frame pipeline simple we render the frame, export (which reads the RENDER_TARGET
-// back buffer), then transition the back buffer to PRESENT in a tiny command list and present.
-bool CaptureFrameToPng(Dx12Context& ctx, ShootingRangeScene& scene, OslttFlashOverlay& overlay, bool forceFlash,
-                       double timeSec, const std::string& path, std::string* outError) {
-    const double nowMs = timeSec * 1000.0;
-    // BeginFrame first (clears the previous frame's trigger flag and ages any prior flash),
-    // then arm the flash so this frame is white AND WasTriggeredThisFrame() is true.
-    overlay.BeginFrame(nowMs);
-    if (forceFlash) overlay.ForceFlashForCapture();
+Json LatencyJson(const LatencyTelemetrySnapshot& snapshot, const ReflexAutoCapEstimate& cap,
+                 LowLatencyMode requestedMode) {
+    return {{"low_latency_vendor", LowLatencyVendorToString(snapshot.vendor)},
+            {"low_latency_supported", snapshot.supported},
+            {"low_latency_mode", LowLatencyModeToString(snapshot.mode)},
+            {"low_latency_requested_mode", LowLatencyModeToString(requestedMode)},
+            {"called_sleep_count", snapshot.calledSleepCount},
+            {"flash_marker_count", snapshot.flashMarkerCount},
+            {"completed_marker_frames", snapshot.completedMarkerFrames},
+            {"pairing_violations", snapshot.pairingViolationCount},
+            {"pcl_samples_available", snapshot.pclSamplesAvailable},
+            {"pcl_last_ms", snapshot.lastPcLatencyMs}, {"pcl_mean_ms", snapshot.meanPcLatencyMs},
+            {"pcl_p99_ms", snapshot.p99PcLatencyMs}, {"pcl_recent_ms", snapshot.recentPcLatencyMs},
+            {"pcl_definition", "reflex_simulation_start_to_gpu_render_end"},
+            {"low_latency_status", snapshot.statusMessage},
+            {"reflex_auto_cap_3600_fps", cap.formula3600Fps}, {"reflex_auto_cap_4096_fps", cap.formula4096Fps}};
+}
 
-    ctx.BeginFrame();
-    SceneCameraInput cam{};
-    scene.Render(ctx, cam, timeSec);
-    overlay.Render(ctx);
-    ctx.SubmitFrameForCapture();
+bool CalibrateGpuLoad(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames,
+                      SyntheticGpuLoad& load, double targetMs) {
+    std::string error;
+    const bool ready = load.Calibrate(ctx, targetMs, [&] {
+        return window.ProcessMessages() ? frames.MeasureGpuLoad(0.0) : 0.0;
+    }, &error);
+    if (!ready) std::fprintf(stderr, "GPU calibration failed: %s\n", error.c_str());
+    return ready;
+}
+
+bool RunSelfTest(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, ShootingRangeScene& scene,
+                 SyntheticGpuLoad& load, ILowLatencyBackend& backend, const Options& opt,
+                 const ReflexAutoCapEstimate& cap) {
+    const auto& adapter = ctx.GetAdapterInfo();
+    const bool adapterOk = adapter.description.find("GameViewer") == std::string::npos &&
+                           adapter.description.find("SudoMaker") == std::string::npos;
+    const bool calibOk = CalibrateGpuLoad(ctx, window, frames, load, 4.0);
+    const auto& rep = load.GetCalibrationReport();
+
+    double sumMeasured = 0.0;
+    int countMeasured = 0;
+    for (int f = 0; calibOk && f < 30 && window.ProcessMessages(); ++f) {
+        const double ms = frames.MeasureGpuLoad(f * 0.001);
+        if (ms > 0.0) {
+            sumMeasured += ms;
+            ++countMeasured;
+        }
+    }
+    load.SetEnabled(false);
+    const double meanMeasured = countMeasured > 0 ? sumMeasured / countMeasured : 0.0;
+    const double absError = std::abs(meanMeasured - 4.0);
+    const bool loadPassed = countMeasured == 30 && absError < 0.10;
+
+    double sumCpu = 0.0;
+    int smokeFrames = 0;
+    for (; smokeFrames < 120 && window.ProcessMessages(); ++smokeFrames) {
+        const auto started = Clock::now();
+        frames.Render(smokeFrames * 0.001);
+        sumCpu += std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    }
     ctx.WaitForGpuIdle();
-    // Back buffer is still in RENDER_TARGET state after the submitted frame command list.
-    // FrameReadbackExporter transitions RENDER_TARGET -> COPY_SOURCE -> RENDER_TARGET, but
-    // since the command list that left it in RENDER_TARGET has already been submitted, the
-    // exporter's own command list performs the transitions and copy safely.
-    if (!FrameReadbackExporter::ExportBackBufferToPng(ctx, path, outError)) {
+    const auto snapshot = backend.PollTelemetry();
+    const uint64_t presents = ctx.GetPresentCallCount();
+    const bool markersPassed = !snapshot.supported ||
+        (snapshot.calledSleepCount == presents && snapshot.completedMarkerFrames == presents &&
+         snapshot.pairingViolationCount == 0 && (opt.flashIntervalMs <= 0.0 || snapshot.flashMarkerCount > 0));
+    const bool passed = adapterOk && calibOk && loadPassed && smokeFrames == 120 && markersPassed;
+    auto json = LatencyJson(snapshot, cap, opt.latencyMode);
+    json["adapter"] = AdapterJson(adapter);
+    json["adapter"]["physical"] = adapterOk;
+    json["tearingSupported"] = ctx.IsTearingSupported();
+    json["msaaSampleCount"] = scene.GetMsaaSampleCount();
+    json["gpuCalibration"] = {{"calibrated", calibOk}, {"converged", rep.converged}, {"interceptMs", rep.interceptMs},
+                              {"slopeMsPerIter", rep.slopeMsPerIter}, {"trimScale", rep.trimScale},
+                              {"iterationsAt4Ms", rep.iterationsAt4Ms}, {"measuredAt4Ms", rep.measuredAt4Ms},
+                              {"slopeRSquared", rep.slopeRSquared}};
+    json["gpuLoad30Frames"] = {{"measuredMeanMs", meanMeasured}, {"absErrorMs", absError},
+                               {"samples", countMeasured}, {"passed", loadPassed}};
+    json["smoke120Frames"] = {{"meanCpuSubmitMs", smokeFrames > 0 ? sumCpu / smokeFrames : 0.0},
+                              {"frames", smokeFrames}, {"presentCalls", presents}};
+    json["passed"] = passed;
+    std::puts(json.dump(2).c_str());
+    return passed;
+}
+
+bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, ShootingRangeScene& scene,
+                        const Options& opt, FILE* log) {
+    std::error_code ec;
+    std::filesystem::create_directories(opt.screenshotDir, ec);
+    if (ec) {
+        std::fprintf(stderr, "Cannot create screenshot directory: %s\n", ec.message().c_str());
         return false;
     }
-    // Present the submitted frame (back buffer is now in RENDER_TARGET; transition to PRESENT
-    // using a small helper command list then present).
-    ctx.PresentAfterCapture();
-    return true;
+    struct Shot {
+        const char* name;
+        LightingPreset preset;
+        bool flash;
+    };
+    const Shot shots[] = {
+        {"m2_bright_neutral.png", LightingPreset::BrightNeutral, false},
+        {"m2_dark_stress.png", LightingPreset::DarkStress, false},
+        {"m2_osltt_flash_active.png", LightingPreset::BrightNeutral, true},
+    };
+    bool allOk = true;
+    for (const auto& shot : shots) {
+        scene.SetLightingPreset(shot.preset);
+        for (int i = 0; i < 3; ++i) {
+            if (!window.ProcessMessages()) return false;
+            frames.Render(0.5);
+        }
+        const auto path = opt.screenshotDir / shot.name;
+        std::string error;
+        if (!frames.Capture(1.0, shot.flash, path, &error)) {
+            std::fprintf(stderr, "Capture %s failed: %s\n", shot.name, error.c_str());
+            allOk = false;
+            continue;
+        }
+        const auto bytes = std::filesystem::file_size(path, ec);
+        if (ec || bytes == 0) {
+            std::fprintf(stderr, "Could not verify screenshot %s\n", shot.name);
+            allOk = false;
+        } else {
+            std::fprintf(log, "Captured %s (%llu bytes)\n", shot.name, static_cast<unsigned long long>(bytes));
+        }
+    }
+    ctx.WaitForGpuIdle();
+    return allOk;
+}
+
+Json FinishPresentMon(vrr::core::PresentMonSession& session, const std::filesystem::path& path, std::string error) {
+    auto warn = [&](const std::string& reason) -> Json {
+        std::fprintf(stderr, "PresentMon warning: %s (check installation and ETW permissions).\n", reason.c_str());
+        return {{"captured", false}, {"csv_path", PathUtf8(path)}, {"error", reason}};
+    };
+    if (!error.empty() || !session.Stop(5000, &error)) return warn(error);
+    const auto capture = session.ReadCapturedCsv();
+    if (!capture.ok) return warn(capture.error);
+
+    const auto summary = vrr::core::BuildLatencySummary(capture.data);
+    std::fprintf(stderr, "PresentMon: %zu frame intervals, %.3f ms mean / %.3f ms p99, %.1f%% independent flip\n",
+                 summary.presentStats.count, summary.presentStats.avgMs, summary.presentStats.p99Ms,
+                 100.0 * summary.independentFlipRatio);
+    return {{"captured", true}, {"csv_path", PathUtf8(path)}, {"frame_interval_samples", summary.presentStats.count},
+            {"frame_interval_definition", "presentmon_v2_cpu_frame_time"},
+            {"frame_interval_mean_ms", summary.presentStats.avgMs}, {"frame_interval_p99_ms", summary.presentStats.p99Ms},
+            {"display_interval_samples", summary.displayStats.count}, {"display_mean_ms", summary.displayStats.avgMs},
+            {"display_p99_ms", summary.displayStats.p99Ms}, {"ms_until_displayed_mean", summary.msUntilDisplayedMeanMs},
+            {"pc_latency_mean_ms", capture.data.pcLatency.empty() ? Json(nullptr) : Json(summary.pcLatencyMeanMs)},
+            {"independent_flip_ratio", summary.independentFlipRatio}};
+}
+
+bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, SyntheticGpuLoad& load,
+              ILowLatencyBackend& backend, const Options& opt, FILE* log, Json& captureSummary) {
+    const bool loadReady = opt.gpuLoadMs <= 0.0 || CalibrateGpuLoad(ctx, window, frames, load, opt.gpuLoadMs);
+    load.SetEnabled(opt.gpuLoadMs > 0.0 && loadReady);
+    if (window.ShouldQuit()) return loadReady;
+
+    // CPU-paced vsync baseline only. Don't layer a sleep over active driver pacing,
+    // uncapped tearing modes, or a run intentionally saturating the GPU.
+    std::optional<vrr::core::FramePacer> pacer;
+    const double refreshHz = ctx.GetAdapterInfo().refreshHz;
+    if (!ShouldBypassExternalFramePacer(backend.GetMode(), opt.gpuLoadMs) &&
+        backend.GetMode() == LowLatencyMode::Off && refreshHz > 0.0 &&
+        (opt.syncMode == SyncMode::VRR_VSyncOn || opt.syncMode == SyncMode::Fixed_VSyncOn)) {
+        pacer.emplace();
+    }
+    vrr::core::PresentMonSession presentMon;
+    std::string error;
+    if (!opt.presentMonCsv.empty()) {
+        vrr::core::PresentMonLaunchConfig cfg;
+        cfg.processId = GetCurrentProcessId();
+        cfg.outputCsvPath = PathUtf8(opt.presentMonCsv);
+        cfg.stopAfterSec = opt.runSeconds;
+        presentMon.Start(cfg, &error);
+    }
+
+    const auto start = Clock::now();
+    const auto elapsed = [&] { return std::chrono::duration<double>(Clock::now() - start).count(); };
+    uint64_t count = 0;
+    while (elapsed() < opt.runSeconds && window.ProcessMessages()) {
+        if (pacer) pacer->WaitFrame(1000.0 / refreshHz);
+        const double timeSec = elapsed();
+        if (timeSec >= opt.runSeconds) break;
+        frames.Render(timeSec);
+        ++count;
+    }
+    const double duration = elapsed();
+    ctx.WaitForGpuIdle();
+    if (!opt.presentMonCsv.empty()) captureSummary = FinishPresentMon(presentMon, opt.presentMonCsv, std::move(error));
+    std::fprintf(log, "Ran %llu frames in %.3f s\n", static_cast<unsigned long long>(count), duration);
+    return loadReady;
+}
+
+bool WriteLatencyReport(const Options& opt, const Dx12Context& ctx, ILowLatencyBackend& backend,
+                        const ReflexAutoCapEstimate& cap, Json captureSummary) {
+    auto report = LatencyJson(backend.PollTelemetry(), cap, opt.latencyMode);
+    report["adapter"] = AdapterJson(ctx.GetAdapterInfo());
+    report["sync_mode"] = SyncModeName(ctx.GetSyncMode());
+    report["gpu_load_ms"] = opt.gpuLoadMs;
+    report["reflex_auto_cap"] = {{"refresh_hz", cap.refreshHz}, {"formula_3600_fps", cap.formula3600Fps},
+                                 {"formula_4096_fps", cap.formula4096Fps}, {"margin_3600_ms", cap.margin3600Ms},
+                                 {"margin_4096_ms", cap.margin4096Ms}};
+    if (!captureSummary.is_null()) report["presentmon"] = std::move(captureSummary);
+    std::ofstream out(opt.latencyReport);
+    out << report.dump(2) << '\n';
+    out.close();
+    if (out) return true;
+    std::fprintf(stderr, "Could not write latency report: %s\n", PathUtf8(opt.latencyReport).c_str());
+    return false;
 }
 
 } // namespace
 
-// The capture helper above cannot present after a manual submit without exposing extra context
-// methods; instead, implement capture via a dedicated function that uses Dx12Context's normal
-// BeginFrame/EndFrameAndPresent but exports before Present by closing the list and then calling
-// a small helper. We add a present-only method to Dx12Context in a follow-up edit.
-
-int main(int argc, char** argv) {
-    Options opt = ParseArgs(argc, argv);
-    if (!opt.selfTest && !opt.captureScreenshots && opt.runSeconds <= 0.0) {
-        std::fprintf(stderr, "Usage: FPSVRRTestbed [--self-test] [--capture-screenshots <dir>] [--run-seconds <N>]\n");
+int wmain(int argc, wchar_t** argv) {
+    const auto opt = ParseArgs(argc, argv);
+    if (!opt.selfTest && opt.screenshotDir.empty() && opt.runSeconds <= 0.0) {
+        std::fprintf(stderr, "Usage: FPSVRRTestbed [--self-test] [--capture-screenshots <dir>] [--run-seconds <N>]\n"
+                             "  [--low-latency <off|on|boost>] [--capture-latency-report <path>]\n"
+                             "  [--presentmon-csv <path>] [--trigger-flash-interval-ms <ms>]\n");
+        return 2;
+    }
+    if (!opt.presentMonCsv.empty() && opt.runSeconds <= 0.0) {
+        std::fprintf(stderr, "--presentmon-csv requires --run-seconds\n");
         return 2;
     }
 
-    AdapterInfo adapter;
-    std::string err;
-    if (!Dx12Context::QueryBestPhysicalAdapter(adapter, err)) {
-        std::fprintf(stderr, "Adapter query failed: %s\n", err.c_str());
+    AdapterInfo desktop;
+    std::string error;
+    if (!Dx12Context::QueryBestPhysicalAdapter(desktop, error)) {
+        std::fprintf(stderr, "Adapter query failed: %s\n", error.c_str());
         return 1;
     }
-
-    const int winW = opt.width > 0 ? opt.width : adapter.desktopWidth;
-    const int winH = opt.height > 0 ? opt.height : adapter.desktopHeight;
-    const int winX = adapter.desktopLeft;
-    const int winY = adapter.desktopTop;
-
+    const int winW = opt.width > 0 ? opt.width : desktop.desktopWidth;
+    const int winH = opt.height > 0 ? opt.height : desktop.desktopHeight;
     Win32Window window;
-    if (!window.Create(L"FPS VRR Testbed - M2", winX, winY, winW, winH, &err)) {
-        std::fprintf(stderr, "Window create failed: %s\n", err.c_str());
+    if (!window.Create(L"FPS VRR Testbed - M3", desktop.desktopLeft, desktop.desktopTop, winW, winH, &error)) {
+        std::fprintf(stderr, "Window create failed: %s\n", error.c_str());
         return 1;
     }
 
     Dx12Context ctx;
-    Dx12InitOptions io{};
-    io.hwnd = window.GetHwnd();
-    io.width = static_cast<uint32_t>(winW);
-    io.height = static_cast<uint32_t>(winH);
-    io.bufferCount = 3;
-    io.maxFrameLatency = 1;
-    io.enableDebugLayer = false;
-    if (!ctx.Initialize(io, &err)) {
-        std::fprintf(stderr, "DX12 init failed: %s\n", err.c_str());
+    const Dx12InitOptions io{window.GetHwnd(), static_cast<uint32_t>(winW), static_cast<uint32_t>(winH)};
+    if (!ctx.Initialize(io, &error)) {
+        std::fprintf(stderr, "DX12 init failed: %s\n", error.c_str());
         return 1;
     }
-    ctx.SetSyncMode(ParseSyncMode(opt.syncMode));
+    ctx.SetSyncMode(opt.syncMode);
+    const auto& adapter = ctx.GetAdapterInfo();
+    const auto cap = ComputeReflexAutoCap(adapter.refreshHz);
+    auto backend = CreateLowLatencyBackendForVendor(adapter.vendorId);
+    if (!backend->Initialize(ctx.GetDevice(), &error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+    } else if (!backend->SetMode(opt.latencyMode)) {
+        std::fprintf(stderr, "%s mode switch failed: %s\n", backend->GetName(),
+                     backend->PollTelemetry().statusMessage.c_str());
+    }
 
     ShootingRangeScene scene;
-    if (!scene.Initialize(ctx, &err)) {
-        std::fprintf(stderr, "Scene init failed: %s\n", err.c_str());
+    if (!scene.Initialize(ctx, &error)) {
+        std::fprintf(stderr, "Scene init failed: %s\n", error.c_str());
         return 1;
     }
-    scene.SetLightingPreset(opt.lighting == "dark" ? LightingPreset::DarkStress : LightingPreset::BrightNeutral);
+    scene.SetLightingPreset(opt.lighting);
 
     OslttFlashOverlay overlay;
-    if (!overlay.Initialize(ctx, &err)) {
-        std::fprintf(stderr, "Overlay init failed: %s\n", err.c_str());
+    if (!overlay.Initialize(ctx, &error)) {
+        std::fprintf(stderr, "Overlay init failed: %s\n", error.c_str());
         return 1;
     }
-    overlay.Configure(FlashOverlayConfig{});
-
     SyntheticGpuLoad load;
-    if (!load.Initialize(ctx, &err)) {
-        std::fprintf(stderr, "GPU load init failed: %s\n", err.c_str());
+    if (!load.Initialize(ctx, &error)) {
+        std::fprintf(stderr, "GPU load init failed: %s\n", error.c_str());
         return 1;
     }
 
-    int exitCode = 0;
-
-    if (opt.selfTest) {
-        const bool adapterOk = !(adapter.description.find("GameViewer") != std::string::npos ||
-                                 adapter.description.find("SudoMaker") != std::string::npos);
-        std::printf("{\n");
-        std::printf("  \"adapter\": {\"description\": \"%s\", \"vendorId\": %u, \"deviceId\": %u, \"refreshHz\": %.2f, \"width\": %d, \"height\": %d, \"physical\": %s},\n",
-                    adapter.description.c_str(), adapter.vendorId, adapter.deviceId, adapter.refreshHz,
-                    adapter.desktopWidth, adapter.desktopHeight, adapterOk ? "true" : "false");
-        std::printf("  \"tearingSupported\": %s,\n", ctx.IsTearingSupported() ? "true" : "false");
-        std::printf("  \"msaaSampleCount\": %u,\n", scene.GetMsaaSampleCount());
-
-        load.SetEnabled(true);
-        const bool calibOk = load.Calibrate(ctx, 4.0, &err);
-        const auto& rep = load.GetCalibrationReport();
-        // Measure 30 frames at 4.00 ms with timestamps per frame: one frame at a time, wait,
-        // then read the slot that was just used.
-        load.SetTargetGpuMs(4.0);
-        load.SetEnabled(true);
-        std::vector<double> measured;
-        double sumMeasured = 0.0;
-        int countMeasured = 0;
-        for (int f = 0; f < 30; ++f) {
-            ctx.BeginFrame();
-            const double tSec = f * 0.001;
-            SceneCameraInput cam{};
-            scene.Render(ctx, cam, tSec);
-            overlay.BeginFrame(tSec * 1000.0);
-            const uint32_t slot = static_cast<uint32_t>(f % 3);
-            load.RecordLoadPass(ctx, slot);
-            overlay.Render(ctx);
-            ctx.EndFrameAndPresent();
-            ctx.WaitForGpuIdle();
-            const double m = load.GetLastMeasuredGpuMs(slot);
-            if (m > 0.0) {
-                measured.push_back(m);
-                sumMeasured += m;
-                ++countMeasured;
-            }
-        }
-        const double meanMeasured = countMeasured > 0 ? sumMeasured / static_cast<double>(countMeasured) : 0.0;
-        const double maxErr = std::abs(meanMeasured - 4.0);
-        std::printf("  \"gpuCalibration\": {\"calibrated\": %s, \"converged\": %s, \"interceptMs\": %.4f, \"slopeMsPerIter\": %.6f, \"trimScale\": %.4f, \"iterationsAt4Ms\": %u, \"measuredAt4Ms\": %.4f, \"slopeRSquared\": %.6f},\n",
-                    calibOk ? "true" : "false", rep.converged ? "true" : "false", rep.interceptMs, rep.slopeMsPerIter,
-                    rep.trimScale, rep.iterationsAt4Ms, rep.measuredAt4Ms, rep.slopeRSquared);
-        std::printf("  \"gpuLoad30Frames\": {\"measuredMeanMs\": %.4f, \"absErrorMs\": %.4f, \"samples\": %d, \"passed\": %s},\n",
-                    meanMeasured, maxErr, countMeasured, (maxErr < 0.10) ? "true" : "false");
-
-        // 120-frame smoke without synthetic load.
-        load.SetEnabled(false);
-        std::vector<double> cpuTimes;
-        cpuTimes.reserve(120);
-        for (int f = 0; f < 120; ++f) {
-            const auto t0 = std::chrono::steady_clock::now();
-            ctx.BeginFrame();
-            const double tSec = f * 0.001;
-            SceneCameraInput cam{};
-            scene.Render(ctx, cam, tSec);
-            overlay.BeginFrame(tSec * 1000.0);
-            overlay.Render(ctx);
-            ctx.EndFrameAndPresent();
-            const auto t1 = std::chrono::steady_clock::now();
-            cpuTimes.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-        }
-        ctx.WaitForGpuIdle();
-        double meanCpu = 0.0;
-        for (double v : cpuTimes) meanCpu += v;
-        meanCpu /= static_cast<double>(cpuTimes.size());
-        std::printf("  \"smoke120Frames\": {\"meanCpuSubmitMs\": %.4f, \"frames\": 120, \"presentCalls\": %llu},\n",
-                    meanCpu, static_cast<unsigned long long>(ctx.GetPresentCallCount()));
-        std::printf("  \"passed\": %s\n", (adapterOk && calibOk && maxErr < 0.10) ? "true" : "false");
-        std::printf("}\n");
-        if (!(adapterOk && calibOk && maxErr < 0.10)) exitCode = 1;
-    }
-
-    if (opt.captureScreenshots) {
-        const std::string dir = opt.screenshotDir;
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        struct Shot {
-            std::string name;
-            LightingPreset preset;
-            bool flash;
-        };
-        Shot shots[3] = {
-            {"m2_bright_neutral.png", LightingPreset::BrightNeutral, false},
-            {"m2_dark_stress.png", LightingPreset::DarkStress, false},
-            {"m2_osltt_flash_active.png", LightingPreset::BrightNeutral, true},
-        };
-        bool allOk = true;
-        for (const auto& s : shots) {
-            scene.SetLightingPreset(s.preset);
-            // Warm-up 3 frames.
-            for (int i = 0; i < 3; ++i) {
-                ctx.BeginFrame();
-                SceneCameraInput cam{};
-                scene.Render(ctx, cam, 0.5);
-                overlay.BeginFrame(500.0);
-                overlay.Render(ctx);
-                ctx.EndFrameAndPresent();
-            }
-            // Capture frame: render, submit with export, then present.
-            if (!CaptureFrameToPng(ctx, scene, overlay, s.flash, 1.0, (std::filesystem::path(dir) / s.name).string(), &err)) {
-                std::fprintf(stderr, "Capture %s failed: %s\n", s.name.c_str(), err.c_str());
-                allOk = false;
-                exitCode = 1;
-            } else {
-                const auto sz = std::filesystem::file_size((std::filesystem::path(dir) / s.name), ec);
-                std::printf("Captured %s (%llu bytes)\n", s.name.c_str(), static_cast<unsigned long long>(sz));
-                if (ec || sz == 0) { allOk = false; exitCode = 1; }
-            }
-        }
-        if (!allOk) exitCode = 1;
-    }
-
-    if (opt.runSeconds > 0.0) {
-        if (opt.gpuLoadMs > 0.0) {
-            if (load.Calibrate(ctx, 4.0, &err)) {
-                load.SetTargetGpuMs(opt.gpuLoadMs);
-                load.SetEnabled(true);
-            }
-        } else {
-            load.SetEnabled(false);
-        }
-        const auto start = std::chrono::steady_clock::now();
-        int frame = 0;
-        while (true) {
-            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            if (elapsed >= opt.runSeconds) break;
-            if (!window.ProcessMessages()) break;
-            RawInputSnapshot ris;
-            window.DrainRawInput(ris);
-            if (window.WasKeyPressed('1')) scene.SetLightingPreset(LightingPreset::BrightNeutral);
-            if (window.WasKeyPressed('2')) scene.SetLightingPreset(LightingPreset::DarkStress);
-
-            ctx.BeginFrame();
-            SceneCameraInput cam{};
-            scene.Render(ctx, cam, elapsed);
-            // BeginFrame must run BEFORE Trigger so the trigger flags for this frame survive
-            // until Render() and the flash stays white for exactly two frames.
-            overlay.BeginFrame(elapsed * 1000.0);
-            if (ris.leftButtonClicked || window.WasKeyPressed('F')) {
-                overlay.Trigger(elapsed * 1000.0);
-            }
-            if (load.IsEnabled()) load.RecordLoadPass(ctx, static_cast<uint32_t>(frame % 3));
-            overlay.Render(ctx);
-            ctx.EndFrameAndPresent();
-            ++frame;
-        }
-        ctx.WaitForGpuIdle();
-        std::printf("Ran %d frames in %.3f s\n", frame, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    FrameRenderer frames(ctx, window, scene, overlay, load, *backend, opt.flashIntervalMs);
+    FILE* log = opt.selfTest ? stderr : stdout;
+    bool passed = true;
+    Json captureSummary;
+    if (opt.selfTest && !RunSelfTest(ctx, window, frames, scene, load, *backend, opt, cap)) passed = false;
+    if (!opt.screenshotDir.empty() && !CaptureScreenshots(ctx, window, frames, scene, opt, log)) passed = false;
+    if (opt.runSeconds > 0.0 && !window.ShouldQuit() && !RunTimed(ctx, window, frames, load, *backend, opt, log, captureSummary)) {
+        passed = false;
     }
 
     ctx.WaitForGpuIdle();
-    load.Shutdown();
-    overlay.Shutdown();
-    scene.Shutdown();
-    ctx.Shutdown();
-    window.Destroy();
-    return exitCode;
+    if (!opt.latencyReport.empty() && !WriteLatencyReport(opt, ctx, *backend, cap, std::move(captureSummary))) passed = false;
+    return passed ? 0 : 1;
 }

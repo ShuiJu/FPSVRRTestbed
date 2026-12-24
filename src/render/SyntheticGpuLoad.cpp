@@ -242,18 +242,11 @@ void SyntheticGpuLoad::SetTargetGpuMs(double ms) {
 // Records dispatch + timestamps for one slot and signals/waits until the GPU finished it so the
 // timestamp readback is valid.
 uint32_t SyntheticGpuLoad::MeasureSinglePass(Dx12Context& ctx, uint32_t iterations, uint32_t slot) {
-    // This uses the context's own command list (BeginFrame/EndFrameAndPresent) because command
-    // lists and allocators must stay bound to a single device/queue pair; drivers may reset the
-    // device if a bundle of cross-device resources is submitted.
-    ID3D12Device* device = ctx.GetDevice();
-    (void)device;
-    ctx.BeginFrame();
+    // Calibration dispatches compute only: no display pacing, Present, or latency markers.
+    ctx.BeginComputeFrame();
     ID3D12GraphicsCommandList* cl = ctx.GetCommandList();
 
-    // Make sure output buffer is in UAV state (it may have been in other state initially);
-    // it is created in UNORDERED_ACCESS and we keep it there.
-    D3D12_VIEWPORT vp{0, 0, 1.0f, 1.0f, 0.0f, 1.0f};
-    (void)vp;
+    // The output buffer stays in UNORDERED_ACCESS state.
     // Timestamp begin
     cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
     cl->SetComputeRootSignature(rootSignature_.Get());
@@ -268,7 +261,7 @@ uint32_t SyntheticGpuLoad::MeasureSinglePass(Dx12Context& ctx, uint32_t iteratio
     cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
     cl->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, queryReadback_.Get(),
                          static_cast<UINT64>(slot * 2) * sizeof(UINT64));
-    ctx.EndFrameAndPresent();
+    ctx.SubmitFrame(FrameOutput::ComputeOnly);
     ctx.WaitForGpuIdle();
 
     // Read timestamps from mapped readback.
@@ -284,7 +277,8 @@ uint32_t SyntheticGpuLoad::MeasureSinglePass(Dx12Context& ctx, uint32_t iteratio
     return static_cast<uint32_t>(ms * 1000.0); // microsecond resolution as uint32
 }
 
-bool SyntheticGpuLoad::Calibrate(Dx12Context& ctx, double targetMs, std::string* outError) {
+bool SyntheticGpuLoad::Calibrate(Dx12Context& ctx, double targetMs, const std::function<double()>& measureFrameMs,
+                                 std::string* outError) {
     if (!initialized_) {
         if (outError) *outError = "not initialized";
         return false;
@@ -391,26 +385,32 @@ bool SyntheticGpuLoad::Calibrate(Dx12Context& ctx, double targetMs, std::string*
     // If the measured time overshoots by err, we need delta = -err / slope fewer iterations:
     //   newIters = curIters - err / slope,  trimScale_new = trimScale * curIters / newIters.
     trimScale_ = 1.0;
+    enabled_ = true;
     double meanMeasured = 0.0;
-    for (int pass = 0; pass < 6; ++pass) {
-        const uint32_t curIters = GetIterationsForTarget(targetMs_);
-        std::vector<double> samples;
-        const int reps = 12;
-        for (int r = 0; r < reps; ++r) {
-            const uint32_t us = MeasureSinglePass(ctx, curIters, 0);
-            if (us > 0) samples.push_back(static_cast<double>(us) * 0.001);
+    constexpr int trimPasses = 6;
+    for (int pass = 0; pass < trimPasses; ++pass) {
+        currentIterations_ = GetIterationsForTarget(targetMs_);
+        double sum = 0.0;
+        int count = 0;
+        for (int r = 0; r < 12; ++r) {
+            const double ms = measureFrameMs();
+            if (ms > 0.0) {
+                sum += ms;
+                ++count;
+            }
         }
-        meanMeasured = 0.0;
-        for (double s : samples) meanMeasured += s;
-        if (!samples.empty()) meanMeasured /= static_cast<double>(samples.size());
+        if (count == 0) {
+            enabled_ = false;
+            if (outError) *outError = "calibration found no valid GPU timestamps in rendered frames";
+            return false;
+        }
+        meanMeasured = sum / count;
         const double err = meanMeasured - targetMs_;
-        if (std::abs(err) <= 0.02 || meanMeasured <= 0.05) break;
-        if (slopeMsPerIter_ <= 1e-12) break;
-        const double newIters = std::max(1.0, static_cast<double>(curIters) - err / slopeMsPerIter_);
-        trimScale_ = trimScale_ * static_cast<double>(curIters) / newIters;
-        trimScale_ = std::min(5.0, std::max(0.2, trimScale_));
+        if (std::abs(err) <= 0.02 || slopeMsPerIter_ <= 1e-12 || pass == trimPasses - 1) break;
+        const double curIters = static_cast<double>(currentIterations_);
+        const double newIters = std::max(1.0, curIters - err / slopeMsPerIter_);
+        trimScale_ = std::clamp(trimScale_ * curIters / newIters, 0.2, 5.0);
     }
-    currentIterations_ = GetIterationsForTarget(targetMs_);
 
     report_.calibrated = true;
     report_.converged = std::abs(meanMeasured - targetMs_) <= 0.10;
@@ -420,7 +420,7 @@ bool SyntheticGpuLoad::Calibrate(Dx12Context& ctx, double targetMs, std::string*
     report_.iterationsAt4Ms = currentIterations_;
     report_.measuredAt4Ms = meanMeasured;
     report_.slopeRSquared = r2;
-    if (!report_.converged) report_.notes = "residual above 0.10 ms at 4.00 ms target";
+    if (!report_.converged) report_.notes = "residual above 0.10 ms at the requested target";
     return true;
 }
 

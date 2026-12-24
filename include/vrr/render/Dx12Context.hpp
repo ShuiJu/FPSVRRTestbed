@@ -40,6 +40,8 @@ struct Dx12InitOptions {
     bool enableDebugLayer = false;
 };
 
+enum class FrameOutput { Present, Readback, ComputeOnly };
+
 class Dx12Context {
 public:
     Dx12Context();
@@ -56,16 +58,13 @@ public:
     void Shutdown();
 
     void BeginFrame();
-    void EndFrameAndPresent();
-
-    // Closes and submits the current frame's command list without presenting yet (used by
-    // --capture-screenshots so the back buffer can be read back before Present).
-    void SubmitFrameForCapture();
-    // Presents a frame previously submitted via SubmitFrameForCapture().
+    void BeginComputeFrame();
+    // Submit before reporting the end of render submission to the latency backend.
+    // Readback leaves the back buffer in RENDER_TARGET; ComputeOnly does not use it.
+    void SubmitFrame(FrameOutput output = FrameOutput::Present);
+    // Transitions a submitted readback frame to PRESENT after capture. Requires GPU idle.
+    void PrepareReadbackForPresent();
     void PresentSubmittedFrame();
-    // After FrameReadbackExporter, transitions the captured back buffer RENDER_TARGET ->
-    // PRESENT and presents the previously submitted frame. Requires GPU idle.
-    void PresentAfterCapture();
 
     void WaitForGpuIdle();
 
@@ -95,6 +94,8 @@ private:
     bool CreateSwapChain(const Dx12InitOptions& options, std::string* outError);
     bool CreateBackBufferViews(std::string* outError);
     void ReleaseSyncObjects();
+    void BeginFrameCommands(bool waitForSwapChain);
+    void FinishFrame();
 
     AdapterInfo adapterInfo_{};
     vrr::core::SyncMode syncMode_ = vrr::core::SyncMode::VRR_VSyncOn;
@@ -129,7 +130,6 @@ private:
     HRESULT lastPresentHr_ = S_OK;
     bool frameBegun_ = false;
     bool frameListClosed_ = false;
-    bool backBufferIsPresent_ = true;
     bool initialized_ = false;
 };
 

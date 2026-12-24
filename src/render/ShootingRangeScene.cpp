@@ -573,9 +573,6 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     barriers[1] = d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_RESOLVE_DEST,
                                       D3D12_RESOURCE_STATE_RENDER_TARGET);
     cmd->ResourceBarrier(2, barriers);
-
-    // Transition back buffer to PRESENT for the caller? The overlay draws into it as RENDER_TARGET;
-    // the app/caller transitions back to PRESENT before EndFrameAndPresent via MarkBackBufferPresent.
 }
 
 } // namespace vrr::render

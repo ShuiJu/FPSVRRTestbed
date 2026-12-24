@@ -1,4 +1,5 @@
 #include "vrr/render/Dx12Context.hpp"
+#include "vrr/render/D3D12Helpers.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,6 +11,15 @@ using Microsoft::WRL::ComPtr;
 namespace vrr::render {
 
 namespace {
+
+std::string Utf8(const wchar_t* text) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1) return {};
+    std::string result(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, result.data(), size, nullptr, nullptr);
+    result.pop_back();
+    return result;
+}
 
 std::string Lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -70,17 +80,14 @@ bool Dx12Context::QueryBestPhysicalAdapter(AdapterInfo& outInfo, std::string& ou
         DXGI_ADAPTER_DESC1 desc{};
         if (FAILED(ad->GetDesc1(&desc))) return;
         if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) return;
-        const std::wstring wdesc(desc.Description);
-        std::string descNarrow;
-        descNarrow.reserve(wdesc.size());
-        for (wchar_t wc : wdesc) descNarrow.push_back(static_cast<char>(wc & 0xFF));
-        if (IsVirtualAdapterName(descNarrow)) return;
+        auto description = Utf8(desc.Description);
+        if (IsVirtualAdapterName(description)) return;
 
         Candidate c;
         c.adapter = ad;
         c.info.vendorId = desc.VendorId;
         c.info.deviceId = desc.DeviceId;
-        c.info.description = descNarrow;
+        c.info.description = std::move(description);
         c.info.dedicatedVideoMemoryMb = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ull * 1024ull);
         c.score = IsRealVendor(desc.VendorId) ? 50 : 10;
 
@@ -89,9 +96,7 @@ bool Dx12Context::QueryBestPhysicalAdapter(AdapterInfo& outInfo, std::string& ou
             c.score += 100;
             DXGI_OUTPUT_DESC odesc{};
             if (SUCCEEDED(output->GetDesc(&odesc))) {
-                const std::wstring oname(odesc.DeviceName);
-                c.info.outputName.clear();
-                for (wchar_t wc : oname) c.info.outputName.push_back(static_cast<char>(wc & 0xFF));
+                c.info.outputName = Utf8(odesc.DeviceName);
                 c.info.desktopLeft = odesc.DesktopCoordinates.left;
                 c.info.desktopTop = odesc.DesktopCoordinates.top;
                 c.info.desktopWidth = odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left;
@@ -411,6 +416,14 @@ D3D12_CPU_DESCRIPTOR_HANDLE Dx12Context::GetCurrentBackBufferRtv() const {
 }
 
 void Dx12Context::BeginFrame() {
+    BeginFrameCommands(true);
+}
+
+void Dx12Context::BeginComputeFrame() {
+    BeginFrameCommands(false);
+}
+
+void Dx12Context::BeginFrameCommands(bool waitForSwapChain) {
     if (!initialized_ || frameBegun_) return;
     // frameIndex_ keeps in sync with swapchain back buffer index.
     frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
@@ -421,7 +434,7 @@ void Dx12Context::BeginFrame() {
         }
     }
     // Wait for swapchain frame latency object to avoid DXGI queueing growth.
-    if (frameLatencyWaitable_) {
+    if (waitForSwapChain && frameLatencyWaitable_) {
         WaitForSingleObjectEx(frameLatencyWaitable_, 1000, TRUE);
     }
     commandAllocators_[frameIndex_]->Reset();
@@ -430,74 +443,38 @@ void Dx12Context::BeginFrame() {
     frameListClosed_ = false;
 }
 
-void Dx12Context::EndFrameAndPresent() {
-    if (!initialized_ || !frameBegun_) return;
-    if (!frameListClosed_) {
-        // Scene + overlay leave the current back buffer in RENDER_TARGET state; transition it to
-        // PRESENT before closing the command list.
-        ID3D12Resource* bb = GetCurrentBackBuffer();
-        if (bb) {
-            D3D12_RESOURCE_BARRIER b{};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = bb;
-            b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            commandList_->ResourceBarrier(1, &b);
-        }
-        HRESULT hr = commandList_->Close();
-        if (SUCCEEDED(hr)) {
-            ID3D12CommandList* lists[] = {commandList_.Get()};
-            commandQueue_->ExecuteCommandLists(1, lists);
-        }
-        frameListClosed_ = true;
-    }
-    PresentSubmittedFrame();
-}
-
-void Dx12Context::SubmitFrameForCapture() {
+void Dx12Context::SubmitFrame(FrameOutput output) {
     if (!initialized_ || !frameBegun_ || frameListClosed_) return;
-    // Leave the back buffer in RENDER_TARGET so FrameReadbackExporter can read it.
-    frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
-    HRESULT hr = commandList_->Close();
+    if (output == FrameOutput::Present) {
+        const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                 D3D12_RESOURCE_STATE_PRESENT);
+        commandList_->ResourceBarrier(1, &barrier);
+    }
+    const HRESULT hr = commandList_->Close();
     if (SUCCEEDED(hr)) {
         ID3D12CommandList* lists[] = {commandList_.Get()};
         commandQueue_->ExecuteCommandLists(1, lists);
     }
     frameListClosed_ = true;
+    if (output == FrameOutput::ComputeOnly) FinishFrame();
 }
 
-void Dx12Context::PresentAfterCapture() {
-    if (!initialized_ || !frameListClosed_) return;
-    // The frame command list was already submitted and the GPU idled; re-record a tiny
-    // transition list using the same allocator.
-    const uint32_t idx = swapChain_->GetCurrentBackBufferIndex();
-    if (commandAllocators_[idx] && commandList_) {
-        commandAllocators_[idx]->Reset();
-        commandList_->Reset(commandAllocators_[idx].Get(), nullptr);
-        ID3D12Resource* bb = backBuffers_[idx].Get();
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = bb;
-        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        commandList_->ResourceBarrier(1, &b);
-        if (SUCCEEDED(commandList_->Close())) {
-            ID3D12CommandList* lists[] = {commandList_.Get()};
-            commandQueue_->ExecuteCommandLists(1, lists);
-        }
-        commandQueue_->Signal(fence_.Get(), nextFenceValue_++);
+void Dx12Context::PrepareReadbackForPresent() {
+    if (!frameBegun_ || !frameListClosed_) return;
+    // The readback is done and the GPU is idle, so the frame's allocator can be reused.
+    commandAllocators_[frameIndex_]->Reset();
+    commandList_->Reset(commandAllocators_[frameIndex_].Get(), nullptr);
+    const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                             D3D12_RESOURCE_STATE_PRESENT);
+    commandList_->ResourceBarrier(1, &barrier);
+    if (SUCCEEDED(commandList_->Close())) {
+        ID3D12CommandList* lists[] = {commandList_.Get()};
+        commandQueue_->ExecuteCommandLists(1, lists);
     }
-    lastPresentHr_ = swapChain_->Present(1, 0);
-    ++presentCallCount_;
-    frameBegun_ = false;
-    frameListClosed_ = false;
 }
 
 void Dx12Context::PresentSubmittedFrame() {
-    if (!initialized_) return;
-    const uint32_t idx = swapChain_->GetCurrentBackBufferIndex();
+    if (!frameBegun_ || !frameListClosed_) return;
     UINT presentFlags = 0;
     UINT syncInterval = 1;
     switch (syncMode_) {
@@ -520,10 +497,13 @@ void Dx12Context::PresentSubmittedFrame() {
     }
     lastPresentHr_ = swapChain_->Present(syncInterval, presentFlags);
     ++presentCallCount_;
+    FinishFrame();
+}
 
+void Dx12Context::FinishFrame() {
     const uint64_t value = nextFenceValue_++;
     commandQueue_->Signal(fence_.Get(), value);
-    if (idx < 3) fenceValues_[idx] = value;
+    fenceValues_[frameIndex_] = value;
     frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
     frameBegun_ = false;
     frameListClosed_ = false;
