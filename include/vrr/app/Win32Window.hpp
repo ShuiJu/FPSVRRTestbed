@@ -9,7 +9,9 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vrr::app {
@@ -30,7 +32,8 @@ public:
     Win32Window(const Win32Window&) = delete;
     Win32Window& operator=(const Win32Window&) = delete;
 
-    bool Create(const std::wstring& title, int x, int y, int width, int height, std::string* outError = nullptr);
+    bool Create(const std::wstring& title, int x, int y, int width, int height,
+                std::string* outError = nullptr, bool visible = true);
     void Destroy();
 
     HWND GetHwnd() const { return hwnd_; }
@@ -40,7 +43,12 @@ public:
     bool ProcessMessages();
     void DrainRawInput(RawInputSnapshot& out);
     bool WasKeyPressed(int vk) const;
+    bool IsKeyDown(int vk) const { return vk >= 0 && vk < 256 && keyDown_[vk]; }
     void ClearKeyEdges();
+
+    using WndProcHook = std::function<LRESULT(HWND, UINT, WPARAM, LPARAM)>;
+    void SetExternalWndProcHook(WndProcHook hook) { externalHook_ = std::move(hook); }
+    void SetClientCursorHidden(bool hidden);
     void RequestQuit() { quitRequested_ = true; }
     bool ShouldQuit() const { return quitRequested_; }
 
@@ -56,6 +64,9 @@ private:
     int height_ = 0;
     bool quitRequested_ = false;
     bool rawInputRegistered_ = false;
+    bool visible_ = false;
+    bool cursorHidden_ = false;
+    WndProcHook externalHook_;
     std::vector<uint64_t> rawInputBuffer_;
     bool keyDown_[256] = {};
     bool keyPressedEdge_[256] = {};

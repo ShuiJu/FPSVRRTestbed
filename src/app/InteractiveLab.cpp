@@ -1,0 +1,449 @@
+#include "vrr/app/InteractiveLab.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <locale>
+#include <nlohmann/json.hpp>
+#include <utility>
+
+namespace vrr::app {
+namespace {
+using namespace core;
+using namespace std::chrono_literals;
+using latency::ShouldBypassExternalFramePacer;
+
+constexpr size_t kSyntheticFrames = 4096;
+
+std::string PathUtf8(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return {text.begin(), text.end()};
+}
+
+WarpOptions PresetOptions(StabilityPreset preset, double avgFps) {
+    const auto profile = StabilityProfile::FromPreset(preset, avgFps / 300.0);
+    WarpOptions options;
+    options.targetAvgFps = profile.targetAvgFps;
+    options.targetLow1Fps = profile.low1Fps;
+    options.targetHigh1Fps = profile.high1Fps;
+    return options;
+}
+
+uint8_t HeldMovementKeys(const Win32Window& window) {
+    uint8_t mask = WasdNone;
+    if (window.IsKeyDown('W')) mask |= WasdW;
+    if (window.IsKeyDown('A')) mask |= WasdA;
+    if (window.IsKeyDown('S')) mask |= WasdS;
+    if (window.IsKeyDown('D')) mask |= WasdD;
+    return mask;
+}
+} // namespace
+
+InteractiveLab::InteractiveLab(render::Dx12Context& ctx, Win32Window& window, render::ShootingRangeScene& scene,
+                               render::OslttFlashOverlay& overlay, render::SyntheticGpuLoad& load,
+                               latency::ILowLatencyBackend& backend)
+    : ctx_(ctx), window_(window), scene_(scene), overlay_(overlay), load_(load), backend_(backend),
+      motion_(ctx.GetAdapterInfo().refreshHz) {}
+
+InteractiveLab::~InteractiveLab() {
+    window_.SetExternalWndProcHook({});
+    window_.SetClientCursorHidden(false);
+}
+
+bool InteractiveLab::Initialize(std::string* outError) {
+    if (!console_.Initialize(ctx_, window_.GetHwnd(), outError)) return false;
+    window_.SetExternalWndProcHook([this](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        return console_.HandleMessage(hwnd, msg, wParam, lParam);
+    });
+    state_.osltt.lighting = scene_.GetLightingPreset();
+    state_.osltt.flash = overlay_.GetConfig();
+    state_.osltt.viewportHeight = static_cast<int>(ctx_.GetHeight());
+    state_.latency.sync = ctx_.GetSyncMode();
+    state_.latency.mode = backend_.GetMode();
+    state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
+    state_.latency.cap = latency::ComputeReflexAutoCap(ctx_.GetAdapterInfo().refreshHz);
+    state_.latency.telemetry = backend_.PollTelemetry();
+    UpdateProfile(false);
+    return true;
+}
+
+void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGpuMs) {
+    interactive_ = true;
+    visible_ = true;
+    calibratedGpu_ = gpuCalibrationReady;
+    state_.wave.gpuBound = gpuCalibrationReady && initialGpuMs > 0.0;
+    if (initialGpuMs > 0.0) state_.wave.gpuTargetMs = std::clamp(initialGpuMs, 0.5, 12.0);
+    if (!gpuCalibrationReady) state_.wave.status = "GPU 负载校准失败，当前仅使用 CPU 步调。";
+    pacer_.Calibrate();
+    state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
+}
+
+void InteractiveLab::SelectScreenshot(std::optional<ui::ConsoleTab> tab, bool playback) {
+    visible_ = tab.has_value();
+    if (tab) console_.SelectTab(*tab);
+    console_.SkipFrame();
+    ui::ConsoleActions actions;
+    actions.playScore = playback;
+    actions.stopScore = !playback;
+    motion_.Apply(state_, actions, 0.0);
+}
+
+void InteractiveLab::UpdateProfile(bool useSource) {
+    auto& tab = state_.wave;
+    const bool imported = useSource && !wave_.source.empty();
+    auto result = imported ? WarpFrametimeSequence(wave_.source, tab.options)
+                           : GenerateWarpedProfile(kSyntheticFrames, tab.options);
+    if (!result.ok) {
+        tab.status = "无法生成波形：请确认帧率为正，且 1% Low ≤ 平均值 ≤ 1% High。\n" + result.error;
+        return;
+    }
+    tab.status.clear();
+    tab.stats = ComputeFrametimeStats(result.warpedMs);
+    tab.envelope = CheckRefreshEnvelope(tab.stats.avgFps, tab.stats.high1Fps, ctx_.GetAdapterInfo().refreshHz);
+    tab.envelope.estimatedCapHitRatio = EstimateCapHitRatio(result.warpedMs, tab.envelope.displayHz);
+    tab.envelope.willCapHit = tab.envelope.willCapHit || tab.envelope.estimatedCapHitRatio > 0.0;
+    tab.psdR = imported && result.warpedMs.size() > 2
+        ? std::optional(ComputePsdCorrelation(result.detrendedSourceMs, result.warpedMs)) : std::nullopt;
+    tab.sourceFrames = imported ? wave_.source.size() : 0;
+    if (!imported) tab.sourceFormat.clear();
+    tab.previewOffset = 0;
+    wave_.profile = std::move(result.warpedMs);
+    tab.profile = wave_.profile;
+    wave_.profileIndex = 0;
+}
+
+void InteractiveLab::ApplyScale(int hz) {
+    auto& tab = state_.wave;
+    auto& settings = tab.options;
+    const auto envelope = CheckRefreshEnvelope(settings.targetAvgFps, settings.targetHigh1Fps, hz);
+    const double displayHz = ctx_.GetAdapterInfo().refreshHz;
+    const double ceiling = 0.98 * std::min(static_cast<double>(hz), displayHz);
+    if (wave_.profile.empty() || ceiling <= 0.0) return;
+    // Uniform scaling preserves the captured pattern (including PSD and alpha) and protects even its fastest frame.
+    const double scale = std::min(envelope.standardAvgFpsForHz / tab.stats.avgFps,
+                                  ceiling / MsToFps(tab.stats.minMs));
+    settings.targetLow1Fps = tab.stats.low1P1Fps * scale;
+    settings.targetHigh1Fps = tab.stats.high1Fps * scale;
+    settings.targetAvgFps = tab.stats.avgFps * scale;
+    tab.preset = StabilityPreset::Custom;
+    for (double& ms : wave_.profile) ms /= scale;
+    tab.stats = ComputeFrametimeStats(wave_.profile);
+    tab.envelope = CheckRefreshEnvelope(tab.stats.avgFps, tab.stats.high1Fps, displayHz);
+    tab.envelope.estimatedCapHitRatio = EstimateCapHitRatio(wave_.profile, displayHz);
+    tab.envelope.willCapHit = tab.envelope.willCapHit || tab.envelope.estimatedCapHitRatio > 0.0;
+    tab.status.clear();
+    wave_.profileIndex = 0;
+}
+
+void InteractiveLab::RecordFrameInterval() {
+    const int64_t now = FramePacer::QueryCounter();
+    if (wave_.lastQpc != 0) {
+        const double interval = 1000.0 * static_cast<double>(now - wave_.lastQpc) /
+                                static_cast<double>(FramePacer::QueryFrequency());
+        wave_.live[wave_.liveOffset] = static_cast<float>(interval);
+        wave_.liveOffset = (wave_.liveOffset + 1) % wave_.live.size();
+        wave_.liveCount = std::min(wave_.liveCount + 1, wave_.live.size());
+        state_.wave.liveMs = {wave_.live.data(), wave_.liveCount};
+        state_.wave.liveOffset = wave_.liveCount == wave_.live.size() ? static_cast<int>(wave_.liveOffset) : 0;
+    }
+    wave_.lastQpc = now;
+}
+
+void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
+    auto& tab = state_.wave;
+    if (actions.importCapture) {
+        auto imported = ImportCaptureFile(tab.importPath.data());
+        if (imported.ok && !imported.data.msBetweenPresents.empty()) {
+            wave_.source = std::move(imported.data.msBetweenPresents);
+            tab.sourceFormat = std::move(imported.data.sourceFormat);
+            UpdateProfile(true);
+        } else {
+            tab.status = "未能导入帧时间：" + imported.error;
+        }
+    } else if (actions.generateAr) {
+        wave_.source.clear();
+        ++tab.options.syntheticSeed;
+        UpdateProfile(false);
+    } else if (actions.scaleForHz > 0) {
+        ApplyScale(actions.scaleForHz);
+    } else if (actions.profileChanged) {
+        UpdateProfile(!wave_.source.empty());
+    }
+    if (actions.hitchFrames > 0 && actions.hitchMs > 0.0) {
+        wave_.hitchMs = actions.hitchMs;
+        wave_.hitchFrames = actions.hitchFrames;
+    }
+    if (actions.capture) StartCapture();
+    if (actions.exportCsv) ExportCapture(false);
+    if (actions.exportJson) ExportCapture(true);
+    if (actions.startBlind && state_.blind.preset == 4 && !calibratedGpu_) {
+        state_.blind.status = "此预设需要已校准的 GPU 负载，无法开始实验。";
+        actions.startBlind = false;
+    }
+    motion_.Apply(state_, actions, timeSec);
+    if (actions.startBlind && motion_.ActivePreset()) {
+        const auto& preset = *motion_.ActivePreset();
+        LoadModulatorConfig config;
+        config.bottleneck = preset.gpuBound ? BottleneckMode::GpuBound : BottleneckMode::CpuPaced;
+        if (preset.allowHitch) config.hitches.push_back({HitchTriggerType::Timestamp, 0.8, 0.0, preset.hitchMs});
+        auto options = PresetOptions(preset.stability, preset.targetAvgFps);
+        if (!preset.intentionalCapHit) {
+            const auto envelope = CheckRefreshEnvelope(options.targetAvgFps, options.targetHigh1Fps, preset.displayHz);
+            options.targetAvgFps *= envelope.recommendedScale;
+            options.targetHigh1Fps *= envelope.recommendedScale;
+            options.targetLow1Fps *= envelope.recommendedScale;
+        }
+        config.baseFps = options.targetAvgFps;
+        wave_.blindModulator.Configure(config);
+        auto profile = GenerateWarpedProfile(kSyntheticFrames, options);
+        wave_.blindModulator.SetAlphaPattern(std::move(profile.alphaPattern));
+        scene_.SetLightingPreset(render::LightingPreset::BrightNeutral);
+    }
+    requestFlash_ = actions.flash;
+}
+
+void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input) {
+    requestFlash_ = false;
+    RecordFrameInterval();
+    motion_.Advance(state_, timeSec);
+    if (!interactive_) {
+        if (visible_) {
+            if (console_.ActiveTab() == ui::ConsoleTab::Latency) state_.latency.telemetry = backend_.PollTelemetry();
+            console_.Build(state_, false);
+        } else {
+            console_.SkipFrame();
+        }
+        return;
+    }
+
+    CollectCapture();
+    const bool activeBlind = motion_.ActivePreset() != nullptr;
+    if (!activeBlind && (window_.WasKeyPressed(VK_TAB) || window_.WasKeyPressed(VK_F1))) visible_ = !visible_;
+    const bool showUI = motion_.AwaitsVote() || (visible_ && !motion_.SuppressesConsole());
+    if (showUI) {
+        if (!activeBlind && console_.ActiveTab() == ui::ConsoleTab::Latency && timeSec >= nextTelemetrySec_) {
+            state_.latency.telemetry = backend_.PollTelemetry();
+            nextTelemetrySec_ = timeSec + 0.15;
+        }
+        ApplyActions(console_.Build(state_, motion_.AwaitsVote()), timeSec);
+    } else {
+        console_.SkipFrame();
+    }
+
+    if (!activeBlind && !motion_.ActivePreset()) {
+        if (!console_.WantsKeyboard()) {
+            if (window_.WasKeyPressed('1')) state_.osltt.lighting = render::LightingPreset::BrightNeutral;
+            if (window_.WasKeyPressed('2')) state_.osltt.lighting = render::LightingPreset::DarkStress;
+        }
+        const bool keyboard = !console_.WantsKeyboard();
+        const bool mouse = !console_.WantsMouse();
+        const bool scoreClick = mouse && !state_.score.freeAim && input.leftButtonClicked && visible_ &&
+                                console_.ActiveTab() == ui::ConsoleTab::Score;
+        motion_.ReadInput(state_.score, timeSec, input, keyboard ? HeldMovementKeys(window_) : uint8_t{0},
+                          mouse, scoreClick || (keyboard && window_.WasKeyPressed(VK_SPACE)));
+    }
+    if (motion_.SuppressesConsole()) console_.SkipFrame();
+    window_.SetClientCursorHidden(motion_.SuppressesConsole() || (!visible_ && !motion_.AwaitsVote()));
+    UpdateStimulus(timeSec);
+}
+
+void InteractiveLab::RenderConsole() { console_.Render(ctx_); }
+
+bool InteractiveLab::IsBlack() const { return interactive_ && motion_.MasksScene(); }
+
+bool InteractiveLab::AllowsOpticalOverlay() const {
+    return motion_.ActivePreset() == nullptr && !motion_.SuppressesConsole();
+}
+
+double InteractiveLab::SceneTime(double normalTimeSec) const {
+    return motion_.SceneTime(normalTimeSec);
+}
+
+render::SceneCameraInput InteractiveLab::Camera() const { return motion_.Camera(); }
+
+void InteractiveLab::Pace() {
+    if (nextIntervalMs_ > 0.0) pacer_.WaitFrame(nextIntervalMs_);
+}
+
+void InteractiveLab::UpdateStimulus(double timeSec) {
+    const auto* preset = motion_.ActivePreset();
+    const auto epoch = motion_.StimulusEpoch();
+    const bool black = motion_.MasksScene();
+    const bool playBlind = motion_.PlaysBlind();
+    auto sync = motion_.StimulusSync().value_or(preset ? SyncMode::VRR_VSyncOn : state_.latency.sync);
+    const bool resetPacing = ctx_.GetSyncMode() != sync || epoch != stimulusEpoch_ || pacer_.GetMode() != state_.latency.pacing;
+    ctx_.SetSyncMode(sync);
+    if (pacer_.GetMode() != state_.latency.pacing) pacer_.SetMode(state_.latency.pacing);
+    if (resetPacing) {
+        pacer_.Reset();
+        refreshRemainder_ = 0.0;
+    }
+    if (!preset) {
+        const auto mode = state_.latency.mode;
+        if (backend_.IsSupported() && backend_.GetMode() != mode) {
+            if (backend_.SetMode(mode)) {
+                state_.latency.status.clear();
+                state_.latency.telemetry = backend_.PollTelemetry();
+            } else {
+                state_.latency.mode = backend_.GetMode();
+                state_.latency.status = "低延迟模式切换失败：" + backend_.PollTelemetry().statusMessage;
+            }
+        }
+        scene_.SetLightingPreset(state_.osltt.lighting);
+        overlay_.Configure(state_.osltt.flash);
+    }
+
+    const double refreshMs = FpsToMs(ctx_.GetAdapterInfo().refreshHz);
+    const bool gpu = !black && calibratedGpu_ && (preset ? preset->gpuBound : state_.wave.gpuBound);
+    if (black) {
+        load_.SetEnabled(false);
+        nextIntervalMs_ = refreshMs;
+        return;
+    }
+
+    const auto pose = motion_.Camera();
+    auto& tab = state_.wave;
+    double interval = 0.0;
+    if (playBlind) {
+        if (epoch != stimulusEpoch_) {
+            wave_.blindModulator.Reset();
+            stimulusEpoch_ = epoch;
+        }
+        interval = wave_.blindModulator.NextTargetFrametimeMs(pose.yawDeg, pose.pitchDeg, SceneTime(timeSec));
+    } else {
+        const double yaw = std::remainder(pose.yawDeg - 42.5, 360.0);
+        const double weight = std::exp(-(yaw * yaw) / (2.0 * 15.0 * 15.0));
+        const double multiplier = tab.yawSector ? 1.0 / (1.0 - tab.fpsDropRatio * weight) : 1.0;
+        interval = wave_.profile[wave_.profileIndex] * multiplier;
+        if (++wave_.profileIndex == wave_.profile.size()) wave_.profileIndex = 0;
+        if (wave_.hitchFrames > 0) {
+            interval += wave_.hitchMs;
+            --wave_.hitchFrames;
+        }
+    }
+    if (gpu) {
+        const double base = preset ? 4.0 : tab.gpuTargetMs;
+        const double nominalMs = FpsToMs(preset ? wave_.blindModulator.GetLastBaseFps() : tab.stats.avgFps);
+        const double target = std::max(0.5, base + interval - nominalMs);
+        if (!load_.IsEnabled() || load_.GetTargetGpuMs() != target) load_.SetTargetGpuMs(target);
+    } else {
+        load_.SetEnabled(false);
+    }
+    if (ShouldBypassExternalFramePacer(backend_.GetMode(), gpu ? load_.GetTargetGpuMs() : 0.0)) {
+        if (nextIntervalMs_ > 0.0) pacer_.Reset();
+        nextIntervalMs_ = 0.0;
+        return;
+    }
+    if (sync == SyncMode::Fixed_VSyncOn && refreshMs > 0.0) {
+        // Model a fixed refresh lattice while preserving the long-term average within one refresh.
+        const double ticks = std::max(1.0, interval / refreshMs) + refreshRemainder_;
+        const double steps = std::round(ticks);
+        refreshRemainder_ = ticks - steps;
+        interval = steps * refreshMs;
+    }
+    nextIntervalMs_ = interval;
+}
+
+void InteractiveLab::StartCapture() {
+    if (state_.osltt.captureRunning) return;
+    auto& tab = state_.osltt;
+    tab.captureRunning = true;
+    tab.status = "正在采集 5 秒显示数据…";
+    std::promise<CaptureResult> done;
+    captureResult_ = done.get_future();
+    captureThread_ = std::jthread([done = std::move(done)](std::stop_token stop) mutable {
+        done.set_value(Capture(stop));
+    });
+}
+
+InteractiveLab::CaptureResult InteractiveLab::Capture(std::stop_token stop) {
+    CaptureResult report;
+    const auto dir = std::filesystem::path(VRR_REPORT_DIR);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        report.error = "无法创建报告目录：" + ec.message();
+        return report;
+    }
+    PresentMonLaunchConfig cfg;
+    cfg.processId = GetCurrentProcessId();
+    cfg.outputCsvPath = PathUtf8(dir / "presentmon-5s.csv");
+    cfg.stopAfterSec = 5.0;
+    PresentMonSession session;
+    if (!session.Start(cfg, &report.error)) return report;
+    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline && session.IsRunning()) {
+        std::this_thread::sleep_for(20ms);
+    }
+    const bool timedOut = !stop.stop_requested() && session.IsRunning();
+    if (!session.Stop(5000, &report.error)) return report;
+    if (stop.stop_requested()) return report;
+    if (timedOut) {
+        report.error = "5 秒采集未能在截止时间前完成。";
+        return report;
+    }
+    const auto recorded = session.ReadCapturedCsv();
+    if (!recorded.ok) {
+        report.error = recorded.error;
+        return report;
+    }
+    const auto& data = recorded.data;
+    const auto summary = BuildLatencySummary(data);
+    if (!data.presentMode.empty()) report.flip = summary.independentFlipRatio;
+    if (summary.displayStats.count > 1) report.displayStdDev = summary.displayStats.stdDevMs;
+    if (!data.msUntilDisplayed.empty()) report.displayLatency = summary.msUntilDisplayedMeanMs;
+    if (!data.animationError.empty()) {
+        double sum = 0.0;
+        for (const double error : data.animationError) sum += std::abs(error);
+        report.animationError = sum;
+    }
+    return report;
+}
+
+void InteractiveLab::CollectCapture() {
+    if (!captureResult_.valid() || captureResult_.wait_for(0s) != std::future_status::ready) return;
+    auto result = captureResult_.get();
+    auto& tab = state_.osltt;
+    tab.captureRunning = false;
+    if (!result.error.empty()) {
+        tab.status = "采集失败，请检查 PresentMon 2.4.1 和 ETW 权限。\n" + result.error;
+        return;
+    }
+    tab.independentFlipRatio = result.flip;
+    tab.displayStdDevMs = result.displayStdDev;
+    tab.animationErrorMs = result.animationError;
+    tab.untilDisplayedMs = result.displayLatency;
+    tab.captureAvailable = true;
+    tab.status = "采集完成，原始数据已写入 reports/presentmon-5s.csv。";
+}
+
+void InteractiveLab::ExportCapture(bool json) {
+    auto& tab = state_.osltt;
+    if (!tab.captureAvailable) return;
+    const char* file = json ? "presentmon-summary.json" : "presentmon-summary.csv";
+    std::ofstream out(std::filesystem::path(VRR_REPORT_DIR) / file);
+    out.imbue(std::locale::classic());
+    const std::pair<const char*, std::optional<double>> metrics[] = {
+        {"independent_flip_ratio", tab.independentFlipRatio}, {"display_change_stddev_ms", tab.displayStdDevMs},
+        {"total_abs_animation_error_ms", tab.animationErrorMs}, {"until_displayed_mean_ms", tab.untilDisplayedMs},
+    };
+    if (json) {
+        nlohmann::json payload;
+        for (const auto& [label, value] : metrics) payload[label] = value ? nlohmann::json(*value) : nullptr;
+        out << payload.dump(2) << '\n';
+    } else {
+        out << "metric,value\n" << std::setprecision(10);
+        for (const auto& [label, value] : metrics) {
+            out << label << ',';
+            if (value) out << *value;
+            out << '\n';
+        }
+    }
+    out.close();
+    tab.status = out ? std::string("汇总已导出至 reports/") + file : "无法写出汇总文件。";
+}
+
+} // namespace vrr::app

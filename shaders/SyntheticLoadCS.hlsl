@@ -33,6 +33,5 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
         v3 = asfloat(asuint(v3) ^ ((bits >> 8) & 0x00ffffffu));
     }
 
-    uint outIdx = i & 255u;
-    g_Output[outIdx] = acc ^ asuint(v0 + v1 + v2 + v3 + v4);
+    g_Output[i] = acc ^ asuint(v0 + v1 + v2 + v3 + v4);
 }

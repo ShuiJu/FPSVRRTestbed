@@ -36,7 +36,6 @@ private:
     int64_t qpcFreq_ = 0;
     int64_t targetTicks_ = 0;
     int64_t lastReturnTicks_ = 0;
-    bool initialized_ = false;
 };
 
 } // namespace vrr::core

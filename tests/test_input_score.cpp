@@ -256,6 +256,18 @@ VRR_TEST(input_score, virtual_downsample_alias) {
     VRR_CHECK(p1000.SampleAtTime(0.5005).yawDeg != p1000.SampleAtTime(0.5015).yawDeg);
 }
 
+VRR_TEST(input_score, virtual_polling_keeps_final_partial_bucket_without_lookahead) {
+    InputScoreData score;
+    score.samples = {{0, 0, 0, WasdNone}, {1500, 10, 0, WasdNone}, {2400, 15, 0, WasdNone}};
+    ScorePlayer player;
+    player.SetPlaybackMode(PlaybackMode::RawDiscrete);
+    player.SetVirtualDownsampleHz(500.0);
+    VRR_CHECK(player.LoadScore(score));
+    VRR_CHECK_NEAR(player.SampleAtTime(0.0019).yawDeg, 0.0, 1e-12);
+    VRR_CHECK_NEAR(player.SampleAtTime(0.0021).yawDeg, 10.0 * score.meta.mYaw, 1e-12);
+    VRR_CHECK_NEAR(player.SampleAtTime(0.0024).yawDeg, 25.0 * score.meta.mYaw, 1e-12);
+}
+
 VRR_TEST(input_score, vrrscore_roundtrip_and_corruption) {
     InputScoreData sc;
     sc.meta.dpi = 3200;

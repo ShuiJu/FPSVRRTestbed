@@ -13,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "vrr/app/InteractiveLab.hpp"
 #include "vrr/app/Win32Window.hpp"
 #include "vrr/core/FramePacer.hpp"
 #include "vrr/core/TelemetryAnalyzer.hpp"
@@ -35,6 +36,7 @@ using Json = nlohmann::json;
 
 struct Options {
     bool selfTest = false;
+    bool headless = false;
     std::filesystem::path screenshotDir;
     std::filesystem::path latencyReport;
     std::filesystem::path presentMonCsv;
@@ -89,6 +91,7 @@ Options ParseArgs(int argc, wchar_t** argv) {
             return n;
         };
         if (arg == L"--self-test") o.selfTest = true;
+        else if (arg == L"--headless") o.headless = true;
         else if (arg == L"--capture-screenshots") o.screenshotDir = needValue();
         else if (arg == L"--capture-latency-report") o.latencyReport = needValue();
         else if (arg == L"--presentmon-csv") o.presentMonCsv = needValue();
@@ -130,60 +133,80 @@ public:
         : ctx_(ctx), window_(window), scene_(scene), overlay_(overlay), load_(load), backend_(backend),
           flashIntervalMs_(flashIntervalMs) {}
 
-    uint32_t Render(double timeSec) {
-        const uint32_t slot = RecordAndSubmit(timeSec, FrameOutput::Present, false);
+    uint32_t Render(double timeSec, InteractiveLab* lab = nullptr, bool forceFlash = false) {
+        const uint32_t slot = RecordAndSubmit(timeSec, FrameOutput::Present, forceFlash, lab);
         Present();
         return slot;
     }
 
     double MeasureGpuLoad(double timeSec) {
-        const uint32_t slot = Render(timeSec);
+        const uint32_t slot = RecordAndSubmit(timeSec, FrameOutput::Present, false, nullptr);
         ctx_.WaitForGpuIdle();
-        return load_.GetLastMeasuredGpuMs(slot);
+        const double ms = load_.GetLastMeasuredGpuMs(slot);
+        Present();
+        return ms;
     }
 
-    bool Capture(double timeSec, bool forceFlash, const std::filesystem::path& path, std::string* outError) {
-        RecordAndSubmit(timeSec, FrameOutput::Readback, forceFlash);
+    bool Capture(double timeSec, bool forceFlash, const std::filesystem::path& path, std::string* outError,
+                 InteractiveLab& lab) {
+        RecordAndSubmit(timeSec, FrameOutput::Readback, forceFlash, &lab);
         ctx_.WaitForGpuIdle();
-        const bool ok = FrameReadbackExporter::ExportBackBufferToPng(ctx_, path.string(), outError);
+        const bool ok = FrameReadbackExporter::ExportBackBufferToPng(ctx_, PathUtf8(path), outError);
         ctx_.PrepareReadbackForPresent();
         Present();
         return ok;
     }
 
 private:
-    uint32_t RecordAndSubmit(double timeSec, FrameOutput output, bool forceFlash) {
+    uint32_t RecordAndSubmit(double timeSec, FrameOutput output, bool forceFlash, InteractiveLab* lab) {
         ++frameId_;
+        const auto started = lab ? Clock::now() : Clock::time_point{};
         backend_.BeginFrameSleep(frameId_);
 
         RawInputSnapshot input;
         window_.DrainRawInput(input);
         backend_.MarkInputSample(frameId_);
 
-        const double nowMs = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
-        overlay_.BeginFrame(nowMs);
-        const bool periodicFlash = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
-        if (forceFlash) {
-            overlay_.ForceFlashForCapture();
-        } else if (periodicFlash || input.leftButtonClicked || window_.WasKeyPressed('F')) {
-            if (overlay_.Trigger(nowMs) && periodicFlash) nextFlashMs_ = nowMs + flashIntervalMs_;
+        const auto now = Clock::now();
+        const double nowMs = std::chrono::duration<double, std::milli>(now - start_).count();
+        if (lab) {
+            timeSec += std::chrono::duration<double>(now - started).count();
+            lab->PrepareFrame(timeSec, input);
         }
-        if (overlay_.WasTriggeredThisFrame()) backend_.MarkTriggerFlash(frameId_);
+        const bool optical = !lab || lab->AllowsOpticalOverlay();
+        overlay_.BeginFrame(nowMs);
+        if (optical) {
+            const bool periodicFlash = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
+            const bool click = input.leftButtonClicked && (!lab || !lab->IsMouseClaimed());
+            const bool flashKey = window_.WasKeyPressed('F') && (!lab || !lab->IsKeyboardClaimed());
+            if (forceFlash) overlay_.ForceFlashForCapture();
+            else if (periodicFlash || click || flashKey || (lab && lab->WantsFlash())) {
+                if (overlay_.Trigger(nowMs) && periodicFlash) nextFlashMs_ = nowMs + flashIntervalMs_;
+            }
+            if (overlay_.WasTriggeredThisFrame()) backend_.MarkTriggerFlash(frameId_);
+        }
 
         backend_.MarkSimulationStart(frameId_);
-        constexpr double degreesPerCount = 0.05;
-        camera_.yawDeg = std::remainder(camera_.yawDeg + input.dx * degreesPerCount, 360.0);
-        camera_.pitchDeg = std::clamp(camera_.pitchDeg - input.dy * degreesPerCount, -85.0, 85.0);
-        if (window_.WasKeyPressed('1')) scene_.SetLightingPreset(LightingPreset::BrightNeutral);
-        if (window_.WasKeyPressed('2')) scene_.SetLightingPreset(LightingPreset::DarkStress);
+        if (!lab) {
+            constexpr double degreesPerCount = 0.05;
+            camera_.yawDeg = std::remainder(camera_.yawDeg + input.dx * degreesPerCount, 360.0);
+            camera_.pitchDeg = std::clamp(camera_.pitchDeg - input.dy * degreesPerCount, -85.0, 85.0);
+            if (window_.WasKeyPressed('1')) scene_.SetLightingPreset(LightingPreset::BrightNeutral);
+            if (window_.WasKeyPressed('2')) scene_.SetLightingPreset(LightingPreset::DarkStress);
+        }
         backend_.MarkSimulationEnd(frameId_);
 
         backend_.MarkRenderSubmitStart(frameId_);
         ctx_.BeginFrame();
-        scene_.Render(ctx_, camera_, timeSec); // Includes the MSAA resolve into the back buffer.
         const auto slot = static_cast<uint32_t>((frameId_ - 1) % ctx_.GetBufferCount());
-        if (load_.IsEnabled()) load_.RecordLoadPass(ctx_, slot);
-        overlay_.Render(ctx_);
+        if (lab && lab->IsBlack()) {
+            ctx_.ClearBackBufferBlack();
+        } else {
+            scene_.Render(ctx_, lab ? lab->Camera() : camera_, lab ? lab->SceneTime(timeSec) : timeSec);
+            if (load_.IsEnabled()) load_.RecordLoadPass(ctx_, slot);
+            if (optical) overlay_.Render(ctx_, !lab || lab->ShowsIdleFlashPatch());
+        }
+        if (lab) lab->RenderConsole();
         ctx_.SubmitFrame(output);
         backend_.MarkRenderSubmitEnd(frameId_);
         backend_.MarkEndOfFrameRendering(frameId_);
@@ -254,11 +277,15 @@ bool RunSelfTest(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, S
     const auto& rep = load.GetCalibrationReport();
 
     double sumMeasured = 0.0;
+    double minMeasured = 0.0;
+    double maxMeasured = 0.0;
     int countMeasured = 0;
     for (int f = 0; calibOk && f < 30 && window.ProcessMessages(); ++f) {
         const double ms = frames.MeasureGpuLoad(f * 0.001);
         if (ms > 0.0) {
             sumMeasured += ms;
+            minMeasured = countMeasured == 0 ? ms : std::min(minMeasured, ms);
+            maxMeasured = std::max(maxMeasured, ms);
             ++countMeasured;
         }
     }
@@ -291,6 +318,7 @@ bool RunSelfTest(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, S
                               {"iterationsAt4Ms", rep.iterationsAt4Ms}, {"measuredAt4Ms", rep.measuredAt4Ms},
                               {"slopeRSquared", rep.slopeRSquared}};
     json["gpuLoad30Frames"] = {{"measuredMeanMs", meanMeasured}, {"absErrorMs", absError},
+                               {"minMs", minMeasured}, {"maxMs", maxMeasured},
                                {"samples", countMeasured}, {"passed", loadPassed}};
     json["smoke120Frames"] = {{"meanCpuSubmitMs", smokeFrames > 0 ? sumCpu / smokeFrames : 0.0},
                               {"frames", smokeFrames}, {"presentCalls", presents}};
@@ -300,33 +328,46 @@ bool RunSelfTest(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, S
 }
 
 bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, ShootingRangeScene& scene,
-                        const Options& opt, FILE* log) {
+                        InteractiveLab& lab, const Options& opt, FILE* log) {
     std::error_code ec;
     std::filesystem::create_directories(opt.screenshotDir, ec);
     if (ec) {
         std::fprintf(stderr, "Cannot create screenshot directory: %s\n", ec.message().c_str());
         return false;
     }
+    using vrr::ui::ConsoleTab;
     struct Shot {
         const char* name;
         LightingPreset preset;
-        bool flash;
+        std::optional<ConsoleTab> tab;
+        double timeSec;
+        bool flash = false;
+        bool playback = false;
     };
     const Shot shots[] = {
-        {"m2_bright_neutral.png", LightingPreset::BrightNeutral, false},
-        {"m2_dark_stress.png", LightingPreset::DarkStress, false},
-        {"m2_osltt_flash_active.png", LightingPreset::BrightNeutral, true},
+        {"m4_console_overview.png", LightingPreset::BrightNeutral, ConsoleTab::Waveform, 0.35},
+        {"m4_playback_clean.png", LightingPreset::BrightNeutral, std::nullopt, 1.23, false, true},
+        {"m4_dark_stress.png", LightingPreset::DarkStress, std::nullopt, 1.65},
+        {"m4_osltt_flash.png", LightingPreset::BrightNeutral, std::nullopt, 1.65, true},
+        {"m4_console_latency_tab.png", LightingPreset::BrightNeutral, ConsoleTab::Latency, 0.35},
+        {"m4_blind_test_ui.png", LightingPreset::BrightNeutral, ConsoleTab::Blind, 0.35},
     };
+    lab.SelectScreenshot(std::nullopt);
+    for (int i = 0; i < 128; ++i) {
+        if (!window.ProcessMessages()) return false;
+        frames.Render(i * 0.003, &lab);
+    }
     bool allOk = true;
     for (const auto& shot : shots) {
         scene.SetLightingPreset(shot.preset);
+        lab.SelectScreenshot(shot.tab, shot.playback);
         for (int i = 0; i < 3; ++i) {
             if (!window.ProcessMessages()) return false;
-            frames.Render(0.5);
+            frames.Render(shot.timeSec + i * 0.001, &lab, shot.flash);
         }
         const auto path = opt.screenshotDir / shot.name;
         std::string error;
-        if (!frames.Capture(1.0, shot.flash, path, &error)) {
+        if (!frames.Capture(shot.timeSec + 0.003, shot.flash, path, &error, lab)) {
             std::fprintf(stderr, "Capture %s failed: %s\n", shot.name, error.c_str());
             allOk = false;
             continue;
@@ -407,6 +448,15 @@ bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, Synt
     return loadReady;
 }
 
+void RunInteractive(Win32Window& window, FrameRenderer& frames, InteractiveLab& lab) {
+    const auto started = Clock::now();
+    while (window.ProcessMessages()) {
+        lab.Pace();
+        const double elapsed = std::chrono::duration<double>(Clock::now() - started).count();
+        frames.Render(elapsed, &lab);
+    }
+}
+
 bool WriteLatencyReport(const Options& opt, const Dx12Context& ctx, ILowLatencyBackend& backend,
                         const ReflexAutoCapEstimate& cap, Json captureSummary) {
     auto report = LatencyJson(backend.PollTelemetry(), cap, opt.latencyMode);
@@ -429,10 +479,10 @@ bool WriteLatencyReport(const Options& opt, const Dx12Context& ctx, ILowLatencyB
 
 int wmain(int argc, wchar_t** argv) {
     const auto opt = ParseArgs(argc, argv);
-    if (!opt.selfTest && opt.screenshotDir.empty() && opt.runSeconds <= 0.0) {
-        std::fprintf(stderr, "Usage: FPSVRRTestbed [--self-test] [--capture-screenshots <dir>] [--run-seconds <N>]\n"
-                             "  [--low-latency <off|on|boost>] [--capture-latency-report <path>]\n"
-                             "  [--presentmon-csv <path>] [--trigger-flash-interval-ms <ms>]\n");
+    const bool showWindow = !opt.selfTest && opt.screenshotDir.empty() && !opt.headless;
+    const bool interactive = showWindow && opt.runSeconds <= 0.0;
+    if (opt.headless && !opt.selfTest && opt.screenshotDir.empty() && opt.runSeconds <= 0.0) {
+        std::fprintf(stderr, "--headless requires --run-seconds, --self-test, or --capture-screenshots\n");
         return 2;
     }
     if (!opt.presentMonCsv.empty() && opt.runSeconds <= 0.0) {
@@ -449,7 +499,7 @@ int wmain(int argc, wchar_t** argv) {
     const int winW = opt.width > 0 ? opt.width : desktop.desktopWidth;
     const int winH = opt.height > 0 ? opt.height : desktop.desktopHeight;
     Win32Window window;
-    if (!window.Create(L"FPS VRR Testbed - M3", desktop.desktopLeft, desktop.desktopTop, winW, winH, &error)) {
+    if (!window.Create(L"FPS / VRR 实验台", desktop.desktopLeft, desktop.desktopTop, winW, winH, &error, showWindow)) {
         std::fprintf(stderr, "Window create failed: %s\n", error.c_str());
         return 1;
     }
@@ -494,7 +544,23 @@ int wmain(int argc, wchar_t** argv) {
     bool passed = true;
     Json captureSummary;
     if (opt.selfTest && !RunSelfTest(ctx, window, frames, scene, load, *backend, opt, cap)) passed = false;
-    if (!opt.screenshotDir.empty() && !CaptureScreenshots(ctx, window, frames, scene, opt, log)) passed = false;
+    if (interactive || !opt.screenshotDir.empty()) {
+        InteractiveLab lab(ctx, window, scene, overlay, load, *backend);
+        if (!lab.Initialize(&error)) {
+            std::fprintf(stderr, "Console initialization failed: %s\n", error.c_str());
+            return 1;
+        }
+        if (interactive) {
+            const bool calibrated = CalibrateGpuLoad(ctx, window, frames, load, opt.gpuLoadMs > 0.0 ? opt.gpuLoadMs : 4.0);
+            load.SetEnabled(false);
+            if (!window.ShouldQuit()) {
+                lab.StartInteraction(calibrated, opt.gpuLoadMs);
+                RunInteractive(window, frames, lab);
+            }
+        } else if (!CaptureScreenshots(ctx, window, frames, scene, lab, opt, log)) {
+            passed = false;
+        }
+    }
     if (opt.runSeconds > 0.0 && !window.ShouldQuit() && !RunTimed(ctx, window, frames, load, *backend, opt, log, captureSummary)) {
         passed = false;
     }

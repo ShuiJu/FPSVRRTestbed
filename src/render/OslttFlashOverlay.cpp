@@ -128,8 +128,10 @@ void OslttFlashOverlay::DrawQuad(Dx12Context& ctx, float x0px, float y0px, float
     cmd->DrawInstanced(6, 1, 0, 0);
 }
 
-void OslttFlashOverlay::Render(Dx12Context& ctx) {
-    if (!initialized_ || !config_.enabled) return;
+void OslttFlashOverlay::Render(Dx12Context& ctx, bool showIdlePatch) {
+    const bool white = IsFlashWhite();
+    const bool drawFlash = white || showIdlePatch;
+    if (!initialized_ || !config_.enabled || (!drawFlash && !config_.drawCrosshair)) return;
     ID3D12GraphicsCommandList* cmd = ctx.GetCommandList();
     const uint32_t w = ctx.GetWidth();
     const uint32_t h = ctx.GetHeight();
@@ -145,15 +147,14 @@ void OslttFlashOverlay::Render(Dx12Context& ctx) {
     cmd->SetPipelineState(pso_.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    // Flash block at the left edge (always drawn: black when idle, white when active).
-    const int fy = config_.y < 0 ? static_cast<int>((h - static_cast<uint32_t>(config_.height)) / 2) : config_.y;
-    const float blockColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    const float blackColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    const bool white = IsFlashWhite();
-    if (white) ++whiteFrameCount_;
-    DrawQuad(ctx, static_cast<float>(config_.x), static_cast<float>(fy),
-             static_cast<float>(config_.x + config_.width), static_cast<float>(fy + config_.height),
-             white ? blockColor : blackColor);
+    if (drawFlash) {
+        const int fy = config_.y < 0 ? static_cast<int>((h - static_cast<uint32_t>(config_.height)) / 2) : config_.y;
+        const float level = white ? 1.0f : 0.0f;
+        const float color[] = {level, level, level, 1.0f};
+        if (white) ++whiteFrameCount_;
+        DrawQuad(ctx, static_cast<float>(config_.x), static_cast<float>(fy),
+                 static_cast<float>(config_.x + config_.width), static_cast<float>(fy + config_.height), color);
+    }
 
     if (config_.drawCrosshair) {
         const float cx = static_cast<float>(w) * 0.5f;

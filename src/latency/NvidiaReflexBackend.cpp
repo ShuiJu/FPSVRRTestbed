@@ -16,6 +16,17 @@ namespace {
 constexpr char kSupported[] = "NVIDIA Reflex is supported.";
 
 #if defined(VRR_HAS_NVAPI)
+NvAPI_Status InitializeNvApi() {
+    // NVAPI can install driver hooks on the D3D12 device. Keep the library loaded until
+    // after the application's devices are destroyed, including an unseen swap chain's device.
+    struct Runtime {
+        const NvAPI_Status status = NvAPI_Initialize();
+        ~Runtime() { if (status == NVAPI_OK) NvAPI_Unload(); }
+    };
+    static const Runtime runtime;
+    return runtime.status;
+}
+
 NvAPI_Status ApplySleepMode(ID3D12Device* device, LowLatencyMode mode, uint32_t frameLimitUs) {
     NV_SET_SLEEP_MODE_PARAMS params{};
     params.version = NV_SET_SLEEP_MODE_PARAMS_VER;
@@ -57,10 +68,9 @@ bool NvidiaReflexBackend::Initialize(ID3D12Device* device, std::string* outError
 #if defined(VRR_HAS_NVAPI)
     if (!device) {
         statusMessage_ = "NVIDIA Reflex requires a D3D12 device.";
-    } else if (const NvAPI_Status status = NvAPI_Initialize(); status != NVAPI_OK) {
+    } else if (const NvAPI_Status status = InitializeNvApi(); status != NVAPI_OK) {
         SetDriverError("NvAPI_Initialize", status);
     } else {
-        nvapiInitialized_ = true;
         // NVAPI can be installed without Reflex support on this particular D3D12 device.
         const NvAPI_Status sleepStatus = ApplySleepMode(device, LowLatencyMode::Off, 0);
         if (sleepStatus == NVAPI_OK) {
@@ -71,8 +81,6 @@ bool NvidiaReflexBackend::Initialize(ID3D12Device* device, std::string* outError
             return true;
         }
         SetDriverError("NvAPI_D3D_SetSleepMode", sleepStatus);
-        NvAPI_Unload();
-        nvapiInitialized_ = false;
     }
 #else
     (void)device;
@@ -84,17 +92,15 @@ bool NvidiaReflexBackend::Initialize(ID3D12Device* device, std::string* outError
 }
 
 void NvidiaReflexBackend::Shutdown() {
-    if (!nvapiInitialized_) return;
+    if (!supported_) return;
     statusMessage_ = "NVIDIA Reflex is shut down.";
     lastFailedOperation_ = nullptr;
 #if defined(VRR_HAS_NVAPI)
-    if (supported_ && (mode_ != LowLatencyMode::Off || frameLimitUs_ != 0)) {
+    if (mode_ != LowLatencyMode::Off || frameLimitUs_ != 0) {
         const auto status = ApplySleepMode(device_, LowLatencyMode::Off, 0);
         if (status != NVAPI_OK) SetDriverError("NvAPI_D3D_SetSleepMode during shutdown", status);
     }
-    NvAPI_Unload();
 #endif
-    nvapiInitialized_ = false;
     supported_ = false;
     device_ = nullptr;
     mode_ = LowLatencyMode::Off;

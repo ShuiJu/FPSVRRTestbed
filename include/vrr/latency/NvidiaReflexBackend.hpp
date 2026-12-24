@@ -63,7 +63,6 @@ private:
     void SetDriverError(const char* operation, int status);
 
     ID3D12Device* device_ = nullptr;  // borrowed until Shutdown
-    bool nvapiInitialized_ = false;
     bool supported_ = false;
     LowLatencyMode mode_ = LowLatencyMode::Off;
     uint32_t frameLimitUs_ = 0;

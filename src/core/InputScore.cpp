@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <vector>
@@ -47,34 +48,26 @@ bool ReadPod(const std::vector<uint8_t>& buf, size_t& off, T& out) {
 
 // Merge adjacent samples whose dt <= 1e-9 s into strictly increasing x nodes.
 void BuildCumulativeNodes(const InputScoreData& score,
-                          const std::vector<double>& yawIncPerSample,
-                          const std::vector<double>& pitchIncPerSample,
                           std::vector<double>& xOut,
                           std::vector<double>& yawOut,
-                          std::vector<double>& pitchOut,
-                          std::vector<uint8_t>& maskOut,
-                          const std::vector<double>* sampleTimesOverride = nullptr) {
-    xOut.clear();
-    yawOut.clear();
-    pitchOut.clear();
-    maskOut.clear();
-    const size_t n = score.samples.size();
+                          std::vector<double>& pitchOut) {
+    xOut.reserve(score.samples.size());
+    yawOut.reserve(score.samples.size());
+    pitchOut.reserve(score.samples.size());
+    const double scale = score.meta.sensitivity * score.meta.mYaw;
     double yaw = 0.0;
     double pitch = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        const double t = sampleTimesOverride ? (*sampleTimesOverride)[i]
-                                             : static_cast<double>(score.samples[i].timestampUs) / 1e6;
-        yaw += yawIncPerSample[i];
-        pitch += pitchIncPerSample[i];
+    for (const auto& sample : score.samples) {
+        const double t = static_cast<double>(sample.timestampUs) / 1e6;
+        yaw += sample.dx * scale;
+        pitch += sample.dy * scale;
         if (!xOut.empty() && t - xOut.back() <= 1e-9) {
             yawOut.back() = yaw;
             pitchOut.back() = pitch;
-            maskOut.back() = score.samples[i].wasdMask;
         } else {
             xOut.push_back(t);
             yawOut.push_back(yaw);
             pitchOut.push_back(pitch);
-            maskOut.push_back(score.samples[i].wasdMask);
         }
     }
 }
@@ -105,9 +98,15 @@ bool SaveVrrScore(const std::string& path, const InputScoreData& score) {
     const uint32_t crc = Crc32(buf.data(), buf.size());
     AppendPod(buf, crc);
 
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    std::ofstream out;
+    try {
+        out.open(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary | std::ios::trunc);
+    } catch (const std::filesystem::filesystem_error&) {
+        return false;
+    }
     if (!out) return false;
     out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    out.close();
     return static_cast<bool>(out);
 }
 
@@ -116,7 +115,12 @@ bool LoadVrrScore(const std::string& path, InputScoreData& outScore, std::string
         if (outError) *outError = msg;
         return false;
     };
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in;
+    try {
+        in.open(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+    } catch (const std::filesystem::filesystem_error&) {
+        return fail("invalid UTF-8 path");
+    }
     if (!in) return fail("cannot open file");
     std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (buf.size() < 8 + 4) return fail("file too small");
@@ -158,6 +162,8 @@ bool LoadVrrScore(const std::string& path, InputScoreData& outScore, std::string
         if (!ReadPod(buf, off, s.timestampUs) || !ReadPod(buf, off, s.dx) || !ReadPod(buf, off, s.dy) ||
             !ReadPod(buf, off, s.wasdMask) || !ReadPod(buf, off, pad))
             return fail("truncated sample");
+        if (i > 0 && s.timestampUs < sc.samples[static_cast<size_t>(i - 1)].timestampUs)
+            return fail("sample timestamps are out of order");
     }
     outScore = std::move(sc);
     if (outError) outError->clear();
@@ -426,15 +432,7 @@ bool ScorePlayer::LoadScore(const InputScoreData& score, double smoothingScale) 
 
     if (mode_ == PlaybackMode::SmoothSpline) {
         std::vector<double> x, yaw, pitch;
-        std::vector<uint8_t> masks;
-        std::vector<double> yawInc(score.samples.size(), 0.0);
-        std::vector<double> pitchInc(score.samples.size(), 0.0);
-        const double scale = score.meta.sensitivity * score.meta.mYaw;
-        for (size_t i = 0; i < score.samples.size(); ++i) {
-            yawInc[i] = static_cast<double>(score.samples[i].dx) * scale;
-            pitchInc[i] = static_cast<double>(score.samples[i].dy) * scale;
-        }
-        BuildCumulativeNodes(score, yawInc, pitchInc, x, yaw, pitch, masks);
+        BuildCumulativeNodes(score, x, yaw, pitch);
         const double sigma = QuantizationSigmaDeg(score.meta.sensitivity, score.meta.mYaw);
         yawSpline_.FitReinsch(x, yaw, sigma, smoothingScale_);
         pitchSpline_.FitReinsch(x, pitch, sigma, smoothingScale_);
@@ -458,25 +456,11 @@ void ScorePlayer::SetPlaybackMode(PlaybackMode mode) {
 }
 
 void ScorePlayer::SetVirtualDownsampleHz(double hz) {
-    virtualDownsampleHz_ = hz > 0.0 ? hz : 0.0;
-    if (!score_.samples.empty()) {
-        RebuildNodes();
-        if (mode_ == PlaybackMode::SmoothSpline) {
-            std::vector<double> x, yaw, pitch, times;
-            std::vector<uint8_t> masks;
-            std::vector<double> yawInc(score_.samples.size(), 0.0);
-            std::vector<double> pitchInc(score_.samples.size(), 0.0);
-            const double scale = score_.meta.sensitivity * score_.meta.mYaw;
-            for (size_t i = 0; i < score_.samples.size(); ++i) {
-                yawInc[i] = static_cast<double>(score_.samples[i].dx) * scale;
-                pitchInc[i] = static_cast<double>(score_.samples[i].dy) * scale;
-            }
-            BuildCumulativeNodes(score_, yawInc, pitchInc, x, yaw, pitch, masks);
-            const double sigma = QuantizationSigmaDeg(score_.meta.sensitivity, score_.meta.mYaw);
-            yawSpline_.FitReinsch(x, yaw, sigma, smoothingScale_);
-            pitchSpline_.FitReinsch(x, pitch, sigma, smoothingScale_);
-        }
-    }
+    const double rate = hz > 0.0 ? hz : 0.0;
+    if (virtualDownsampleHz_ == rate) return;
+    virtualDownsampleHz_ = rate;
+    // Virtual polling coalesces the raw steps; the spline uses the original timestamps.
+    RebuildNodes();
 }
 
 void ScorePlayer::RebuildNodes() {
@@ -487,42 +471,17 @@ void ScorePlayer::RebuildNodes() {
 
     if (virtualDownsampleHz_ > 0.0) {
         const double bucket = 1.0 / virtualDownsampleHz_;
-        // Accumulate events into buckets keyed by floor(t / bucket); emit at bucket boundary time.
-        struct Bucket {
-            double tBoundary = 0.0;
-            double yaw = 0.0;
-            double pitch = 0.0;
-            uint8_t mask = WasdNone;
-        };
-        std::vector<Bucket> buckets;
-        long long lastBucketId = -1;
+        // Emit cumulative counts at each bucket boundary, flushing the final partial bucket
+        // at the actual end of the score so its counts are not lost on playback completion.
         for (const auto& s : score_.samples) {
             const double t = static_cast<double>(s.timestampUs) / 1e6;
-            const double yawInc = static_cast<double>(s.dx) * scale;
-            const double pitchInc = static_cast<double>(s.dy) * scale;
-            const long long b = static_cast<long long>(std::floor(t / bucket + 1e-12));
-            if (buckets.empty() || b != lastBucketId) {
-                Bucket bk;
-                bk.tBoundary = static_cast<double>(b + 1) * bucket;
-                bk.mask = s.wasdMask;
-                buckets.push_back(bk);
-                lastBucketId = b;
-            }
-            buckets.back().yaw += yawInc;
-            buckets.back().pitch += pitchInc;
-            buckets.back().mask = s.wasdMask;
-        }
-        yaw = 0.0;
-        pitch = 0.0;
-        for (const auto& bk : buckets) {
-            yaw += bk.yaw;
-            pitch += bk.pitch;
-            RawNode node;
-            node.t = bk.tBoundary;
-            node.yawDeg = yaw;
-            node.pitchDeg = pitch;
-            node.wasdMask = bk.mask;
-            rawNodes_.push_back(node);
+            const double b = std::floor(t / bucket + 1e-12);
+            const double boundary = std::min((b + 1.0) * bucket, durationSec_);
+            yaw += s.dx * scale;
+            pitch += s.dy * scale;
+            const RawNode node{boundary, yaw, pitch, s.wasdMask};
+            if (!rawNodes_.empty() && rawNodes_.back().t == boundary) rawNodes_.back() = node;
+            else rawNodes_.push_back(node);
         }
         return;
     }
@@ -586,32 +545,16 @@ CameraPose ScorePlayer::SampleAtTime(double playTimeSec) const {
     if (score_.samples.empty()) return pose;
     const double t = Clamp(playTimeSec, 0.0, durationSec_);
 
-    if (mode_ == PlaybackMode::SmoothSpline) {
-        if (yawSpline_.IsValid()) {
-            pose.yawDeg = yawSpline_.Evaluate(t);
-            pose.pitchDeg = pitchSpline_.Evaluate(t);
-        }
-    } else if (!rawNodes_.empty()) {
-        // Step-hold last node with time <= t.
-        auto it = std::upper_bound(rawNodes_.begin(), rawNodes_.end(), t,
-                                   [](double val, const RawNode& n) { return val < n.t; });
-        if (it == rawNodes_.begin()) {
-            pose.yawDeg = rawNodes_.front().yawDeg;
-            pose.pitchDeg = rawNodes_.front().pitchDeg;
-            pose.wasdMask = rawNodes_.front().wasdMask;
-        } else {
-            const auto& n = *(it - 1);
-            pose.yawDeg = n.yawDeg;
-            pose.pitchDeg = n.pitchDeg;
-            pose.wasdMask = n.wasdMask;
-        }
+    // Until the first raw event is due there is no motion or held key to apply.
+    const auto it = std::upper_bound(rawNodes_.begin(), rawNodes_.end(), t,
+                                     [](double val, const RawNode& n) { return val < n.t; });
+    if (it != rawNodes_.begin()) {
+        const auto& node = *(it - 1);
+        pose = {node.yawDeg, node.pitchDeg, node.wasdMask};
     }
-
-    if (!rawNodes_.empty()) {
-        auto it = std::upper_bound(rawNodes_.begin(), rawNodes_.end(), t,
-                                   [](double val, const RawNode& n) { return val < n.t; });
-        if (it == rawNodes_.begin()) pose.wasdMask = rawNodes_.front().wasdMask;
-        else pose.wasdMask = (it - 1)->wasdMask;
+    if (mode_ == PlaybackMode::SmoothSpline && yawSpline_.IsValid()) {
+        pose.yawDeg = yawSpline_.Evaluate(t);
+        pose.pitchDeg = pitchSpline_.Evaluate(t);
     }
     return pose;
 }

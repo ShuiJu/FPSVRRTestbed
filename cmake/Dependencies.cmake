@@ -52,3 +52,24 @@ if(WIN32 AND VRR_ENABLE_ANTILAG2)
     add_library(vrr_antilag2 INTERFACE)
     target_include_directories(vrr_antilag2 SYSTEM INTERFACE "${ANTILAG2_INCLUDE_DIR}")
 endif()
+
+if(WIN32 AND VRR_BUILD_APP)
+    FetchContent_Declare(imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG v1.91.8
+        GIT_SHALLOW TRUE
+        SOURCE_SUBDIR _none
+    )
+    FetchContent_MakeAvailable(imgui)
+    add_library(vrr_imgui STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
+    )
+    target_include_directories(vrr_imgui SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+    target_compile_definitions(vrr_imgui PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_link_libraries(vrr_imgui PRIVATE d3d12 dxgi d3dcompiler dwmapi imm32)
+endif()

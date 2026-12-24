@@ -423,6 +423,14 @@ void Dx12Context::BeginComputeFrame() {
     BeginFrameCommands(false);
 }
 
+void Dx12Context::ClearBackBufferBlack() {
+    constexpr float black[] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_PRESENT,
+                                             D3D12_RESOURCE_STATE_RENDER_TARGET);
+    commandList_->ResourceBarrier(1, &barrier);
+    commandList_->ClearRenderTargetView(GetCurrentBackBufferRtv(), black, 0, nullptr);
+}
+
 void Dx12Context::BeginFrameCommands(bool waitForSwapChain) {
     if (!initialized_ || frameBegun_) return;
     // frameIndex_ keeps in sync with swapchain back buffer index.
@@ -491,8 +499,10 @@ void Dx12Context::PresentSubmittedFrame() {
         presentFlags = 0;
         break;
     case vrr::core::SyncMode::Fixed_FastSync_Sim:
+        // Queue the newest complete frame without explicitly allowing tearing. The driver
+        // still owns the hardware Fast Sync policy.
         syncInterval = 0;
-        presentFlags = tearingSupported_ ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        presentFlags = 0;
         break;
     }
     lastPresentHr_ = swapChain_->Present(syncInterval, presentFlags);

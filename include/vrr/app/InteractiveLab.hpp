@@ -1,0 +1,89 @@
+#pragma once
+
+#include "vrr/app/MotionExperiment.hpp"
+#include "vrr/core/LoadModulator.hpp"
+#include "vrr/render/SyntheticGpuLoad.hpp"
+
+#include <future>
+#include <thread>
+#include <vector>
+
+namespace vrr::app {
+
+class InteractiveLab {
+public:
+    InteractiveLab(render::Dx12Context& ctx, Win32Window& window, render::ShootingRangeScene& scene,
+                   render::OslttFlashOverlay& overlay, render::SyntheticGpuLoad& load,
+                   latency::ILowLatencyBackend& backend);
+    ~InteractiveLab();
+
+    bool Initialize(std::string* outError);
+    void StartInteraction(bool gpuCalibrationReady, double initialGpuMs);
+    void SelectScreenshot(std::optional<ui::ConsoleTab> tab, bool playback = false);
+    void Pace();
+    void PrepareFrame(double timeSec, const RawInputSnapshot& input);
+    void RenderConsole();
+    bool IsBlack() const;
+    bool AllowsOpticalOverlay() const;
+    bool ShowsIdleFlashPatch() const { return !visible_ || console_.ActiveTab() == ui::ConsoleTab::Scene; }
+    bool WantsFlash() const { return requestFlash_; }
+    bool IsMouseClaimed() const { return console_.WantsMouse(); }
+    bool IsKeyboardClaimed() const { return console_.WantsKeyboard(); }
+    double SceneTime(double normalTimeSec) const;
+    render::SceneCameraInput Camera() const;
+
+private:
+    struct CaptureResult {
+        std::optional<double> flip;
+        std::optional<double> displayStdDev;
+        std::optional<double> animationError;
+        std::optional<double> displayLatency;
+        std::string error;
+    };
+    struct Waveform {
+        std::vector<double> source;
+        std::vector<double> profile;
+        std::array<float, 240> live{};
+        size_t liveCount = 0;
+        size_t liveOffset = 0;
+        int64_t lastQpc = 0;
+        size_t profileIndex = 0;
+        core::LoadModulator blindModulator;
+        double hitchMs = 0.0;
+        int hitchFrames = 0;
+    };
+
+    void UpdateProfile(bool useSource);
+    void ApplyScale(int hz);
+    void ApplyActions(ui::ConsoleActions actions, double timeSec);
+    void UpdateStimulus(double timeSec);
+    void RecordFrameInterval();
+    void StartCapture();
+    void CollectCapture();
+    void ExportCapture(bool json);
+    static CaptureResult Capture(std::stop_token stop);
+
+    render::Dx12Context& ctx_;
+    Win32Window& window_;
+    render::ShootingRangeScene& scene_;
+    render::OslttFlashOverlay& overlay_;
+    render::SyntheticGpuLoad& load_;
+    latency::ILowLatencyBackend& backend_;
+    ui::DebugConsoleUI console_;
+    ui::ConsoleState state_;
+    MotionExperiment motion_;
+    core::FramePacer pacer_;
+    Waveform wave_;
+    std::future<CaptureResult> captureResult_;
+    std::jthread captureThread_;
+    double nextIntervalMs_ = 0.0;
+    double refreshRemainder_ = 0.0;
+    double nextTelemetrySec_ = 0.0;
+    uint64_t stimulusEpoch_ = 0;
+    bool interactive_ = false;
+    bool visible_ = true;
+    bool calibratedGpu_ = false;
+    bool requestFlash_ = false;
+};
+
+} // namespace vrr::app

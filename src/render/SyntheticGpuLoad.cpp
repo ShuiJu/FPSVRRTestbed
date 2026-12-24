@@ -2,9 +2,11 @@
 #include "vrr/render/D3D12Helpers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "SyntheticLoadCS.h"
@@ -16,8 +18,9 @@ namespace vrr::render {
 namespace {
 
 constexpr UINT kThreadsPerGroup = 256;
+constexpr UINT kDispatchGroups = 1024;
+constexpr UINT kOutputElements = kThreadsPerGroup * kDispatchGroups;
 constexpr UINT kMaxIterations = 4000000;
-constexpr UINT kConstSlots = 3;
 constexpr UINT kQuerySlots = 3;
 
 // Must match cbuffer LoadParams in SyntheticLoadCS.hlsl (16 bytes of root 32-bit constants).
@@ -34,7 +37,7 @@ std::string HrToString(HRESULT hr) {
     return buf;
 }
 
-double Median(std::vector<double> v) {
+double Median(std::vector<double>& v) {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
     const size_t n = v.size();
@@ -48,20 +51,18 @@ SyntheticGpuLoad::~SyntheticGpuLoad() { Shutdown(); }
 
 bool SyntheticGpuLoad::CreateResources(Dx12Context& ctx, std::string* outError) {
     ID3D12Device* device = ctx.GetDevice();
-    const UINT64 freq = 0;
-    (void)freq;
     if (FAILED(ctx.GetCommandQueue()->GetTimestampFrequency(&timestampFreq_)) || timestampFreq_ == 0) {
         if (outError) *outError = "GetTimestampFrequency failed";
         return false;
     }
 
-    // Output buffer: 256 uint values.
+    // A separate output for each thread avoids cross-group UAV write races.
     {
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 256 * sizeof(uint32_t);
+        rd.Width = kOutputElements * sizeof(uint32_t);
         rd.Height = 1;
         rd.DepthOrArraySize = 1;
         rd.MipLevels = 1;
@@ -73,29 +74,6 @@ bool SyntheticGpuLoad::CreateResources(Dx12Context& ctx, std::string* outError) 
                                                      nullptr, IID_PPV_ARGS(&outputBuffer_));
         if (FAILED(hr)) {
             if (outError) *outError = "Create output buffer failed: " + HrToString(hr);
-            return false;
-        }
-    }
-
-    // Constant buffer (upload): 3 slots x 256 bytes aligned, but we only need one (passed
-    // through root constants is simpler; here we keep a small UAV only and pass constants via
-    // root 32-bit constants).
-    {
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 256;
-        rd.Height = 1;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = DXGI_FORMAT_UNKNOWN;
-        rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        HRESULT hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                     nullptr, IID_PPV_ARGS(&constBuffer_));
-        if (FAILED(hr)) {
-            if (outError) *outError = "Create const buffer failed: " + HrToString(hr);
             return false;
         }
     }
@@ -114,7 +92,7 @@ bool SyntheticGpuLoad::CreateResources(Dx12Context& ctx, std::string* outError) 
     D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
     ud.Format = DXGI_FORMAT_UNKNOWN;
     ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    ud.Buffer.NumElements = 256;
+    ud.Buffer.NumElements = kOutputElements;
     ud.Buffer.StructureByteStride = sizeof(uint32_t);
     device->CreateUnorderedAccessView(outputBuffer_.Get(), nullptr, &ud, heap_->GetCPUDescriptorHandleForHeapStart());
 
@@ -210,14 +188,10 @@ bool SyntheticGpuLoad::Initialize(Dx12Context& ctx, std::string* outError) {
 }
 
 void SyntheticGpuLoad::Shutdown() {
-    if (initialized_) {
-        // Callers are expected to idle the GPU before tearing down the context. Nothing
-        // to wait on here because the load class does not own the queue's fences.
-    }
+    // The caller idles the GPU before releasing these resources.
     queryReadback_.Reset();
     queryHeap_.Reset();
     heap_.Reset();
-    constBuffer_.Reset();
     outputBuffer_.Reset();
     pso_.Reset();
     rootSignature_.Reset();
@@ -257,7 +231,7 @@ uint32_t SyntheticGpuLoad::MeasureSinglePass(Dx12Context& ctx, uint32_t iteratio
     cl->SetComputeRootDescriptorTable(1, heap_->GetGPUDescriptorHandleForHeapStart());
     cl->SetPipelineState(pso_.Get());
     // Dispatch a large grid so the arithmetic chain dominates.
-    cl->Dispatch(1024, 1, 1);
+    cl->Dispatch(kDispatchGroups, 1, 1);
     cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
     cl->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, queryReadback_.Get(),
                          static_cast<UINT64>(slot * 2) * sizeof(UINT64));
@@ -379,38 +353,51 @@ bool SyntheticGpuLoad::Calibrate(Dx12Context& ctx, double targetMs, const std::f
     }
     const double r2 = ssTot > 1e-15 ? 1.0 - ssRes / ssTot : 0.0;
 
-    // Apply trim: iteratively adjust trimScale_ so that GetIterationsForTarget(targetMs)
-    // yields a measured GPU dispatch time within 0.02 ms of the requested target.
-    // GetIterationsForTarget computes: iters = (ms - intercept) / slope / trimScale_.
-    // If the measured time overshoots by err, we need delta = -err / slope fewer iterations:
-    //   newIters = curIters - err / slope,  trimScale_new = trimScale * curIters / newIters.
+    // Fit against averages in the actual frame pipeline. A median of consecutive
+    // windows retains normal GPU variation without chasing a single disturbed window.
     trimScale_ = 1.0;
     enabled_ = true;
     double meanMeasured = 0.0;
-    constexpr int trimPasses = 6;
+    double bestScale = trimScale_;
+    double bestResidual = (std::numeric_limits<double>::max)();
+    constexpr int trimPasses = 7;
     for (int pass = 0; pass < trimPasses; ++pass) {
         currentIterations_ = GetIterationsForTarget(targetMs_);
-        double sum = 0.0;
-        int count = 0;
-        for (int r = 0; r < 12; ++r) {
-            const double ms = measureFrameMs();
-            if (ms > 0.0) {
-                sum += ms;
-                ++count;
+        for (int warm = 0; warm < 8; ++warm) measureFrameMs();
+        std::array<double, 3> windowMeans;
+        auto end = windowMeans.begin();
+        for (size_t window = 0; window < windowMeans.size(); ++window) {
+            double sum = 0.0;
+            int count = 0;
+            for (int sample = 0; sample < 20; ++sample) {
+                const double ms = measureFrameMs();
+                if (ms > 0.0) {
+                    sum += ms;
+                    ++count;
+                }
             }
+            if (count > 0) *end++ = sum / count;
         }
-        if (count == 0) {
+        if (end == windowMeans.begin()) {
             enabled_ = false;
             if (outError) *outError = "calibration found no valid GPU timestamps in rendered frames";
             return false;
         }
-        meanMeasured = sum / count;
-        const double err = meanMeasured - targetMs_;
-        if (std::abs(err) <= 0.02 || slopeMsPerIter_ <= 1e-12 || pass == trimPasses - 1) break;
+        std::sort(windowMeans.begin(), end);
+        const double measured = windowMeans[(end - windowMeans.begin()) / 2];
+        const double err = measured - targetMs_;
+        if (std::abs(err) < bestResidual) {
+            bestResidual = std::abs(err);
+            meanMeasured = measured;
+            bestScale = trimScale_;
+        }
+        if (bestResidual <= 0.02 || slopeMsPerIter_ <= 1e-12) break;
         const double curIters = static_cast<double>(currentIterations_);
-        const double newIters = std::max(1.0, curIters - err / slopeMsPerIter_);
+        const double newIters = std::max(1.0, curIters - 0.65 * err / slopeMsPerIter_);
         trimScale_ = std::clamp(trimScale_ * curIters / newIters, 0.2, 5.0);
     }
+    trimScale_ = bestScale;
+    currentIterations_ = GetIterationsForTarget(targetMs_);
 
     report_.calibrated = true;
     report_.converged = std::abs(meanMeasured - targetMs_) <= 0.10;
@@ -437,7 +424,7 @@ void SyntheticGpuLoad::RecordLoadPass(Dx12Context& ctx, uint32_t frameSlot) {
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootDescriptorTable(1, heap_->GetGPUDescriptorHandleForHeapStart());
     cl->SetPipelineState(pso_.Get());
-    cl->Dispatch(1024, 1, 1);
+    cl->Dispatch(kDispatchGroups, 1, 1);
     cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q * 2 + 1);
     cl->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q * 2, 2, queryReadback_.Get(),
                          static_cast<UINT64>(q * 2) * sizeof(UINT64));

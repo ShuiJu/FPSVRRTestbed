@@ -9,12 +9,6 @@
 
 namespace vrr::core {
 
-namespace {
-
-constexpr double kTwoPi = 6.283185307179586476925286766559;
-
-} // namespace
-
 FramePacer::FramePacer() {
     qpcFreq_ = QueryFrequency();
     if (qpcFreq_ <= 0) qpcFreq_ = 10000000;
@@ -97,7 +91,6 @@ void FramePacer::SetWakeMarginMs(double marginMs) {
 void FramePacer::Reset() {
     targetTicks_ = 0;
     lastReturnTicks_ = 0;
-    initialized_ = false;
 }
 
 double FramePacer::WaitFrame(double targetIntervalMs) {
@@ -148,7 +141,6 @@ double FramePacer::WaitFrame(double targetIntervalMs) {
         lastReturnTicks_ != 0 ? static_cast<double>(lastReturnTicks_) * 1000.0 / freq : callStartMs;
     const double elapsedMs = static_cast<double>(endTicks) * 1000.0 / freq - prevEndMs;
     lastReturnTicks_ = endTicks;
-    initialized_ = true;
     return elapsedMs > 0.0 ? elapsedMs : 0.0;
 }
 

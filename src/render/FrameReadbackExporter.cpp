@@ -158,7 +158,7 @@ bool FrameReadbackExporter::ExportBackBufferToPng(Dx12Context& ctx, const std::s
         return false;
     }
 
-    const std::filesystem::path outP(outputPath);
+    const std::filesystem::path outP(std::u8string(outputPath.begin(), outputPath.end()));
     if (outP.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(outP.parent_path(), ec);

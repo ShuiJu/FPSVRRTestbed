@@ -8,7 +8,8 @@ namespace vrr::app {
 Win32Window::Win32Window() = default;
 Win32Window::~Win32Window() { Destroy(); }
 
-bool Win32Window::Create(const std::wstring& title, int x, int y, int width, int height, std::string* outError) {
+bool Win32Window::Create(const std::wstring& title, int x, int y, int width, int height,
+                         std::string* outError, bool visible) {
     Destroy();
     width_ = width;
     height_ = height;
@@ -27,15 +28,20 @@ bool Win32Window::Create(const std::wstring& title, int x, int y, int width, int
         return false;
     }
 
-    hwnd_ = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, title.c_str(), WS_POPUP | WS_VISIBLE, x, y, width, height,
+    const DWORD exStyle = visible ? WS_EX_APPWINDOW : (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+    const DWORD style = visible ? (WS_POPUP | WS_VISIBLE) : WS_POPUP;
+    hwnd_ = CreateWindowExW(exStyle, wc.lpszClassName, title.c_str(), style, x, y, width, height,
                             nullptr, nullptr, hinst, this);
     if (!hwnd_) {
         if (outError) *outError = "CreateWindowExW failed";
         return false;
     }
-    ShowWindow(hwnd_, SW_SHOW);
-    UpdateWindow(hwnd_);
-    RegisterRawInput();
+    visible_ = visible;
+    if (visible_) {
+        ShowWindow(hwnd_, SW_SHOW);
+        UpdateWindow(hwnd_);
+        RegisterRawInput();
+    }
     return true;
 }
 
@@ -45,6 +51,8 @@ void Win32Window::Destroy() {
         hwnd_ = nullptr;
     }
     rawInputRegistered_ = false;
+    visible_ = false;
+    cursorHidden_ = false;
 }
 
 void Win32Window::RegisterRawInput() {
@@ -70,6 +78,15 @@ bool Win32Window::ProcessMessages() {
 }
 
 void Win32Window::ClearKeyEdges() { std::memset(keyPressedEdge_, 0, sizeof(keyPressedEdge_)); }
+
+void Win32Window::SetClientCursorHidden(bool hidden) {
+    if (!visible_ || cursorHidden_ == hidden) return;
+    cursorHidden_ = hidden;
+    POINT mouse{};
+    if (GetCursorPos(&mouse) && WindowFromPoint(mouse) == hwnd_) {
+        SetCursor(hidden ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
+    }
+}
 
 void Win32Window::DrainRawInput(RawInputSnapshot& out) {
     out = RawInputSnapshot{};
@@ -130,6 +147,7 @@ LRESULT CALLBACK Win32Window::WndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, L
 }
 
 LRESULT Win32Window::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    const LRESULT handled = externalHook_ ? externalHook_(hwnd, msg, wParam, lParam) : 0;
     switch (msg) {
     case WM_CLOSE:
         quitRequested_ = true;
@@ -148,10 +166,20 @@ LRESULT Win32Window::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_KEYUP:
         if (wParam < 256) keyDown_[wParam] = false;
         return 0;
+    case WM_SETCURSOR:
+        if (cursorHidden_ && LOWORD(lParam) == HTCLIENT) {
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        break;
+    case WM_KILLFOCUS:
+        std::memset(keyDown_, 0, sizeof(keyDown_));
+        ClearKeyEdges();
+        break;
     default:
         break;
     }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    return handled ? handled : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 } // namespace vrr::app

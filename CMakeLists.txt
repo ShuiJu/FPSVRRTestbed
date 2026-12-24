@@ -86,6 +86,10 @@ if(VRR_BUILD_TESTS)
         blind_controller
         low_latency
     )
+    if(VRR_BUILD_APP AND WIN32)
+        target_sources(vrr_tests PRIVATE src/app/MotionExperiment.cpp tests/test_motion_experiment.cpp)
+        list(APPEND VRR_TEST_SUITES motion_experiment)
+    endif()
     foreach(suite IN LISTS VRR_TEST_SUITES)
         add_test(NAME ${suite} COMMAND vrr_tests --suite ${suite})
     endforeach()
@@ -155,9 +159,13 @@ if(VRR_BUILD_APP AND WIN32)
     )
     add_executable(FPSVRRTestbed
         src/app/Win32Window.cpp
+        src/app/InteractiveLab.cpp
+        src/app/MotionExperiment.cpp
         src/app/main.cpp
+        src/ui/DebugConsoleUI.cpp
     )
-    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency)
+    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency vrr_imgui)
+    target_compile_definitions(FPSVRRTestbed PRIVATE VRR_REPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/reports")
     target_compile_options(FPSVRRTestbed PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
     )

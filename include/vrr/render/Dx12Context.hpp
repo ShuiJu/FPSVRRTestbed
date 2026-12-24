@@ -59,6 +59,8 @@ public:
 
     void BeginFrame();
     void BeginComputeFrame();
+    // Replaces scene rendering in an already begun frame; leaves the back buffer in RENDER_TARGET.
+    void ClearBackBufferBlack();
     // Submit before reporting the end of render submission to the latency backend.
     // Readback leaves the back buffer in RENDER_TARGET; ComputeOnly does not use it.
     void SubmitFrame(FrameOutput output = FrameOutput::Present);
