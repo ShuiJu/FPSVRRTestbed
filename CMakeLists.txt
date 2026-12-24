@@ -6,8 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(VRR_BUILD_TESTS "Build vrr_tests unit test suite" ON)
+option(VRR_BUILD_APP "Build DX12 FPSVRRTestbed executable" ON)
 # Reserved for later milestones (intentionally OFF / not wired to missing sources yet):
-# option(VRR_BUILD_APP       "M2 DX12 experiment bench application" OFF)
 # option(VRR_ENABLE_REFLEX   "M3 NVIDIA Reflex via Streamline / NVAPI" OFF)
 # option(VRR_ENABLE_ANTILAG2 "M3 AMD Anti-Lag 2 via ffx_antilag2_dx12.h" OFF)
 
@@ -70,4 +70,79 @@ if(VRR_BUILD_TESTS)
     foreach(suite IN LISTS VRR_TEST_SUITES)
         add_test(NAME ${suite} COMMAND vrr_tests --suite ${suite})
     endforeach()
+endif()
+
+if(VRR_BUILD_APP AND WIN32)
+    find_program(VRR_FXC_EXE
+        NAMES fxc.exe
+        HINTS
+            "C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64"
+        REQUIRED
+    )
+
+    set(VRR_GENERATED_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated_shaders)
+    file(MAKE_DIRECTORY ${VRR_GENERATED_SHADER_DIR})
+
+    function(vrr_compile_shader HLSL_FILE ENTRY PROFILE OUT_HEADER OUT_SYMBOL)
+        add_custom_command(
+            OUTPUT ${VRR_GENERATED_SHADER_DIR}/${OUT_HEADER}
+            COMMAND ${VRR_FXC_EXE} /nologo /T ${PROFILE} /E ${ENTRY}
+                    /Fh ${VRR_GENERATED_SHADER_DIR}/${OUT_HEADER}
+                    /Vn ${OUT_SYMBOL}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${HLSL_FILE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${HLSL_FILE}
+            COMMENT "Compiling HLSL ${HLSL_FILE} ${ENTRY} (${PROFILE}) -> ${OUT_HEADER}"
+            VERBATIM
+        )
+    endfunction()
+
+    vrr_compile_shader(RangeScene.hlsl VSMain vs_5_0 RangeSceneVS.h g_RangeSceneVS)
+    vrr_compile_shader(RangeScene.hlsl PSMain ps_5_0 RangeScenePS.h g_RangeScenePS)
+    vrr_compile_shader(SyntheticLoadCS.hlsl CSMain cs_5_0 SyntheticLoadCS.h g_SyntheticLoadCS)
+    vrr_compile_shader(OverlayQuad.hlsl VSMain vs_5_0 OverlayQuadVS.h g_OverlayQuadVS)
+    vrr_compile_shader(OverlayQuad.hlsl PSMain ps_5_0 OverlayQuadPS.h g_OverlayQuadPS)
+
+    add_custom_target(vrr_shaders DEPENDS
+        ${VRR_GENERATED_SHADER_DIR}/RangeSceneVS.h
+        ${VRR_GENERATED_SHADER_DIR}/RangeScenePS.h
+        ${VRR_GENERATED_SHADER_DIR}/SyntheticLoadCS.h
+        ${VRR_GENERATED_SHADER_DIR}/OverlayQuadVS.h
+        ${VRR_GENERATED_SHADER_DIR}/OverlayQuadPS.h
+    )
+
+    add_library(vrr_render STATIC
+        src/render/Dx12Context.cpp
+        src/render/ShootingRangeScene.cpp
+        src/render/SyntheticGpuLoad.cpp
+        src/render/OslttFlashOverlay.cpp
+        src/render/FrameReadbackExporter.cpp
+    )
+    target_include_directories(vrr_render PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${VRR_GENERATED_SHADER_DIR}
+    )
+    target_link_libraries(vrr_render PUBLIC
+        vrr_core
+        d3d12 dxgi d3dcompiler dxguid user32 gdi32 winmm windowscodecs ole32
+    )
+    target_compile_options(vrr_render PUBLIC
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
+    )
+    target_compile_definitions(vrr_render PUBLIC
+        $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE>
+    )
+    add_dependencies(vrr_render
+        vrr_shaders
+    )
+    add_executable(FPSVRRTestbed
+        src/app/Win32Window.cpp
+        src/app/main.cpp
+    )
+    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render)
+    target_compile_options(FPSVRRTestbed PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
+    )
+    target_compile_definitions(FPSVRRTestbed PRIVATE
+        $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE>
+    )
 endif()
