@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <string_view>
@@ -23,6 +24,28 @@ namespace {
 bool FileExists(const std::string& p) {
     std::error_code ec;
     return std::filesystem::exists(p, ec);
+}
+
+ImportResult ReadBomCapture(const std::filesystem::path& path) {
+    {
+        std::ifstream input(path, std::ios::binary);
+        char bom[3]{};
+        VRR_CHECK(static_cast<bool>(input.read(bom, sizeof(bom))));
+        VRR_CHECK(std::string_view(bom, sizeof(bom)) == "\xEF\xBB\xBF");
+    }
+    const auto utf8 = path.u8string();
+    return ImportCaptureFile(std::string(utf8.begin(), utf8.end()));
+}
+
+void CheckIndependentFlip(const FrameCaptureData& data) {
+    VRR_CHECK(data.presentMode.size() == data.msBetweenPresents.size());
+    VRR_CHECK(std::all_of(data.presentMode.begin(), data.presentMode.end(), [](const auto& mode) {
+        return mode == "Hardware Composed: Independent Flip";
+    }));
+}
+
+bool IsExtremeFrame(double ms) {
+    return ms < 7.9 || ms > 12.0;
 }
 
 } // namespace
@@ -176,24 +199,22 @@ VRR_TEST(stats_and_importer, capframex_real_file) {
 }
 
 VRR_TEST(stats_and_importer, builtin_cs2_100fps_samples) {
+    // Keep the original M4.1 fixtures even after the shortcut selection changes.
+    constexpr BuiltinCaptureSample archived[] = {
+        {"RTSS Reflex 100", "cs2_rtss_reflex_100_235536.json"},
+        {"Async 100 #1", "cs2_rtss_async_100_235556.json"},
+        {"Async 100 #2", "cs2_rtss_async_100_235621.json"},
+    };
     const std::filesystem::path samples(u8"" VRR_SAMPLES_DIR);
-    for (const auto& sample : kBuiltinCaptureSamples) {
+    for (const auto& sample : archived) {
         if (!std::filesystem::exists(samples / sample.filename)) {
             VRR_SKIP(std::string("built-in sample not found: ") + sample.filename);
         }
     }
 
     double reflexStdDevMs = 0.0;
-    for (const auto& sample : kBuiltinCaptureSamples) {
-        const auto path = samples / sample.filename;
-        {
-            std::ifstream input(path, std::ios::binary);
-            char bom[3]{};
-            VRR_CHECK(static_cast<bool>(input.read(bom, sizeof(bom))));
-            VRR_CHECK(std::string_view(bom, sizeof(bom)) == "\xEF\xBB\xBF");
-        }
-        const auto utf8 = path.u8string();
-        const auto imported = ImportCaptureFile(std::string(utf8.begin(), utf8.end()));
+    for (const auto& sample : archived) {
+        const auto imported = ReadBomCapture(samples / sample.filename);
         VRR_CHECK(imported.ok);
         if (!imported.ok) return;
 
@@ -204,17 +225,18 @@ VRR_TEST(stats_and_importer, builtin_cs2_100fps_samples) {
         if (frames.size() != 301) return;
         VRR_CHECK(s.avgFps >= 99.0 && s.avgFps <= 101.0);
         VRR_CHECK(s.low1P1Fps > 0.0 && s.low1AverageFps > 0.0 && s.low1IntegralFps > 0.0);
-        VRR_CHECK(data.presentMode.size() == frames.size());
-        VRR_CHECK(std::all_of(data.presentMode.begin(), data.presentMode.end(), [](const auto& mode) {
-            return mode == "Hardware Composed: Independent Flip";
-        }));
+        CheckIndependentFlip(data);
         const auto finite = [](double value) { return std::isfinite(value); };
         VRR_CHECK(data.animationError.size() == frames.size());
         VRR_CHECK(data.pcLatency.size() == frames.size());
         VRR_CHECK(std::all_of(data.animationError.begin(), data.animationError.end(), finite));
         VRR_CHECK(std::all_of(data.pcLatency.begin(), data.pcLatency.end(), finite));
-        if (&sample == kBuiltinCaptureSamples) reflexStdDevMs = s.stdDevMs;
-        else VRR_CHECK(reflexStdDevMs > s.stdDevMs);
+        if (&sample == archived) {
+            reflexStdDevMs = s.stdDevMs;
+            VRR_CHECK(std::count_if(frames.begin(), frames.end(), IsExtremeFrame) == 8);
+        } else {
+            VRR_CHECK(reflexStdDevMs > s.stdDevMs);
+        }
 
         auto alpha = NormalizeFrametimePattern(frames, s.avgMs);
         VRR_CHECK(alpha.size() == frames.size());
@@ -240,7 +262,7 @@ VRR_TEST(stats_and_importer, builtin_cs2_100fps_samples) {
                     sample.label, s.count, s.avgMs, s.avgFps, s.low1P1Fps, s.low1AverageFps, s.low1IntegralFps,
                     s.high1Fps, s.stdDevMs, totalAbsAe, pcLatency, alphaError);
 
-        if (&sample != &kBuiltinCaptureSamples[1]) continue;
+        if (&sample != &archived[1]) continue;
         std::vector<size_t> bySourceRank(frames.size());
         std::iota(bySourceRank.begin(), bySourceRank.end(), size_t{0});
         std::sort(bySourceRank.begin(), bySourceRank.end(), [&](size_t a, size_t b) { return frames[a] < frames[b]; });
@@ -264,6 +286,46 @@ VRR_TEST(stats_and_importer, builtin_cs2_100fps_samples) {
                         sample.label, opts.targetLow1Fps, opts.targetAvgFps, opts.targetHigh1Fps,
                         m.avgFps, m.low1P1Fps, m.high1Fps, errorRatio * 100.0);
         }
+    }
+}
+
+VRR_TEST(stats_and_importer, clean_cs2_100fps_samples) {
+    constexpr std::string_view expectedFiles[] = {
+        "cs2_rtss_reflex_100_clean_004128.json",
+        "cs2_rtss_async_100_clean_004145.json",
+        "cs2_rtss_reflex_100_235536.json",
+    };
+    const std::filesystem::path samples(u8"" VRR_SAMPLES_DIR);
+    VRR_CHECK(std::size(kBuiltinCaptureSamples) == std::size(expectedFiles));
+    if (std::size(kBuiltinCaptureSamples) != std::size(expectedFiles)) return;
+    for (size_t i = 0; i < std::size(expectedFiles); ++i) {
+        VRR_CHECK(kBuiltinCaptureSamples[i].filename == expectedFiles[i]);
+        VRR_CHECK(std::filesystem::is_regular_file(samples / kBuiltinCaptureSamples[i].filename));
+    }
+
+    for (size_t i = 0; i < 2; ++i) {
+        const auto imported = ReadBomCapture(samples / expectedFiles[i]);
+        VRR_CHECK(imported.ok);
+        if (!imported.ok) continue;
+        const auto& frames = imported.data.msBetweenPresents;
+        const auto stats = ComputeFrametimeStats(frames);
+        VRR_CHECK(frames.size() == 301 && stats.count == 301);
+        CheckIndependentFlip(imported.data);
+        const auto extremes = std::count_if(frames.begin(), frames.end(), IsExtremeFrame);
+        VRR_CHECK(extremes == 0);
+        if (i == 0) {
+            VRR_CHECK_NEAR(stats.low1P1Fps, 86.18, 0.01);
+            VRR_CHECK_NEAR(stats.low1AverageFps, 86.07, 0.01);
+        } else {
+            VRR_CHECK(stats.stdDevMs < 0.10);
+            VRR_CHECK_NEAR(stats.low1P1Fps, 97.51, 0.01);
+            VRR_CHECK(std::count_if(frames.begin(), frames.end(), [](double ms) {
+                return std::abs(ms - 10.0) <= 0.2;
+            }) == 291);
+        }
+        std::printf("  %s: %zu frames; P1=%.2f, low1-avg=%.2f, sd=%.4f ms, range=[%.4f, %.4f] ms, extreme=%zu\n",
+                    expectedFiles[i].data(), stats.count, stats.low1P1Fps, stats.low1AverageFps, stats.stdDevMs,
+                    stats.minMs, stats.maxMs, static_cast<size_t>(extremes));
     }
 }
 

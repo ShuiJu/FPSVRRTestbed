@@ -8,9 +8,9 @@ struct BuiltinCaptureSample {
 };
 
 inline constexpr BuiltinCaptureSample kBuiltinCaptureSamples[] = {
-    {"RTSS Reflex 100", "cs2_rtss_reflex_100_235536.json"},
-    {"Async 100 #1", "cs2_rtss_async_100_235556.json"},
-    {"Async 100 #2", "cs2_rtss_async_100_235621.json"},
+    {"Reflex 100 (纯净)", "cs2_rtss_reflex_100_clean_004128.json"},
+    {"Async 100 (纯净)", "cs2_rtss_async_100_clean_004145.json"},
+    {"Reflex 100 (含传感器)", "cs2_rtss_reflex_100_235536.json"},
 };
 
 } // namespace vrr::core

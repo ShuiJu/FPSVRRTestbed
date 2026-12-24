@@ -170,13 +170,19 @@ if(VRR_BUILD_APP AND WIN32)
         VRR_REPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/reports"
         VRR_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples"
     )
-    if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/samples")
-        add_custom_command(TARGET FPSVRRTestbed POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/samples"
-                    "$<TARGET_FILE_DIR:FPSVRRTestbed>/samples"
-            VERBATIM
-        )
-    endif()
+    set(VRR_SAMPLE_FILES
+        cs2_rtss_reflex_100_clean_004128.json
+        cs2_rtss_async_100_clean_004145.json
+        cs2_rtss_reflex_100_235536.json
+        cs2_rtss_async_100_235556.json
+        cs2_rtss_async_100_235621.json
+    )
+    list(TRANSFORM VRR_SAMPLE_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/samples/")
+    add_custom_command(TARGET FPSVRRTestbed POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:FPSVRRTestbed>/samples"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${VRR_SAMPLE_FILES} "$<TARGET_FILE_DIR:FPSVRRTestbed>/samples"
+        VERBATIM
+    )
     target_compile_options(FPSVRRTestbed PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
     )

@@ -279,7 +279,10 @@ void WaveformSource(WaveformTabState& s, ConsoleActions& actions) {
     Section("波形来源");
     const auto& samples = core::kBuiltinCaptureSamples;
     {
-        ButtonRow row(9.4f, IM_ARRAYSIZE(samples));
+        float labelWidth = 0.0f;
+        for (const auto& sample : samples) labelWidth = std::max(labelWidth, ImGui::CalcTextSize(sample.label).x);
+        const float buttonWidth = labelWidth + 2.0f * ImGui::GetStyle().FramePadding.x + 1.0f;
+        ButtonRow row(buttonWidth / ImGui::GetFontSize(), IM_ARRAYSIZE(samples));
         for (int i = 0; i < IM_ARRAYSIZE(samples); ++i) {
             if (row.Button(samples[i].label, s.sourceLabel == samples[i].label)) actions.loadBuiltinSample = i;
         }
