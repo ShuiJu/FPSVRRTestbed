@@ -1,0 +1,139 @@
+#include "TestHarness.hpp"
+#include "vrr/core/TelemetryAnalyzer.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <string>
+
+using namespace vrr::core;
+
+VRR_TEST(telemetry, animation_error_exact) {
+    const AnimationErrorResult zero = ComputeAnimationError({4.0, 4.5, 5.0}, {4.0, 4.5, 5.0});
+    VRR_CHECK_NEAR(zero.totalAbsErrorMs, 0.0, 1e-12);
+    VRR_CHECK_NEAR(zero.meanAbsErrorMs, 0.0, 1e-12);
+    VRR_CHECK_NEAR(zero.maxAbsErrorMs, 0.0, 1e-12);
+    VRR_CHECK_NEAR(zero.rmseMs, 0.0, 1e-12);
+
+    // Errors: +1.0, -2.0, +3.0 -> totalAbs=6, meanAbs=2, maxAbs=3, rmse=sqrt(14/3)
+    const AnimationErrorResult r = ComputeAnimationError({5.0, 4.0, 8.0}, {4.0, 6.0, 5.0});
+    VRR_CHECK(r.errorsMs.size() == 3);
+    VRR_CHECK_NEAR(r.errorsMs[0], 1.0, 1e-12);
+    VRR_CHECK_NEAR(r.errorsMs[1], -2.0, 1e-12);
+    VRR_CHECK_NEAR(r.errorsMs[2], 3.0, 1e-12);
+    VRR_CHECK_NEAR(r.totalAbsErrorMs, 6.0, 1e-12);
+    VRR_CHECK_NEAR(r.meanAbsErrorMs, 2.0, 1e-12);
+    VRR_CHECK_NEAR(r.maxAbsErrorMs, 3.0, 1e-12);
+    VRR_CHECK_NEAR(r.rmseMs, std::sqrt(14.0 / 3.0), 1e-12);
+
+    // Different lengths -> min length.
+    const AnimationErrorResult m = ComputeAnimationError({1.0, 2.0}, {1.5});
+    VRR_CHECK(m.errorsMs.size() == 1);
+    VRR_CHECK_NEAR(m.totalAbsErrorMs, 0.5, 1e-12);
+}
+
+VRR_TEST(telemetry, latency_summary_and_exports) {
+    FrameCaptureData cap;
+    cap.msBetweenPresents = {4.0, 4.2, 4.1, 4.3, 4.0, 4.4, 4.2, 4.1, 4.0, 4.3};
+    cap.msBetweenDisplayChange = {4.1, 4.3, 4.2, 4.4, 4.1, 4.5, 4.3, 4.2, 4.1, 4.4};
+    cap.msUntilDisplayed = {0.2, 0.2, 0.3, 0.3, 0.2};
+    cap.pcLatency = {10.0, 11.0, 12.0, 10.0, 11.0};
+    cap.presentMode.assign(10, "Hardware: Independent Flip");
+    cap.presentMode[0] = "Composed: Flip";
+    cap.presentMode[1] = "Composed: Flip";
+
+    const std::vector<double> animStep = {4.0, 4.1, 4.1, 4.2, 4.0, 4.3, 4.2, 4.1, 4.0, 4.2};
+    const std::vector<double> osltt = {15.0, 16.0, 14.0, 15.0, 16.0};
+
+    const LatencyMetricsSummary s = BuildLatencySummary(cap, animStep, osltt);
+    VRR_CHECK_NEAR(s.oslttMeanMs, 15.2, 1e-9);
+    VRR_CHECK(s.oslttP99Ms > 15.0 && s.oslttP99Ms <= 16.0);
+    VRR_CHECK(s.oslttStdDevMs > 0.0);
+    VRR_CHECK_NEAR(s.pcLatencyMeanMs, 10.8, 1e-9);
+    VRR_CHECK_NEAR(s.msUntilDisplayedMeanMs, 0.24, 1e-9);
+    VRR_CHECK_NEAR(s.estimatedDisplayOverheadMs, 15.2 - 10.8, 1e-9);
+    VRR_CHECK(s.presentStats.count == 10);
+    VRR_CHECK(s.displayStats.count == 10);
+    VRR_CHECK_NEAR(s.independentFlipRatio, 0.8, 1e-12);
+    VRR_CHECK(s.animError.errorsMs.size() == 10);
+    const AnimationErrorResult direct = ComputeAnimationError(cap.msBetweenDisplayChange, animStep);
+    VRR_CHECK_NEAR(s.animError.totalAbsErrorMs, direct.totalAbsErrorMs, 1e-12);
+    VRR_CHECK_NEAR(s.animError.rmseMs, direct.rmseMs, 1e-12);
+    std::printf("  latency summary: oslttMean=%.3f pcMean=%.3f overhead=%.3f indepFlip=%.3f animRMSE=%.4f\n",
+                s.oslttMeanMs, s.pcLatencyMeanMs, s.estimatedDisplayOverheadMs, s.independentFlipRatio,
+                s.animError.rmseMs);
+
+    const std::string csvPath = "vrr_test_tmp_summary.csv";
+    const std::string jsonPath = "vrr_test_tmp_summary.json";
+    VRR_CHECK(ExportSummaryCsv(csvPath, s));
+    VRR_CHECK(ExportSummaryJson(jsonPath, s));
+
+    // CSV round-trip check of a few values.
+    {
+        std::ifstream in(csvPath);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        VRR_CHECK(text.find("oslttMeanMs,") != std::string::npos);
+        VRR_CHECK(text.find("independentFlipRatio,") != std::string::npos);
+        VRR_CHECK(text.find("presentAvgFps,") != std::string::npos);
+    }
+    // JSON round-trip check.
+    {
+        std::ifstream in(jsonPath);
+        const nlohmann::json j = nlohmann::json::parse(in);
+        VRR_CHECK_NEAR(j.at("oslttMeanMs").get<double>(), s.oslttMeanMs, 1e-9);
+        VRR_CHECK_NEAR(j.at("pcLatencyMeanMs").get<double>(), s.pcLatencyMeanMs, 1e-9);
+        VRR_CHECK_NEAR(j.at("independentFlipRatio").get<double>(), s.independentFlipRatio, 1e-12);
+        VRR_CHECK_NEAR(j.at("animError").at("rmseMs").get<double>(), s.animError.rmseMs, 1e-12);
+        VRR_CHECK(j.at("presentStats").at("count").get<size_t>() == 10);
+    }
+    std::error_code ec;
+    std::filesystem::remove(csvPath, ec);
+    std::filesystem::remove(jsonPath, ec);
+}
+
+VRR_TEST(telemetry, presentmon_command_line) {
+    PresentMonLaunchConfig cfg;
+    cfg.processName = "cs2.exe";
+    cfg.outputCsvPath = R"(C:\Users\Admin\captures\my capture.csv)";
+    cfg.stopAfterSec = 30.0;
+    const std::string cmd = PresentMonSession::BuildCommandLine(cfg);
+    std::printf("  PresentMon cmd: %s\n", cmd.c_str());
+    VRR_CHECK(cmd.find("\"C:\\Program Files\\Intel\\PresentMon\\PresentMonConsoleApplication\\PresentMon-2.4.1-x64.exe\"") !=
+              std::string::npos);
+    VRR_CHECK(cmd.find("--output_file \"C:\\Users\\Admin\\captures\\my capture.csv\"") != std::string::npos);
+    VRR_CHECK(cmd.find("--process_name cs2.exe") != std::string::npos);
+    VRR_CHECK(cmd.find("--v2_metrics") != std::string::npos);
+    VRR_CHECK(cmd.find("--no_console_stats") != std::string::npos);
+    VRR_CHECK(cmd.find("--stop_existing_session") != std::string::npos);
+    VRR_CHECK(cmd.find("--timed 30.00") != std::string::npos);
+    VRR_CHECK(cmd.find("--terminate_after_timed") != std::string::npos);
+
+    PresentMonLaunchConfig cfgPid;
+    cfgPid.exePath = "C:/PresentMon/PresentMon.exe";
+    cfgPid.processId = 4242;
+    cfgPid.processName = "ignored.exe";
+    cfgPid.outputCsvPath = "out.csv";
+    cfgPid.v2Metrics = false;
+    cfgPid.noConsoleStats = false;
+    const std::string cmd2 = PresentMonSession::BuildCommandLine(cfgPid);
+    VRR_CHECK(cmd2.find("C:/PresentMon/PresentMon.exe") != std::string::npos);
+    VRR_CHECK(cmd2.find("--process_id 4242") != std::string::npos);
+    VRR_CHECK(cmd2.find("--process_name") == std::string::npos);
+    VRR_CHECK(cmd2.find("--v2_metrics") == std::string::npos);
+    VRR_CHECK(cmd2.find("--no_console_stats") == std::string::npos);
+    VRR_CHECK(cmd2.find("--timed") == std::string::npos);
+
+    // Do not start real ETW; verify safe failure on missing executable.
+    PresentMonSession sess;
+    PresentMonLaunchConfig badCfg;
+    badCfg.exePath = R"(C:\DoesNotExist\NoPresentMon.exe)";
+    badCfg.outputCsvPath = "x.csv";
+    std::string err;
+    VRR_CHECK(!sess.Start(badCfg, &err));
+    VRR_CHECK(!err.empty());
+    VRR_CHECK(!sess.IsRunning());
+    VRR_CHECK(!sess.ReadCapturedCsv().ok);
+    VRR_CHECK(sess.Stop());
+}

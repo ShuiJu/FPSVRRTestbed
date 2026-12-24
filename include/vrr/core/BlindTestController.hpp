@@ -1,0 +1,114 @@
+#pragma once
+
+#include "vrr/core/Types.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace vrr::core {
+
+enum class BlindProtocol { TwoAFC, ABX };
+enum class BlindPhase { Idle, MaskA, PlayA, MaskB, PlayB, MaskX, PlayX, AwaitResponse, Complete };
+
+struct TrialSpec {
+    int trialIndex = 0;
+    bool isCatchTrial = false;
+    bool vrrIsA = true;
+    SyncMode modeA = SyncMode::VRR_VSyncOn;
+    SyncMode modeB = SyncMode::Fixed_VSyncOff_Tearing;
+    SyncMode modeX = SyncMode::VRR_VSyncOn;
+    StabilityPreset preset = StabilityPreset::TightJitter;
+    bool answered = false;
+    int chosenIndex = -1; // 2AFC: 0=A,1=B; ABX: 0=A,1=B
+    bool choseVrrOrCorrect = false;
+    int ratingA = 0;
+    int ratingB = 0;
+};
+
+struct BinomialTestResult {
+    int successes = 0;
+    int trials = 0;
+    double accuracy = 0.0;
+    double oneSidedP = 1.0;
+    double twoSidedP = 1.0;
+    bool significantTwoSided05 = false;
+};
+
+struct LinearRegressionResult {
+    double slope = 0.0;
+    double intercept = 0.0;
+    double r = 0.0;
+    double rSquared = 0.0;
+};
+
+struct BlindAnalysisSummary {
+    int totalTrials = 0;
+    int realTrials = 0;
+    int catchTrials = 0;
+    double catchRatio = 0.0;
+    BinomialTestResult binomial;
+    double dPrime = 0.0;
+    double orderBiasBRatio = 0.5;
+    bool orderBiasWarning = false;
+};
+
+struct ExperimentPreset {
+    ExperimentId id = ExperimentId::Exp1;
+    std::string name;
+    double targetAvgFps = 300.0;
+    StabilityPreset stability = StabilityPreset::Perfect;
+    SyncMode modeA = SyncMode::VRR_VSyncOn;
+    SyncMode modeB = SyncMode::Fixed_VSyncOn;
+    bool allowHitch = false;
+    double hitchMs = 0.0;
+    bool gpuBound = false;
+    bool intentionalCapHit = false;
+    double displayHz = 360.0;
+    RefreshEnvelopeResult envelope;
+};
+
+BinomialTestResult ComputeExactBinomialTest(int successes, int trials);
+double ComputeDPrime2AFC(int hits, int totalRealTrials);
+LinearRegressionResult ComputeLinearRegression(const std::vector<double>& x, const std::vector<double>& y);
+std::vector<ExperimentPreset> CreateExperimentPresetsForDisplay(double displayHz);
+
+class BlindTestController {
+public:
+    static constexpr double kMaskDurationSec = 2.5;
+    static constexpr double kCatchTrialRatio = 0.20;
+
+    void ConfigureSession(BlindProtocol protocol,
+                          int realTrialCount,
+                          SyncMode testMode,
+                          SyncMode referenceMode,
+                          StabilityPreset preset,
+                          uint32_t seed = 42u);
+
+    bool StartNextTrial();
+    void AdvancePhase(double dtSec, double stimulusDurationSec);
+    bool SubmitResponse(int chosenIndex, int ratingA = 0, int ratingB = 0);
+
+    BlindPhase GetPhase() const { return phase_; }
+    double GetPhaseRemainingSec() const { return phaseRemainingSec_; }
+    int GetCurrentTrialIndex() const { return currentTrialIdx_; }
+    const std::vector<TrialSpec>& GetTrials() const { return trials_; }
+    const TrialSpec* GetCurrentTrial() const;
+    BlindAnalysisSummary Analyze() const;
+
+private:
+    void EnterPhase(BlindPhase phase);
+    bool IsPlayPhase(BlindPhase p) const;
+
+    BlindProtocol protocol_ = BlindProtocol::TwoAFC;
+    SyncMode testMode_ = SyncMode::VRR_VSyncOn;
+    SyncMode referenceMode_ = SyncMode::Fixed_VSyncOff_Tearing;
+    StabilityPreset preset_ = StabilityPreset::TightJitter;
+    std::vector<TrialSpec> trials_;
+    int currentTrialIdx_ = -1;
+    BlindPhase phase_ = BlindPhase::Idle;
+    double phaseRemainingSec_ = 0.0;
+    double currentPlayDurationSec_ = 0.0;
+};
+
+} // namespace vrr::core

@@ -1,0 +1,72 @@
+#pragma once
+
+#include "vrr/core/CapFrameXImporter.hpp"
+#include "vrr/core/FrametimeStats.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace vrr::core {
+
+struct AnimationErrorResult {
+    std::vector<double> errorsMs;
+    double totalAbsErrorMs = 0.0;
+    double meanAbsErrorMs = 0.0;
+    double maxAbsErrorMs = 0.0;
+    double rmseMs = 0.0;
+};
+
+struct LatencyMetricsSummary {
+    double oslttMeanMs = 0.0;
+    double oslttP99Ms = 0.0;
+    double oslttStdDevMs = 0.0;
+    double pcLatencyMeanMs = 0.0;
+    double msUntilDisplayedMeanMs = 0.0;
+    double estimatedDisplayOverheadMs = 0.0;
+    AnimationErrorResult animError;
+    FrametimeSummary presentStats;
+    FrametimeSummary displayStats;
+    double independentFlipRatio = 0.0;
+};
+
+AnimationErrorResult ComputeAnimationError(const std::vector<double>& displayChangeMs,
+                                           const std::vector<double>& animationStepMs);
+
+LatencyMetricsSummary BuildLatencySummary(const FrameCaptureData& capture,
+                                          const std::vector<double>& animationStepMs = {},
+                                          const std::vector<double>& oslttSamplesMs = {});
+
+bool ExportSummaryCsv(const std::string& path, const LatencyMetricsSummary& summary);
+bool ExportSummaryJson(const std::string& path, const LatencyMetricsSummary& summary);
+
+struct PresentMonLaunchConfig {
+    std::string exePath =
+        R"(C:\Program Files\Intel\PresentMon\PresentMonConsoleApplication\PresentMon-2.4.1-x64.exe)";
+    std::string processName;
+    uint32_t processId = 0;
+    std::string outputCsvPath;
+    bool v2Metrics = true;
+    bool noConsoleStats = true;
+    double stopAfterSec = 0.0;
+};
+
+class PresentMonSession {
+public:
+    ~PresentMonSession();
+    PresentMonSession() = default;
+    PresentMonSession(const PresentMonSession&) = delete;
+    PresentMonSession& operator=(const PresentMonSession&) = delete;
+
+    static std::string BuildCommandLine(const PresentMonLaunchConfig& cfg);
+    bool Start(const PresentMonLaunchConfig& cfg, std::string* outError = nullptr);
+    bool Stop(uint32_t timeoutMs = 5000);
+    bool IsRunning() const;
+    ImportResult ReadCapturedCsv() const;
+
+private:
+    void* processHandle_ = nullptr; // HANDLE
+    std::string outputCsvPath_;
+};
+
+} // namespace vrr::core
