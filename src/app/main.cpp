@@ -39,6 +39,10 @@ using Json = nlohmann::json;
 struct Options {
     bool selfTest = false;
     bool headless = false;
+    bool hideConsole = false;
+    double interactiveSeconds = 0.0;
+    std::optional<double> targetFps;
+    std::optional<vrr::core::FluctuationMode> fluctuation;
     std::filesystem::path screenshotDir;
     std::filesystem::path latencyReport;
     std::filesystem::path presentMonCsv;
@@ -123,6 +127,19 @@ Options ParseArgs(int argc, wchar_t** argv) {
         };
         if (arg == L"--self-test") o.selfTest = true;
         else if (arg == L"--headless") o.headless = true;
+        else if (arg == L"--hide-console") o.hideConsole = true;
+        else if (arg == L"--target-fps") o.targetFps = number(false);
+        else if (arg == L"--interactive-seconds") o.interactiveSeconds = number(false);
+        else if (arg == L"--fluctuation") {
+            const std::wstring_view mode = needValue();
+            if (mode == L"perfect") o.fluctuation = vrr::core::FluctuationMode::Perfect;
+            else if (mode == L"async") o.fluctuation = vrr::core::FluctuationMode::Async;
+            else if (mode == L"reflex") o.fluctuation = vrr::core::FluctuationMode::Reflex;
+            else {
+                std::fprintf(stderr, "--fluctuation expects perfect, async, or reflex (got %ls)\n", mode.data());
+                std::exit(2);
+            }
+        }
         else if (arg == L"--capture-screenshots") o.screenshotDir = needValue();
         else if (arg == L"--capture-latency-report") o.latencyReport = needValue();
         else if (arg == L"--presentmon-csv") o.presentMonCsv = needValue();
@@ -583,11 +600,12 @@ bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, Synt
     return loadReady;
 }
 
-void RunInteractive(Win32Window& window, FrameRenderer& frames, InteractiveLab& lab) {
+void RunInteractive(Win32Window& window, FrameRenderer& frames, InteractiveLab& lab, double maxSeconds) {
     const auto started = Clock::now();
     while (window.ProcessMessages()) {
         lab.Pace();
         const double elapsed = std::chrono::duration<double>(Clock::now() - started).count();
+        if (maxSeconds > 0.0 && elapsed >= maxSeconds) break;
         frames.Render(elapsed, &lab);
     }
 }
@@ -707,8 +725,13 @@ int wmain(int argc, wchar_t** argv) {
                     lab.ConfigureInitialFlick(opt.flickTarget, opt.flickDurationSec, opt.flickAccelWeight,
                                               opt.flickDecelWeight);
                 }
+                if (opt.fluctuation || opt.targetFps) {
+                    lab.ConfigureInitialFluctuation(opt.fluctuation.value_or(vrr::core::FluctuationMode::Async),
+                                                    opt.targetFps.value_or(300.0));
+                }
                 lab.StartInteraction(calibrated, opt.gpuLoadMs);
-                RunInteractive(window, frames, lab);
+                if (opt.hideConsole) lab.SetConsoleVisible(false);
+                RunInteractive(window, frames, lab, opt.interactiveSeconds);
             }
         } else if (!CaptureScreenshots(ctx, window, frames, scene, lab, opt, log)) {
             passed = false;

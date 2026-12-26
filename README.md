@@ -36,6 +36,10 @@ ctest --test-dir build -C Release --output-on-failure
 |---|---|
 | `--self-test` | 在无焦点隐藏窗口校准 GPU 负载、验证帧标记并报告实测数据，自动退出。 |
 | `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 13 张 DX12 后缓冲 PNG，包含控制台撕裂模式、各实验页面和靶场展示，自动退出。 |
+| `--hide-console` | 交互启动时隐藏控制台；仍可按 `F1` / `Tab` 切换。 |
+| `--target-fps <fps>` | 设置交互初始目标平均帧率，限制为 30–1000 FPS。 |
+| `--fluctuation <perfect\|async\|reflex>` | 设置交互初始波动模式，默认 `async`。 |
+| `--interactive-seconds <秒>` | 限时运行交互模式并正常退出；省略时运行至窗口关闭。 |
 | `--run-seconds <秒>` | 限时渲染、不绘制控制台，默认显示窗口。 |
 | `--headless` | 以无焦点隐藏窗口执行 CLI 任务；须与限时、自测或截图参数同用。隐藏窗口不用于验证实际显示翻转或光学时延。 |
 | `--sync-mode <vrr\|vsync_off\|vsync_on\|fastsync>` | 选择初始同步模式，默认 `vrr`。 |

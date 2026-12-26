@@ -130,6 +130,12 @@ void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGp
     state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
 }
 
+void InteractiveLab::ConfigureInitialFluctuation(core::FluctuationMode mode, double targetAvgFps) {
+    ApplyFluctuationMode(mode, std::clamp(targetAvgFps, 30.0, 1000.0));
+}
+
+void InteractiveLab::SetConsoleVisible(bool visible) { visible_ = visible; }
+
 void InteractiveLab::ConfigureInitialProjection(double cs2FovDeg, core::AspectRatioPreset aspect) {
     const double fov = std::isfinite(cs2FovDeg) ? core::Clamp(cs2FovDeg, core::kCs2MinFovDeg, core::kCs2MaxFovDeg)
                                                 : core::kCs2DefaultFovDeg;

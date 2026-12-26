@@ -577,15 +577,17 @@ bool Dx12Context::PresentCachedFrame() {
     commandList_->ResourceBarrier(1, &toPresent);
     const HRESULT closeHr = commandList_->Close();
     frameListClosed_ = true;
-    if (SUCCEEDED(closeHr)) {
-        ID3D12CommandList* lists[] = {commandList_.Get()};
-        commandQueue_->ExecuteCommandLists(1, lists);
+    if (FAILED(closeHr)) {
+        FinishFrame();
+        return false;
     }
+    ID3D12CommandList* lists[] = {commandList_.Get()};
+    commandQueue_->ExecuteCommandLists(1, lists);
     lastPresentHr_ = swapChain_->Present(0, tearingSupported_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
     ++presentCallCount_;
     ++keepAlivePresentCount_;
     FinishFrame();
-    return SUCCEEDED(closeHr) && SUCCEEDED(lastPresentHr_);
+    return SUCCEEDED(lastPresentHr_);
 }
 
 void Dx12Context::FinishFrame() {

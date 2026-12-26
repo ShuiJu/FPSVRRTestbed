@@ -454,7 +454,7 @@ void DisplayControls(ConsoleState& s) {
     EnumButtons(s.latency.sync, kSyncShort, 4.0f);
     if (s.latency.sync == core::SyncMode::Fixed_VSyncOff_Tearing) {
         char notice[256];
-        std::snprintf(notice, sizeof(notice), "以高于显示器最高刷新率（%.0f Hz）的频率重复提交，保持最高刷新率并产生真实撕裂。", s.latency.cap.refreshHz);
+        std::snprintf(notice, sizeof(notice), "高频重复提交缓存帧（>%.0f Hz），维持最高刷新率并产生真实撕裂。", s.latency.cap.refreshHz);
         Notice(notice, kWarning);
     }
     LowLatencyControls(s.latency);
@@ -670,7 +670,7 @@ void LatencyTab(LatencyTabState& s, float scale) {
         EnumButtons(s.sync, kSyncShort, 4.0f);
         if (s.sync == core::SyncMode::Fixed_VSyncOff_Tearing) {
             char notice[256];
-            std::snprintf(notice, sizeof(notice), "以高于显示器最高刷新率（%.0f Hz）的频率重复提交，保持最高刷新率并产生真实撕裂。", s.cap.refreshHz);
+            std::snprintf(notice, sizeof(notice), "高频重复提交缓存帧（>%.0f Hz），维持最高刷新率并产生真实撕裂。", s.cap.refreshHz);
             Notice(notice, kWarning);
         }
         Notice("启用 VRR 还需在显卡控制面板中开启可变刷新率。");

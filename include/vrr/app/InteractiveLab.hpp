@@ -19,6 +19,8 @@ public:
 
     bool Initialize(std::string* outError);
     void StartInteraction(bool gpuCalibrationReady, double initialGpuMs);
+    void ConfigureInitialFluctuation(core::FluctuationMode mode, double targetAvgFps);
+    void SetConsoleVisible(bool visible);
     void ConfigureInitialProjection(double cs2FovDeg, core::AspectRatioPreset aspect);
     void ConfigureInitialTargetFaction(core::TargetFaction faction);
     void ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale);
