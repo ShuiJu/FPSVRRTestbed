@@ -134,6 +134,7 @@ public:
     ConsoleActions Build(ConsoleState& state, bool voteOnly);
     void Render(render::Dx12Context& ctx);
     ConsoleActions Build(ConsoleState& state, ConsoleUiMode mode, const WorkbenchView& view);
+    ConsoleActions BuildBlind(const app::SubjectView&, core::BlindProtocol, int& choice, int& ratingA, int& ratingB);
     app::InputContext InputStatus() const;
     void DismissInput(bool popup);
     void ClearInput();
@@ -146,6 +147,8 @@ public:
     void SkipFrame();
 
 private:
+    struct BlindInput { core::BlindProtocol protocol; int& choice; int& ratingA; int& ratingB; };
+    ConsoleActions BuildImpl(ConsoleState*, ConsoleUiMode, const WorkbenchView&, BlindInput*);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

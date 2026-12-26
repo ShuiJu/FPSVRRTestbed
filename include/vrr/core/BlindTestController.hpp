@@ -3,7 +3,10 @@
 #include "vrr/core/HumanLock.hpp"
 
 #include "vrr/core/Types.hpp"
+#include "vrr/core/TrialSchedule.hpp"
+#include "vrr/core/TelemetryAnalyzer.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -12,12 +15,25 @@ namespace vrr::core {
 
 enum class BlindProtocol { TwoAFC, ABX };
 enum class BlindPhase {
-    Idle, MaskA, CountdownA, PlayA, MaskB, CountdownB, PlayB, MaskX, CountdownX, PlayX, AwaitResponse, Complete
+    Idle, MaskA, CountdownA, PlayA, MaskB, CountdownB, PlayB, MaskX, CountdownX, PlayX, AwaitResponse, Complete, Rest
 };
-enum class BlindCameraMode : int { ScoreSweep = 0, TargetLock = 1, SingleFlick = 2, HeadTrack = 3 };
+enum class BlindCameraMode : int { ScoreSweep = 0, TargetLock = 1, SingleFlick = 2, HeadTrack = 3, CoverPeek = 4, ReactiveADAD = 5 };
 enum class BlindComparisonKind : int { SyncMode = 0, FrameRate = 1 };
+constexpr double DefaultStudyMinimum(BlindCameraMode mode) {
+    if (mode == BlindCameraMode::HeadTrack || mode == BlindCameraMode::ReactiveADAD) return 3.0;
+    return mode == BlindCameraMode::CoverPeek ? 0.03 : 0.10;
+}
+
+enum class MissingReason { None, LateFrame, FocusLost, Cancelled, NotReached, DeviceError };
 
 struct TrialSpec {
+    TrialAssignment assignment;
+    MissingReason missing = MissingReason::None;
+    unsigned lateFrames = 0;
+    bool precededByRest = false;
+    std::optional<double> responseSeconds;
+    std::optional<double> metricA, metricB, metricX;
+    std::array<SegmentTiming, 3> timing;
     int trialIndex = 0;
     bool isCatchTrial = false;
     bool vrrIsA = true;
@@ -66,6 +82,9 @@ struct LinearRegressionResult {
 };
 
 struct BlindAnalysisSummary {
+    bool practice = true;
+    int missing = 0, sameTest = 0, sameReference = 0, noTarget = 0;
+    std::vector<double> pairedDifferences;
     int totalTrials = 0;
     int realTrials = 0;
     int catchTrials = 0;
@@ -115,6 +134,9 @@ struct BlindSessionExportMeta {
     LockStyle lockStyle = LockStyle::Perfect;
     uint64_t motionSeed = kDemoMotionSeed;
     uint32_t lockVersion = 0;
+    uint64_t activeContentSeed = 0, hitchSeed = 0;
+    unsigned activeCohort = 0;
+    std::optional<double> minimumEffect;
 };
 
 struct ExperimentPreset {
@@ -154,7 +176,8 @@ public:
                           SyncMode testMode,
                           SyncMode referenceMode,
                           StabilityPreset preset,
-                          uint32_t seed = 42u, uint64_t motionSeed = kDemoMotionSeed);
+                          uint32_t seed = 42u, uint64_t motionSeed = kDemoMotionSeed,
+                          std::size_t noTargetControls = 0);
 
     void ConfigureFrameRateSession(BlindProtocol protocol,
                                    int realTrialCount,
@@ -162,9 +185,21 @@ public:
                                    double testFps,
                                    double referenceFps,
                                    StabilityPreset preset,
-                                   uint32_t seed = 42u, uint64_t motionSeed = kDemoMotionSeed);
+                                   uint32_t seed = 42u, uint64_t motionSeed = kDemoMotionSeed,
+                          std::size_t noTargetControls = 0);
 
-    bool StartNextTrial();
+    bool StartNextTrial(bool restDue = false);
+    void ExpectObjectiveMetric(bool expected) { if (phase_ == BlindPhase::Idle) trackingExpected_ = expected; }
+    void SetAnonymousSession(uint64_t id) { if (phase_ == BlindPhase::Idle) anonymousId_ = id; }
+    void Abort(MissingReason);
+    void NoteLateFrame();
+    void ObserveSegmentTiming(double gapMs, double injectionMs);
+    void NoteMissing(MissingReason);
+    void NoteDeviceError() { NoteMissing(MissingReason::DeviceError); }
+    bool RecordSegmentMetric(BlindPhase, double);
+    bool IsPractice() const { return practice_; }
+    bool IsLocked() const { return phase_ == BlindPhase::Complete; }
+    SubjectView PublicView(bool crosshair) const;
     void AdvancePhase(double dtSec, double stimulusDurationSec);
     bool SubmitResponse(int chosenIndex, int ratingA = 0, int ratingB = 0);
     bool RecordSegmentTracking(BlindPhase segmentPhase, double score, double onHeadPct, double rmsErrDeg);
@@ -176,7 +211,7 @@ public:
     BlindPhase GetPhase() const { return phase_; }
     double GetPhaseRemainingSec() const { return phaseRemainingSec_; }
     int GetCurrentTrialIndex() const { return currentTrialIdx_; }
-    const std::vector<TrialSpec>& GetTrials() const { return trials_; }
+    const std::vector<TrialSpec>& GetTrials() const;
     const TrialSpec* GetCurrentTrial() const;
     BlindAnalysisSummary Analyze() const;
 
@@ -195,7 +230,9 @@ private:
     int currentTrialIdx_ = -1;
     BlindPhase phase_ = BlindPhase::Idle;
     double phaseRemainingSec_ = 0.0;
-    double currentPlayDurationSec_ = 0.0;
+    double currentPlayDurationSec_ = 0.0, responseSeconds_ = 0.0;
+    bool practice_ = true, trackingExpected_ = false;
+    uint64_t anonymousId_ = 0;
 };
 
 } // namespace vrr::core

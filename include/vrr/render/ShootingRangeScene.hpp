@@ -57,6 +57,8 @@ public:
                 const std::function<void()>& sceneRecorded = {}, Fixture fixture = Fixture::None,
                 const AgentPassHooks* agentPass = nullptr);
 
+    static void RenderSdrGrayField(Dx12Context& ctx, double relativeLuminance);
+
 private:
     struct Vertex {
         float pos[3];

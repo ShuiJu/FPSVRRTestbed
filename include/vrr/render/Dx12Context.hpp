@@ -93,6 +93,7 @@ public:
     void BeginComputeFrame();
     void SubmitComputeFrame();
     void ClearBackBufferBlack();
+    void ClearBackBufferGray(double encoded);
     void WaitForGpuIdle();
 
     static int64_t QpcNow();

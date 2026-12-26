@@ -36,23 +36,13 @@ struct BlindHudState {
     bool isHeadTrack = false;
     int segmentIndex = -1;
     double remainingSec = 0.0;
-    double trackScore = 0.0;
-    double trackOnHeadPct = 0.0;
-    double trackRmsErrDeg = 0.0;
-    bool onHead = false;
-    bool lastTrialHasTracking = false;
-    double lastScoreA = 0.0;
-    double lastScoreB = 0.0;
-    double lastScoreX = 0.0;
-    double lastOnHeadPctA = 0.0;
-    double lastOnHeadPctB = 0.0;
-    double lastOnHeadPctX = 0.0;
-    bool lastHasX = false;
 };
 
 struct BlindTabState {
     core::BlindProtocol protocol = core::BlindProtocol::TwoAFC;
     int totalRounds = 24;
+    int activeCohort = 0;
+    double minimumEffect = 0.0; // 0 selects the task-specific default
     int preset = 0;
     core::BlindPhase phase = core::BlindPhase::Idle;
     int completedRounds = 0;
@@ -120,6 +110,7 @@ struct MotionActions {
     bool selectScore = false, playScore = false, stopScore = false, recordScore = false;
     bool saveScore = false, loadScore = false, bindLegacy = false;
     bool startBlind = false, voteBlind = false, abortBlind = false;
+    core::MissingReason blindStopReason = core::MissingReason::Cancelled;
     bool triggerFlick = false, stopFlick = false;
 };
 

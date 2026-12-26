@@ -1,4 +1,6 @@
 #pragma once
+#include "vrr/core/StudyReport.hpp"
+#include "vrr/core/PracticePlan.hpp"
 
 #include "vrr/app/RawInputSource.hpp"
 #include "vrr/core/ScoreV2.hpp"
@@ -34,7 +36,7 @@ public:
     explicit MotionExperiment(double refreshHz);
 
     void Apply(MotionState& state, const MotionActions& actions, double nowSec);
-    void Advance(MotionState& state, double nowSec);
+    void Advance(MotionState& state, double nowSec, std::optional<int64_t> cut = std::nullopt);
     void ReadInput(ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
                    uint8_t wasd, bool allowMouse, bool triggerScore);
     void ReadPackets(MotionState&, const core::PacketBatch&, uint64_t hz, bool controlled);
@@ -59,6 +61,7 @@ public:
     bool ShowsBlindHud() const;
     bool ShowsBlindCrosshair() const;
     bool AllowsBlindHeadTrackInput() const;
+    bool PlaysBlindCoverPeek() const;
     bool IsBlindHeadTrackOnHead() const;
     bool AwaitsVote() const;
     bool IsScorePlaying() const;
@@ -73,6 +76,19 @@ public:
     MotionCamera Camera() const { return Camera(lastNormalTimeSec_); }
     double SceneTime(double normalTimeSec) const;
     uint64_t StimulusEpoch() const;
+    void SetBlindFixtureSeed(std::optional<uint64_t> seed) { blindFixtureSeed_ = seed; }
+    struct StagedStimulus { core::SyncMode sync; bool test; uint64_t serial; unsigned segment; };
+    std::optional<StagedStimulus> MaskedStimulus() const; // execution-side; never sent to the UI
+    core::SubjectView BlindSubject() const { return blind_.PublicView(ShowsBlindCrosshair()); }
+    core::SessionLog LockedBlindLog() const;
+    std::optional<core::SceneSample> BlindSceneSample() const;
+    bool BlindIsActiveTask() const;
+    uint64_t BlindHitchArmSeed() const;
+    uint64_t BlindHitchSeed() const; // onset stream
+    double BlindStimulusDuration() const { return BlindSegmentDuration(); }
+    void NoteBlindMissing(core::MissingReason reason) { blind_.NoteMissing(reason); }
+    void NoteBlindInjection(double ms) { blind_.ObserveSegmentTiming(0, ms); }
+    double BlindStimulusTime() const { return stimulusTimeSec_; }
     const std::vector<core::TrialSpec>& BlindTrials() const { return blind_.GetTrials(); }
     const core::BlindSessionExportMeta& LastBlindMeta() const { return lastBlindMeta_; }
     bool IsTargetLockActive() const { return targetLockEnabled_; }
@@ -94,7 +110,8 @@ private:
     void DescribeScore(ScoreTabState&);
     void AdvanceScore(ScoreTabState& state, double nowSec);
     void AdvanceScoreMovement(double fromSec, double toSec);
-    void AdvanceBlind(double nowSec);
+    void AdvanceBlind(double nowSec, std::optional<int64_t> cut);
+    std::optional<int64_t> blindPlayStartCut_;
     void AimBlindHeadTrackAtTarget(double sceneTimeSec);
     core::HeadTrackingSample SampleBlindHeadTrack(double sceneTimeSec) const;
     void ResetBlindHeadTrackSegment();
@@ -108,6 +125,8 @@ private:
     void CancelFlick(MotionState& state);
     void AdvanceFlick(MotionState& state, double nowSec);
     double BlindSegmentDuration() const;
+    void PrepareActiveSegment(unsigned);
+    void StageBlindSegment(unsigned);
 
     core::InputScoreData selectedScore_;
     std::optional<core::ScoreDocument> bound_, recording_;
@@ -134,7 +153,8 @@ private:
     double scoreTickSec_ = 0.0;
     double blindTickSec_ = 0.0;
     double stimulusTimeSec_ = 0.0;
-    uint64_t stimulusEpoch_ = 0;
+    uint64_t stimulusEpoch_ = 0, stagedSerial_ = 0;
+    std::optional<StagedStimulus> stagedStimulus_;
     std::size_t nextScoreSample_ = 0;
     uint8_t liveWasd_ = core::WasdNone;
     core::PlaybackMode playbackMode_ = core::PlaybackMode::SmoothSpline;
@@ -169,6 +189,12 @@ private:
     core::FluctuationMode blindFpsFluctuation_ = core::FluctuationMode::Async;
     double blindTestFps_ = 0.0;
     double blindRefFps_ = 0.0;
+    uint64_t lastBlindContentKey_ = 0, blindHitchKey_ = 0, blindAnonymousId_ = 0;
+    unsigned blindCohort_ = 0;
+    std::optional<uint64_t> blindFixtureSeed_;
+    double blindRestEpoch_ = 0;
+    std::optional<core::PracticePlan> blindPractice_;
+    bool blindFirstShot_ = false, blindFirstHit_ = false;
     MotionCamera headTrackCamera_;
     double headTrackScore_ = 0.0;
     double headTrackOnHeadSec_ = 0.0;

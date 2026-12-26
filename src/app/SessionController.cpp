@@ -1,9 +1,20 @@
 #include "vrr/app/SessionController.hpp"
 
+#include "vrr/core/BlindTestController.hpp"
+
+#include <windows.h>
+#include <dxgi.h>
+
 #include <cmath>
 #include <type_traits>
 
 namespace vrr::app {
+
+core::MissingReason BlindPresentMissingReason(int32_t hr) {
+    if (FAILED(hr)) return core::MissingReason::DeviceError;
+    if (hr == DXGI_STATUS_OCCLUDED) return core::MissingReason::FocusLost;
+    return core::MissingReason::None;
+}
 
 Priority CommandPriority(const LabCommand& command) {
     return std::visit([](const auto& c) {
@@ -62,7 +73,7 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
             } else if (s.activity == Activity::Formal || s.activity == Activity::Benchmark) {
                 stop();
                 s.subject.phase = PublicPhase::Invalid;
-            } else if (s.activity == Activity::Recording) stop();
+            } else if (s.activity == Activity::Recording || s.activity == Activity::GrayField) stop();
         } else if constexpr (std::is_same_v<C, ResumeSession>) {
             if (!s.paused || s.activity != Activity::Practice) return reject("没有暂停的练习。");
             s.paused = s.visible = false;
@@ -70,6 +81,7 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
         } else if constexpr (std::is_same_v<C, StartSession>) {
             if (!available || s.pendingPreset || s.subject.phase == PublicPhase::Invalid || c.activity == Activity::Idle)
                 return reject("请先结束当前操作或确认预设。");
+            if (c.activity == Activity::GrayField && (c.grayStep < 1 || c.grayStep > 3)) return reject("无效灰阶档位。");
             if (c.activity == Activity::Recording && s.draftDirty)
                 return reject("请先保存未存乐谱，再开始新录制。");
             s.activity = c.activity;

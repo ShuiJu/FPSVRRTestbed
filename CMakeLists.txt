@@ -27,6 +27,8 @@ add_library(vrr_core STATIC
     src/core/AtomicOutputFile.cpp
     src/core/TelemetryAnalyzer.cpp
     src/core/BlindTestController.cpp
+    src/core/TrialSchedule.cpp
+    src/core/StudyReport.cpp
     src/core/Trajectory.cpp
     src/core/PracticePlan.cpp
     src/core/PracticeMetrics.cpp
@@ -83,6 +85,8 @@ if(VRR_BUILD_TESTS)
         tests/test_queue_policy.cpp
         tests/test_frame_trace.cpp
         tests/test_blind_controller.cpp
+        tests/test_trial_schedule.cpp
+        tests/test_study_report.cpp
         tests/test_low_latency.cpp
         tests/test_human_lock.cpp
         tests/test_trajectory.cpp
@@ -111,6 +115,8 @@ if(VRR_BUILD_TESTS)
         score_v2
         telemetry
         blind_controller
+        trial_schedule
+        study_report
         low_latency
         human_lock
         trajectory

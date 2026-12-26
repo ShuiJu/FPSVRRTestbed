@@ -50,13 +50,14 @@ void BlindTab(ConsoleState& s, ConsoleActions& actions, std::span<const core::Ex
               const WorkbenchView&, CommandSink&, bool& preflight);
 struct Ballot {
     core::BlindProtocol protocol;
-    int completedRounds, totalRounds;
+    int ordinal;
+    uint64_t session;
     int& choice;
     int& ratingA;
     int& ratingB;
 };
 void VoteModal(Ballot ballot, ConsoleActions& actions, ImVec2 display, bool newRound);
-void BlindHudOverlay(const app::SubjectView& s, int segment, ImVec2 display, float scale);
+void BlindHudOverlay(const app::SubjectView& s, ImVec2 display, float scale);
 void WorkbenchPanel(const WorkbenchView&, CommandSink&);
 void PracticePanel(const WorkbenchView&, CommandSink&);
 void PracticeHud(const WorkbenchView&, ImVec2 display);

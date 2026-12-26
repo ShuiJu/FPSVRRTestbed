@@ -62,10 +62,47 @@ void PracticeReview(const WorkbenchView& view) {
     }
 }
 
+bool StudyReview(const WorkbenchView& view, CommandSink& cmd) {
+    if (!view.study || view.session.activity != app::Activity::Idle) return false;
+    const auto& summary = *view.study;
+    Section("盲测 · 已锁定");
+    ImGui::Text("总计 %d 题 · 有效主效应 %d", summary.totalTrials, summary.binomial.trials);
+    if (summary.missing) {
+        ImGui::TextColored(kWarning, "缺失 / 无效：%d 题；不以零填补", summary.missing);
+        Notice("导出保留取消、失焦、晚帧等原始原因。缺失可能影响估计。");
+    }
+    if (summary.practice) Notice("熟悉会话，不用于推断。");
+    auto differences = summary.pairedDifferences;
+    if (!differences.empty()) {
+        std::sort(differences.begin(), differences.end());
+        ImGui::TextUnformatted("经验累积分布 ECDF · 测试 - 对照");
+        const ImVec2 size{std::max(1.0f, ImGui::GetContentRegionAvail().x), 84};
+        ImGui::InvisibleButton("##study_ecdf", size);
+        const auto lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(lo, hi, IM_COL32(19,24,36,255));
+        const auto range = differences.back() - differences.front();
+        ImVec2 prev{lo.x, hi.y - 1};
+        for (std::size_t j = 0; j < differences.size(); ++j) {
+            const float x = lo.x + (hi.x - lo.x) * static_cast<float>(range > 0 ? (differences[j] - differences.front()) / range : .5);
+            const float y = hi.y - 1 - (hi.y - lo.y - 2) * static_cast<float>(j + 1) / static_cast<float>(differences.size());
+            draw->AddLine(prev, {x, prev.y}, colors[0], 2);
+            draw->AddLine({x, prev.y}, {x, y}, colors[0], 2);
+            prev = {x, y};
+        }
+        draw->AddLine(prev, {hi.x, prev.y}, colors[0], 2);
+        ImGui::Text("%.3g … %.3g · %zu 对", differences.front(), differences.back(), differences.size());
+        Notice("单人会话描述；人是统计单元，不足以推断人体效应。");
+    } else Notice("无有效配对度量；ECDF = NA。");
+    if (ImGui::Button("导出研究 CSV / JSON")) cmd.emplace_back(app::SaveReport{app::ReportKind::Study});
+    return true;
+}
+
 }
 
 void ReviewPanel(const WorkbenchView& view, CommandSink& cmd) {
     Section("结果复盘");
+    const bool studyShown = StudyReview(view, cmd);
     PracticeReview(view);
     const auto points = view.decimated;
     if (points.empty()) {
@@ -159,7 +196,8 @@ void ReviewPanel(const WorkbenchView& view, CommandSink& cmd) {
     }
     if (view.hasBlindResult && ImGui::Button("查看已完成盲测")) cmd.emplace_back(app::Navigate{app::Page::Blind});
     if (view.hasDisplayResult && ImGui::Button("查看显示采集")) cmd.emplace_back(app::Navigate{app::Page::Measurement});
-    if ((!points.empty() || view.hasDisplayResult || view.hasBlindResult) && ImGui::Button("保存报告"))
-        cmd.emplace_back(app::SaveReport{});
+    if ((!points.empty() || view.hasDisplayResult || (studyShown && !view.practiceResults.empty()) || (!studyShown && view.hasBlindResult)) &&
+        ImGui::Button(studyShown ? "保存其他报告" : "保存报告"))
+        cmd.emplace_back(app::SaveReport{studyShown ? app::ReportKind::Other : app::ReportKind::All});
 }
 } // namespace vrr::ui::detail

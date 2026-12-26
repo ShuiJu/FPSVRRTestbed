@@ -3,9 +3,11 @@
 
 namespace vrr::ui::detail {
 
-void BlindHudOverlay(const app::SubjectView& s, int index, ImVec2 display, float scale) {
+void BlindHudOverlay(const app::SubjectView& s, ImVec2 display, float scale) {
+    const auto index = s.segment;
     const bool countdown = s.phase == app::PublicPhase::Countdown;
-    if (!countdown && !s.crosshair) return;
+    const bool rest = s.phase == app::PublicPhase::Rest;
+    if (!countdown && !rest && !s.crosshair) return;
     constexpr const char* segments[] = {"A", "B", "X"};
     const char* segment = index >= 0 && index < IM_ARRAYSIZE(segments) ? segments[index] : "?";
     constexpr auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
@@ -17,13 +19,16 @@ void BlindHudOverlay(const app::SubjectView& s, int index, ImVec2 display, float
     ImGui::SetNextWindowPos({display.x * 0.5f, display.y * (countdown ? 0.16f : 0.05f)},
                             ImGuiCond_Always, {0.5f, 0.0f});
     ImGui::SetNextWindowBgAlpha(0.90f);
-    if (ImGui::Begin(countdown ? "##blindCountdownHud" : "##blindTrackingHud", nullptr, flags)) {
+    if (ImGui::Begin(countdown || rest ? "##blindCountdownHud" : "##blindTrackingHud", nullptr, flags)) {
         const float left = ImGui::GetCursorPosX();
         ImGui::PushTextWrapPos(left + maxTextWidth);
-        if (countdown) {
+        if (rest) {
+            ImGui::TextColored(kAccent, "休息 · 请保持窗口在前台");
+            Notice("固定时长，到时自动继续；Esc 结束。");
+        } else if (countdown) {
             char round[96];
-            std::snprintf(round, sizeof(round), "第 %d 轮 · 准备片段 %s", s.ordinal, segment);
-            constexpr const char* tip = "移动靶已固定在最左侧";
+            std::snprintf(round, sizeof(round), "题目 %d · 准备片段 %s", s.ordinal, segment);
+            constexpr const char* tip = "准备就绪后开始";
             const float width = std::min(maxTextWidth, std::max(ImGui::CalcTextSize(round).x, ImGui::CalcTextSize(tip).x));
             const auto centered = [&](const char* text, const ImVec4& color) {
                 ImGui::SetCursorPosX(left + std::max(0.0f, (width - ImGui::CalcTextSize(text).x) * 0.5f));
@@ -37,7 +42,7 @@ void BlindHudOverlay(const app::SubjectView& s, int index, ImVec2 display, float
             ImGui::SetWindowFontScale(1.0f);
             centered(tip, kSubtle);
         } else {
-            ImGui::TextColored(kAccent, "片段 %s · 剩余 %.1f s", segment, s.remaining);
+            ImGui::TextColored(kAccent, "题目 %d · 片段 %s", s.ordinal, segment);
         }
         ImGui::PopTextWrapPos();
     }

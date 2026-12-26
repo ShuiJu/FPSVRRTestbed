@@ -211,8 +211,16 @@ void InteractiveLab::ConfigureInitialFlick(std::optional<core::MovingTargetId> t
     initialFlick_ = true;
 }
 
+namespace {
+constexpr std::array kGrayLuminance{.02, .05, .10};
+}
+
 void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     if (motion_.ActivePreset()) motion_.Apply(state_, {.abortBlind = true}, 0.0);
+    state_.blind.result.reset();
+    motion_.SetBlindFixtureSeed(setup.studyFixture ? std::optional<uint64_t>{6701} : std::nullopt);
+    grayField_.reset();
+    if (setup.grayStep >= 1 && setup.grayStep <= 3) grayField_ = kGrayLuminance[static_cast<std::size_t>(setup.grayStep - 1)];
     state_.latency.queue.fixture = setup.queueFixture;
     state_.latency.sync = setup.syncMode.value_or(core::SyncMode::VRR_VSyncOn);
     ctx_.SetSyncMode(state_.latency.sync);
@@ -330,6 +338,36 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
             // Sync the HUD after the final snap without adding any more scoring time.
             motion_.Advance(state_, playStart + 1.0);
         }
+    }
+    if (setup.studyFixture) {
+        state_.blind.protocol = BlindProtocol::TwoAFC;
+        state_.blind.cameraMode = BlindCameraMode::HeadTrack;
+        motion_.Apply(state_, {.startBlind = true}, 0.0);
+        double now = 2.5;
+        motion_.Advance(state_, now);
+        // These headless screenshots exercise the real ballot and the locked result
+        // path, with deterministic synthetic input, including a late trial.
+        if (setup.studyFixture > 1) {
+            int playFrame = 0;
+            for (int i = 0; i < 20'000 && motion_.ActivePreset(); ++i) {
+                if (motion_.AwaitsVote()) {
+                    if (setup.studyFixture == 2) break;
+                    state_.blind.choice = state_.blind.completedRounds % 2;
+                    motion_.Apply(state_, {.voteBlind = true}, now);
+                    continue;
+                }
+                const auto before = state_.blind.phase;
+                now += before == BlindPhase::Rest ? 60.0 : .0625;
+                if (before == BlindPhase::PlayA && state_.blind.completedRounds < 3 && playFrame == 0) now += .25;
+                motion_.Advance(state_, now);
+                if (before != state_.blind.phase) playFrame = 0;
+                else if (motion_.PlaysBlind()) ++playFrame;
+                const int cutoff = 8 + 4 * (state_.blind.completedRounds % 19);
+                if (state_.blind.phase == BlindPhase::PlayA || (state_.blind.phase == BlindPhase::PlayB && playFrame < cutoff))
+                    motion_.SnapBlindHeadTrackCameraToTarget();
+            }
+        }
+        if (setup.studyFixture == 3) practiceSamples_.clear();
     }
     overlay_.SetCrosshairHighlight(false);
 }
@@ -491,7 +529,7 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
     if (actions.exportCsv) ExportCapture(false);
     if (actions.exportJson) ExportCapture(true);
     if ((actions.exportBlindCsv || actions.exportBlindJson) && state_.blind.result)
-        ExportBlindSession(actions.exportBlindJson);
+        ExportBlindSession();
     if (actions.importLegacyScore && !state_.score.draftDirty) {
         if (!state_.score.legacyPath.empty() && state_.score.legacyPath.size() < state_.score.path.size()) {
             state_.score.path.fill(0);
@@ -556,13 +594,13 @@ bool InteractiveLab::ConfigureBlindWaveform(const ExperimentPreset& preset) {
 
     LoadModulatorConfig config;
     config.bottleneck = preset.gpuBound ? BottleneckMode::GpuBound : BottleneckMode::CpuPaced;
-    if (preset.allowHitch) config.hitches.push_back({HitchTriggerType::Timestamp, 0.8, 0.0, preset.hitchMs});
+
     std::vector<double> alpha;
     if (state_.blind.useImportedWaveform && !wave_.source.empty()) {
         const auto extendBounds = [&](const FrametimeSummary& stats) {
             config.minFrametimeMs = std::min(config.minFrametimeMs, stats.minMs);
             config.maxFrametimeMs = std::max(config.maxFrametimeMs,
-                                             stats.maxMs + (preset.allowHitch ? preset.hitchMs : 0.0));
+                                             stats.maxMs + (preset.allowHitch ? 50.0 : 0.0));
         };
         if (state_.wave.rawReplay) {
             const auto& stats = state_.wave.stats;
@@ -615,15 +653,6 @@ int64_t InteractiveLab::SampleInput(uint64_t& lastSeq) {
     return packets_.cut;
 }
 
-namespace {
-SubjectView ProjectSubject(const MotionExperiment& motion, const BlindTabState& blind) {
-    if (!motion.ActivePreset()) return {};
-    const auto phase = motion.AwaitsVote() ? PublicPhase::AwaitResponse : motion.IsBlindCountdown() ?
-        PublicPhase::Countdown : motion.PlaysBlind() ? PublicPhase::Play : PublicPhase::Mask;
-    return {phase, blind.completedRounds + 1, blind.hud.remainingSec, motion.ShowsBlindCrosshair()};
-}
-}
-
 LabConfig InteractiveLab::ReadConfig() const {
     return {ctx_.GetAdapterInfo().refreshHz, state_.wave.options.targetAvgFps, state_.wave.gpuTargetMs,
         session_.config.controlFps, state_.wave.fluctuationMode == FluctuationMode::Perfect,
@@ -642,7 +671,9 @@ void InteractiveLab::RestoreActivity(double timeSec) {
 }
 
 void InteractiveLab::StopActivity(Activity activity, double timeSec, bool focusLost) {
-    if (activity == Activity::Formal) motion_.Apply(state_, {.abortBlind = true}, timeSec);
+    if (activity == Activity::Formal) motion_.Apply(state_, {.abortBlind = true,
+        .blindStopReason = focusLost ? MissingReason::FocusLost : MissingReason::Cancelled}, timeSec);
+    if (activity == Activity::GrayField) grayField_.reset();
     if (activity == Activity::Recording || activity == Activity::Playback) {
         if (activity == Activity::Recording && focusLost) motion_.StopRecordingOnFocusLoss(state_.score);
         else motion_.Apply(state_, {.stopScore = true, .stopFlick = true}, timeSec);
@@ -689,6 +720,10 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
     switch (change.effect) {
     case Effect::Start: {
         feedback_.clear();
+        if (session_.activity == Activity::GrayField) {
+            grayField_ = kGrayLuminance[static_cast<std::size_t>(std::get<StartSession>(cmd).grayStep - 1)];
+            break;
+        }
         if (session_.activity == Activity::Capture) {
             if (captureThread_.joinable()) { captureThread_.request_stop(); captureThread_.join(); }
             CollectCapture();
@@ -702,9 +737,17 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
             const auto idx = static_cast<size_t>(std::max(0, state_.blind.preset));
             const bool needsGpu = state_.blind.comparisonKind == BlindComparisonKind::SyncMode &&
                 idx < presets.size() && presets[idx].gpuBound;
-            if (calibratedGpu_ || !needsGpu) motion_.Apply(state_, {.startBlind = true}, timeSec);
+            const auto wantsTearing = [](SyncMode mode) { return mode == SyncMode::Fixed_VSyncOff_Tearing; };
+            const bool needsTearing = state_.blind.comparisonKind == BlindComparisonKind::FrameRate ? wantsTearing(state_.blind.fpsSharedSync) :
+                idx < presets.size() && (wantsTearing(presets[idx].modeA) || wantsTearing(presets[idx].modeB));
+            const bool needsPackets = state_.blind.cameraMode == BlindCameraMode::HeadTrack ||
+                state_.blind.cameraMode == BlindCameraMode::CoverPeek || state_.blind.cameraMode == BlindCameraMode::ReactiveADAD;
+            if ((!needsGpu || calibratedGpu_) && (!needsTearing || ctx_.IsTearingSupported()) && (!needsPackets || raw_))
+                motion_.Apply(state_, {.startBlind = true}, timeSec);
             if (!motion_.ActivePreset() || !ConfigureBlindWaveform(*motion_.ActivePreset())) {
                 if (needsGpu && !calibratedGpu_) state_.blind.status = "此预设需要已校准的 GPU 负载。";
+                else if (needsTearing && !ctx_.IsTearingSupported()) state_.blind.status = "DXGI 不支持请求撕裂，不能用回退模式替代。";
+                else if (needsPackets && !raw_) state_.blind.status = "此任务需要 PacketQpc 输入。";
                 else if (motion_.ActivePreset()) state_.blind.status = "无法生成盲测波形。";
                 const auto message = state_.blind.status;
                 Dispatch(CancelSession{}, timeSec);
@@ -739,7 +782,10 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         StopActivity(prior, timeSec, std::holds_alternative<FocusLost>(cmd));
         feedback_ = session_.subject.phase == PublicPhase::Invalid ? "失焦：试次已作废，未生成结论。" :
             "已安全取消，未保存的草稿仍保留。";
-        if (std::holds_alternative<CloseRequested>(cmd) && !session_.discardPrompt) Dispatch(CloseRequested{}, timeSec);
+        if (std::holds_alternative<CloseRequested>(cmd) && !session_.discardPrompt) {
+            if (prior == Activity::Formal) ExportBlindSession();
+            Dispatch(CloseRequested{}, timeSec);
+        }
         break;
     case Effect::Pause: practice_.reset(); feedback_ = "失焦：本段作废，继续时重新抽取。"; break;
     case Effect::Resume:
@@ -755,7 +801,14 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
     case Effect::File: // Do not open a modal window while a Present admission is held.
         pendingDialog_.emplace(std::get<ChooseFile>(cmd).mode, timeSec);
         break;
-    case Effect::Save: ExportReview(); break;
+    case Effect::Save: {
+        switch (std::get<SaveReport>(cmd).kind) {
+        case ReportKind::Study: ExportBlindSession(); feedback_ = state_.blind.status; break;
+        case ReportKind::Other: ExportReview(false); break;
+        case ReportKind::All: ExportReview(); break;
+        }
+        break;
+    }
     case Effect::Exit:
         if (raw_) raw_->SetSession(false);
         captureThread_.request_stop();
@@ -840,7 +893,7 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
                 practice_.reset();
                 session_.page = Page::Review;
             }
-            if (prior == Activity::Formal) session_.page = Page::Blind;
+            if (prior == Activity::Formal) { session_.page = Page::Review; practiceSamples_.clear(); }
         }
         break;
     }
@@ -1038,6 +1091,7 @@ void InteractiveLab::ArmPractice() {
 
 std::optional<SceneSample> InteractiveLab::PracticeSample() const {
     if (fixtureSample_) return fixtureSample_;
+    if (const auto sample = motion_.BlindSceneSample()) return sample;
     if (!practice_ || session_.paused) return motion_.BoundPracticeSample();
     if (practice_->finishing && finalPracticeSample_) return finalPracticeSample_;
     const auto& run = *practice_;
@@ -1131,6 +1185,21 @@ void InteractiveLab::UpdatePractice(double timeSec) {
 }
 
 void InteractiveLab::ObservePracticeFrame(const FrameTrace& trace) {
+    if (session_.activity == Activity::Formal && motion_.ActivePreset()) {
+        const auto reason = BlindPresentMissingReason(trace.hr);
+        if (reason != MissingReason::None) {
+            motion_.NoteBlindMissing(reason);
+            if (ctx_.HasFailed() || reason == MissingReason::FocusLost) {
+                // Occlusion means the stimulus was not observable, not that DXGI failed.
+                if (reason == MissingReason::FocusLost) Dispatch(FocusLost{}, lastFrameTimeSec_);
+                else {
+                    motion_.Apply(state_, {.abortBlind = true, .blindStopReason = reason}, lastFrameTimeSec_);
+                    Dispatch(SessionFinished{session_.sessionId, false}, lastFrameTimeSec_);
+                }
+                ExportBlindSession();
+            }
+        }
+    }
     if (!practice_ || practiceView_.warmup || !practice_->origin) return;
     auto& run = *practice_;
     if (trace.kind == FrameKind::Content && run.score.cuts.size() > run.lastObservedCut+1 &&
@@ -1277,7 +1346,7 @@ void InteractiveLab::CollectPractice(double timeSec) {
 }
 
 ui::WorkbenchView InteractiveLab::MakeWorkbenchView() const {
-    const auto subject = interactive_ ? MakeSubjectView(session_) : ProjectSubject(motion_, state_.blind);
+    const auto subject = interactive_ ? MakeSubjectView(session_) : motion_.BlindSubject();
     const size_t count = wave_.liveCount;
     double sum = 0;
     for (size_t i = 0; i < count; ++i) sum += wave_.live[i];
@@ -1291,13 +1360,15 @@ ui::WorkbenchView InteractiveLab::MakeWorkbenchView() const {
         {ctx_.GetWidth(), ctx_.GetHeight(), ctx_.GetAdapterInfo().refreshHz, state_.wave.options.targetAvgFps,
             sum > 0 ? 1000. * static_cast<double>(count) / sum : 0., state_.osltt.captureAvailable},
         {raw_ ? "PacketQpc · 仅前台" : "未注册逐包输入", raw_.has_value()}, reportPath_, presetDiff_, subject,
-        state_.blind.hud.segmentIndex, practiceView, reviewing ? std::span<const ui::PlotPoint>(practiceSamples_) :
+        practiceView, reviewing ? std::span<const ui::PlotPoint>(practiceSamples_) :
             std::span<const ui::PlotPoint>{}, state_.blind.result.has_value(), state_.osltt.captureAvailable,
         !interactive_ && !screenshotShell_, reviewSummary_, reviewing ?
             (reviewPracticeMode_ == 1 ? std::span<const EpisodeMetrics>(benchmarkResults_) :
              reviewPracticeMode_ == 2 ? std::span<const EpisodeMetrics>(causalResults_) : std::span<const EpisodeMetrics>(practiceResults_)) :
             std::span<const EpisodeMetrics>{}, reviewPracticeMode_,session_.practicePresetRevision,
-        latestPractice_ ? latestPractice_->session : 0,latestMode};
+        latestPractice_ ? latestPractice_->session : 0,latestMode,
+        session_.activity == Activity::Idle && state_.blind.result ? &*state_.blind.result : nullptr,
+        calibratedGpu_, ctx_.IsTearingSupported()};
 }
 
 bool InteractiveLab::BuildScoreReview(const core::ScoreDocument& score) {
@@ -1343,10 +1414,10 @@ void InteractiveLab::FreezeReview(size_t total) {
     }
 }
 
-void InteractiveLab::ExportReview() {
+void InteractiveLab::ExportReview(bool includeStudy) {
     if (latestPractice_ && !latestPractice_->error.empty() && WritePracticeResult(*latestPractice_))
         feedback_ = "已保存：" + ReportPathUtf8(latestPractice_->folder);
-    if (state_.blind.result) { ExportBlindSession(true); ExportBlindSession(false); feedback_ = state_.blind.status; }
+    if (includeStudy && state_.blind.result) { ExportBlindSession(); feedback_ = state_.blind.status; }
     if (state_.osltt.captureAvailable) { ExportCapture(true); ExportCapture(false); feedback_ = state_.osltt.status; }
     if (practiceSamples_.empty()) return;
     if (reviewReportName_.empty()) {
@@ -1390,13 +1461,16 @@ void InteractiveLab::ExportReview() {
 }
 
 void InteractiveLab::PrepareFrame(double timeSec) {
+    lastFrameTimeSec_ = timeSec;
     cancelMask_ = false;
     if (const auto* last = ctx_.GetPresentTrace().Latest()) state_.latency.queue.appInterval = last->interval;
     const auto& repeat = ctx_.GetPresentTally(core::FrameKind::Repeat);
     state_.latency.queue.keepAlive = {keepAlive_, repeat.attempts, repeat.successes, repeat.failures, ctx_.GetRepeatSkipped()};
     requestFlash_ = false;
-    RecordFrameInterval();
+    if (!motion_.ActivePreset()) RecordFrameInterval();
+    else wave_.lastQpc = 0;
     if (!interactive_) {
+        if (grayField_) { console_.SkipFrame(); return; }
         // Formal fixtures were positioned in SelectScreenshot and their clock is held here.
         if (!motion_.ActivePreset()) motion_.Advance(state_, timeSec);
         if (motion_.ActivePreset()) {
@@ -1405,7 +1479,10 @@ void InteractiveLab::PrepareFrame(double timeSec) {
         }
         UpdateBoundScene();
         if (screenshotPracticeHud_) console_.Build(state_, ui::ConsoleUiMode::PracticeHudOnly, MakeWorkbenchView());
-        else if (motion_.ShowsBlindHud()) console_.Build(state_, ui::ConsoleUiMode::BlindHudOnly, MakeWorkbenchView());
+        else if (motion_.ActivePreset()) {
+            auto& blind = state_.blind;
+            console_.BuildBlind(motion_.BlindSubject(), blind.protocol, blind.choice, blind.ratingA, blind.ratingB);
+        }
         else if (visible_) {
             if (console_.ActiveTab() == ui::ConsoleTab::Latency) state_.latency.telemetry = backend_.PollTelemetry();
             console_.Build(state_, ui::ConsoleUiMode::Normal, MakeWorkbenchView());
@@ -1413,6 +1490,11 @@ void InteractiveLab::PrepareFrame(double timeSec) {
         return;
     }
     bool blocked = RouteInput(timeSec);
+    if (grayField_) {
+        if (GetForegroundWindow() != window_.GetHwnd()) Dispatch(FocusLost{}, timeSec);
+        console_.SkipFrame();
+        return;
+    }
     CollectCapture();
     CollectPractice(timeSec);
     if (window_.ShouldQuit()) { console_.SkipFrame(); return; }
@@ -1424,18 +1506,22 @@ void InteractiveLab::PrepareFrame(double timeSec) {
     }
     // If the previous frame never called ObservePracticeFrame, finish without inventing a submit.
     FinishPracticeIfReady();
-    if (!session_.paused) motion_.Advance(state_, timeSec);
+    // Score CoverPeek packets while the previous play phase is still live. The batch
+    // can contain a valid click just before the cut that ends the segment.
+    const bool readCoverPeek = raw_ && !blocked && foreground && !session_.paused && !practice_ && motion_.PlaysBlindCoverPeek();
+    if (readCoverPeek) motion_.ReadPackets(state_, packets_, raw_->Frequency(), true);
+    if (!session_.paused) motion_.Advance(state_, timeSec, packets_.cut);
     bool controlled = foreground && !session_.paused &&
         ((!visible_ && session_.activity != Activity::Formal && session_.activity != Activity::Playback) ||
             motion_.AllowsBlindHeadTrackInput());
-    if (raw_ && !blocked && controlled && !practice_) {
+    if (raw_ && !blocked && controlled && !practice_ && !readCoverPeek) {
         motion_.ReadPackets(state_, packets_, raw_->Frequency(), controlled);
         if (packets_.active && session_.activity == Activity::Idle && session_.page == Page::Measurement)
             requestFlash_ |= SummarizePackets(packets_).leftButtonClicked;
     }
     switch (session_.activity) {
     case Activity::Formal:
-        if (motion_.ActivePreset()) Dispatch(ObservePhase{session_.sessionId, ProjectSubject(motion_, state_.blind)}, timeSec);
+        if (motion_.ActivePreset()) Dispatch(ObservePhase{session_.sessionId, motion_.BlindSubject()}, timeSec);
         else Dispatch(SessionFinished{session_.sessionId, state_.blind.result.has_value()}, timeSec);
         break;
     case Activity::Playback:
@@ -1456,12 +1542,16 @@ void InteractiveLab::PrepareFrame(double timeSec) {
         state_.latency.telemetry = backend_.PollTelemetry();
         nextTelemetrySec_ = timeSec + .5;
     }
-    const auto view = MakeWorkbenchView();
-    const auto mode = motion_.AwaitsVote() ? ui::ConsoleUiMode::VoteOnly : motion_.ShowsBlindHud() ?
-        ui::ConsoleUiMode::BlindHudOnly : !session_.paused && (session_.activity == Activity::Practice ||
-        session_.activity == Activity::Benchmark) ? ui::ConsoleUiMode::PracticeHudOnly : ui::ConsoleUiMode::Normal;
-    const auto actions = mode != ui::ConsoleUiMode::Normal || (visible_ && !motion_.SuppressesConsole()) ?
-        console_.Build(state_, mode, view) : (console_.SkipFrame(), ui::ConsoleActions{});
+    ui::ConsoleActions actions;
+    const bool formal = session_.activity == Activity::Formal;
+    if (formal && motion_.ActivePreset()) {
+        auto& blind = state_.blind;
+        actions = console_.BuildBlind(MakeSubjectView(session_), blind.protocol, blind.choice, blind.ratingA, blind.ratingB);
+    } else if (!session_.paused && (session_.activity == Activity::Practice || session_.activity == Activity::Benchmark)) {
+        actions = console_.Build(state_, ui::ConsoleUiMode::PracticeHudOnly, MakeWorkbenchView());
+    } else if (visible_ && !motion_.SuppressesConsole()) {
+        actions = console_.Build(state_, ui::ConsoleUiMode::Normal, MakeWorkbenchView());
+    } else console_.SkipFrame();
     auto commands = console_.TakeCommands();
     if (!blocked && foreground) {
         if (actions.abortBlind || actions.stopScore || actions.stopFlick || (actions.recordScore && state_.score.recording))
@@ -1477,7 +1567,7 @@ void InteractiveLab::PrepareFrame(double timeSec) {
         });
         const auto frameSession = session_.sessionId;
         const bool editable = session_.activity == Activity::Idle && !session_.fileOpen && !session_.discardPrompt &&
-            session_.subject.phase != PublicPhase::Invalid && mode == ui::ConsoleUiMode::Normal;
+            session_.subject.phase != PublicPhase::Invalid && !formal;
         bool safetyBoundary = false;
         for (const auto& command : commands) {
             if (window_.ShouldQuit() || GetForegroundWindow() != window_.GetHwnd()) break;
@@ -1493,6 +1583,9 @@ void InteractiveLab::PrepareFrame(double timeSec) {
             session_.activity == Activity::Idle && !session_.fileOpen && !session_.discardPrompt &&
             GetForegroundWindow() == window_.GetHwnd()) ApplyActions(actions, timeSec);
     }
+    // A start/vote/stop may have changed phase after ImGui built its frame. Do not
+    // render a stale setup panel or ballot over the first mask of a formal trial.
+    if (formal != (session_.activity == Activity::Formal) || (formal && actions.voteBlind) || grayField_) console_.SkipFrame();
     const bool activeForeground = !window_.ShouldQuit() && GetForegroundWindow() == window_.GetHwnd();
     controlled = activeForeground && !session_.paused && !session_.fileOpen &&
         ((!visible_ && session_.activity != Activity::Formal && session_.activity != Activity::Playback) ||
@@ -1505,7 +1598,7 @@ void InteractiveLab::PrepareFrame(double timeSec) {
 
 void InteractiveLab::RenderConsole() { console_.Render(ctx_); }
 
-bool InteractiveLab::IsBlack() const { return interactive_ && (motion_.MasksScene() || session_.subject.phase == PublicPhase::Invalid); }
+bool InteractiveLab::IsBlack() const { return motion_.MasksScene() || (interactive_ && session_.subject.phase == PublicPhase::Invalid); }
 
 bool InteractiveLab::AllowsOpticalOverlay() const {
     // Cover screenshot fixtures must expose an uncontaminated wall-center ROI.
@@ -1609,6 +1702,17 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
     const double refreshMs = FpsToMs(ctx_.GetAdapterInfo().refreshHz);
     const bool rawReplay = !preset && state_.wave.rawReplay;
     const bool compareFps = preset && motion_.BlindComparisonKind() == BlindComparisonKind::FrameRate;
+    if (preset) {
+        if (const auto staged = motion_.MaskedStimulus(); staged && staged->serial != preparedStimulusSerial_) {
+            auto& mod = compareFps && !staged->test ? wave_.blindRefModulator : wave_.blindModulator;
+            if (preset->allowHitch && !compareFps)
+                mod.SetHitches(StudyHitchEvents(motion_.BlindHitchArmSeed(), motion_.BlindStimulusDuration(), motion_.BlindHitchSeed()));
+            else mod.Reset();
+            preparedStimulusSerial_ = staged->serial;
+        }
+    }
+    // Neutral timing and no GPU workload during the equal mask/countdown. No
+    // swap-chain/SDK setting is changed when choosing the staged Present flags.
     if (black || (preset && !playBlind)) {
         load_.SetEnabled(false);
         nextIntervalMs_ = refreshMs;
@@ -1622,11 +1726,10 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
     if (playBlind) {
         auto& mod = (compareFps && !motion_.StimulusUsesTestCondition().value_or(true))
             ? wave_.blindRefModulator : wave_.blindModulator;
-        if (epoch != stimulusEpoch_) {
-            mod.Reset();
-            stimulusEpoch_ = epoch;
-        }
-        interval = mod.NextTargetFrametimeMs(pose.yawDeg, pose.pitchDeg, SceneTime(timeSec));
+        stimulusEpoch_ = epoch;
+        interval = mod.NextTargetFrametimeMs(pose.yawDeg, pose.pitchDeg, motion_.BlindStimulusTime());
+        motion_.NoteBlindInjection(mod.GetLastHitchMs());
+        if (mod.GetLastHitchMs() > 0) pacer_.Reset(); // rebase instead of shortening the next interval to catch up
     } else {
         interval = tab.profile[wave_.profileIndex];
         if (++wave_.profileIndex == tab.profile.size()) wave_.profileIndex = 0;
@@ -1742,19 +1845,16 @@ void InteractiveLab::CollectCapture() {
     tab.status = "采集完成，原始数据：" + ReportPathUtf8(result.csv) + "。";
 }
 
-void InteractiveLab::ExportBlindSession(bool json) {
+void InteractiveLab::ExportBlindSession() {
     auto& tab = state_.blind;
-    if (!tab.result) return;
-    const char* file = json ? "blind-session.json" : "blind-session.csv";
-    const auto path = ResolveReportPath(reportRoot_, file);
-    if (!path || !EnsureReportDirectory(path->parent_path(), tab.status)) return;
-    const auto& trials = motion_.BlindTrials();
-    const std::string payload = json ? core::FormatBlindSessionJson(trials, *tab.result, motion_.LastBlindMeta())
-                                     : core::FormatBlindSessionCsv(trials, *tab.result, motion_.LastBlindMeta());
-    std::ofstream out(*path, std::ios::binary);
-    out << payload;
-    out.close();
-    tab.status = out ? std::string("盲测结果已导出至 ") + PathUtf8(*path) : "无法写出盲测结果文件。";
+    if (session_.activity != Activity::Idle || !tab.result) return;
+    const auto log = motion_.LockedBlindLog();
+    if (!log.locked) return;
+    const auto csv = ResolveReportPath(reportRoot_, "study-" + log.session + ".csv");
+    const auto json = ResolveReportPath(reportRoot_, "study-" + log.session + ".json");
+    if (!csv || !json || !EnsureReportDirectory(csv->parent_path(), tab.status)) return;
+    const auto result = ExportStudy(Finalize(log), {NativeReportPath(*csv), NativeReportPath(*json)});
+    tab.status = result.ok ? "CSV/JSON 已导出并重读核验：" + ReportPathUtf8(*json) : "研究报告导出失败：" + result.error;
 }
 
 void InteractiveLab::ExportCapture(bool json) {

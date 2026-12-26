@@ -1,4 +1,5 @@
 #include "ConsolePanels.hpp"
+#include "vrr/core/StudyReport.hpp"
 #include "ConsoleWidgets.hpp"
 
 namespace vrr::ui::detail {
@@ -50,15 +51,32 @@ void WorkbenchPanel(const WorkbenchView& view, CommandSink& cmd) {
     Notice("请求 540 Hz；300 Perfect / VRR / 近靶拟人锁。主指标为帧间隔；输出不符先确认。");
     if (ImGui::Button("ScoreCompare")) cmd.emplace_back(ApplyPreset{Preset::ScoreCompare});
     Notice("使用已选 v2 乐谱对齐真实、完美、拟人三轨；无绑定谱时不可比较。");
+    ImGui::BeginDisabled(!view.gpuCalibrated);
     if (ImGui::Button("Queue35")) cmd.emplace_back(ApplyPreset{Preset::Queue35});
+    ImGui::EndDisabled();
     Notice("需要 GPU 校准。3.5 ms 为负载目标；浅/深队列与 SDK 档位应分进程测量，不在页内热切。");
     ButtonRow presets(7,static_cast<int>(std::size(kPracticePresets))+1);
     for (const auto& preset : kPracticePresets) {
         if (presets.Button(preset.name)) cmd.emplace_back(ApplyPreset{preset.id});
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("v%u / %s / %s / %s",preset.version,preset.hardware,preset.metric,preset.restriction);
     }
+    ImGui::BeginDisabled(!view.hasDisplayResult);
     if (presets.Button("DarkSweep")) cmd.emplace_back(ApplyPreset{Preset::DarkSweep});
-    Notice("仅当光电传感器已就绪时选择。主指标为显示变化；不与盲测混用。");
+    ImGui::EndDisabled();
+    Notice("暗场闪烁需光电校准和 LFC 阈值复测；普通 Present 报告不等于面板测量。");
+    ImGui::BeginDisabled();
+    ImGui::Button("LFC 闪烁"); ImGui::SameLine(); ImGui::Button("轮询率 × FPS");
+    ImGui::SameLine(); ImGui::Button("真固定对照");
+    ImGui::EndDisabled();
+    Notice("未验证线性光电 / 鼠标实际档位 / 真固定刷新；不以软件代理替代。");
+    Section("SDR 均匀灰阶");
+    Notice(core::kGrayCodeEvidence);
+    Notice("关闭 HDR / 自适应亮度；Esc 或失焦退出，呈现期间无叠加。");
+    ButtonRow gray(5, 3);
+    for (int step = 1; step <= 3; ++step) {
+        constexpr const char* names[] = {"码值 39", "码值 63", "码值 89"};
+        if (gray.Button(names[step - 1])) cmd.emplace_back(StartSession{.activity = Activity::GrayField, .grayStep = step});
+    }
     if (ImGui::Button("高级抽屉")) cmd.emplace_back(Navigate{Page::Wave});
     ImGui::SameLine();
     if (ImGui::Button("退出程序")) cmd.emplace_back(CloseRequested{});

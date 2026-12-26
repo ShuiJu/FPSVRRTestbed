@@ -1,5 +1,6 @@
 #pragma once
 #include "vrr/core/PracticeMetrics.hpp"
+#include "vrr/core/BlindTestController.hpp"
 
 #include "vrr/app/InputRouter.hpp"
 #include "vrr/core/QueuePolicy.hpp"
@@ -62,7 +63,6 @@ struct WorkbenchView {
     std::string_view reportPath;
     std::string_view presetDiff;
     app::SubjectView subject;
-    int segment = -1;
     PracticeView practice;
     // These samples belong to the application; the span is valid only for this Build call.
     std::span<const PlotPoint> decimated;
@@ -73,6 +73,8 @@ struct WorkbenchView {
     int practiceReportMode = 0;
     uint64_t practicePresetRevision = 0, latestPracticeSession = 0;
     app::PracticeMode latestPracticeMode = app::PracticeMode::Reactive;
+    const core::BlindAnalysisSummary* study = nullptr; // locked review only
+    bool gpuCalibrated = false, tearingAvailable = false;
 };
 using CommandSink = std::vector<app::LabCommand>;
 

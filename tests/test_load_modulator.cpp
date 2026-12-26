@@ -175,3 +175,26 @@ VRR_TEST(load_modulator, gpu_bound_mode) {
     VRR_CHECK(mod.GetBottleneckMode() == BottleneckMode::GpuBound);
     VRR_CHECK_NEAR(mod.NextTargetFrametimeMs(0.0, 0.0, 0.0), 1000.0 / 300.0, 1e-9);
 }
+
+VRR_TEST(load_modulator, study_hitches_use_seed_and_wall_time_not_yaw) {
+    int counts[4]{};
+    for (uint64_t seed = 0; seed < 128; ++seed) {
+        auto events = StudyHitchEvents(seed, 8);
+        if (events.empty()) { ++counts[0]; continue; }
+        const auto& h = events.front();
+        const double onset = h.triggerTimeSec, ms = h.durationMs;
+        VRR_CHECK(events.size() == 1 && h.trigger == HitchTriggerType::Timestamp && onset >= .3 && onset < 7.7);
+        VRR_CHECK(StudyHitchEvents(seed, 8).front().triggerTimeSec == onset);
+        const auto active = StudyHitchEvents(seed, 8, 999 + seed);
+        VRR_CHECK(active.size() == 1 && active.front().triggerTimeSec != onset &&
+            active.front().durationMs == ms && active.front().burstFrames == h.burstFrames);
+        ++counts[ms == 24 ? 1 : ms == 8 ? 2 : 3];
+        LoadModulator mod;
+        mod.SetHitches(std::move(events));
+        mod.NextTargetFrametimeMs(80, 0, onset - .01);
+        VRR_CHECK(mod.GetLastHitchMs() == 0);
+        mod.NextTargetFrametimeMs(-80, 0, onset);
+        VRR_CHECK(mod.GetLastHitchMs() == ms);
+    }
+    for (const int count : counts) VRR_CHECK(count > 0);
+}

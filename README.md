@@ -69,7 +69,9 @@ ctest --test-dir build -C Release --output-on-failure
 | `--flick-accel <倍率>` | 加速权重，默认 `3.0`，范围 `0.25–10.0`。 |
 | `--flick-decel <倍率>` | 减速权重，默认 `1.0`，范围 `0.25–10.0`。 |
 
-参数组合与顺序无关；未知、重复、缺值或非法组合在建窗前返回 `2`。限时锁定会输出 `lockStyle`、根种子、`pairSeed`、烘焙样本数，以及 `T=1.575 s` 的镜头探针。
+CLI 遵循 §5.0.1：参数顺序无关，名称及选项值区分大小写，参数值单独传入。整数字面量仅接受 ASCII 十进制数字（无符号、浮点、空格或尾缀，检查溢出）。成功返回 `0`；未知、重复、缺值、越界或非法组合经 stderr 指明参数并在建窗前返回 `2`；路径不可写、硬件不支持、校准或执行失败返回 `1`，显式档位不静默降档。`--run-seconds`、`--self-test`、`--capture-screenshots` 互斥；`--headless` 必须配其中之一。M6.3a/b、M6.6、M6.7 不增加应用 CLI，扩展任务从工作台进入，截图使用内置 fixture。
+
+限时锁定会输出 `lockStyle`、根种子、`pairSeed`、烘焙样本数，以及 `T=1.575 s` 的镜头探针。
 交互与不超过 60 秒的限时预览共用 60 秒烘焙计划；交互到期会提示并从头循环，滑块松手后应用速度。控制台可选择拟人不完美锁；切入不兼容任务时会解除并显示原因。被动锁靶盲测每题 A/B/X 共用同一烘焙镜头，锁型、种子及版本在结果中导出，不进入刺激 HUD。固定截图使用近靶、1×、根种子 42，分别取 Hold `1.575 s` 和 CatchDecel `1.755 s`。
 
 | 快捷键 | 功能 |
@@ -116,9 +118,35 @@ ctest --test-dir build -C Release --output-on-failure
 - 在「控制台 → 镜头动作 → 一次定位」选择近距或中距固定靶，再按 `K` 或点击「开始一次定位」。默认在初始视角停留 0.50 秒，以 3:1 加减速比移动 0.50 秒，再在靶心停留 1.00 秒。定位时长可拖动或直接输入，按 Enter 或失焦提交。演示期间只绘制绿色准星，不闪光、不响应鼠标转向或 `WASD`；结束后恢复控制台并保持视角对准靶心。
 - 双盲视角还可选「一次定位」。一次定位的 A/B/X 均从同一初始视角按同一时序播放，不绘制准星或光斑；CSV/JSON 保存开始时选定的视角模式、定位目标和参数，以及 FOV 和画面比例。
 
-### 盲测结果导出
+### M6.7 盲测、揭盲和统计
 
-盲测完成后，「盲测结果与导出」提供「导出 CSV」和「导出 JSON」。文件写入报告根的 `blind-session.csv` / `blind-session.json`：CSV 为单张扁平表（每轮一行，含元数据与汇总列，RFC-4180 转义）；JSON 分 `meta`、`summary`、`trials`。非有限数值在 CSV 中留空、在 JSON 中写为 `null`。
+- 在「盲测」页预先选定任务、一个显示因素、双侧主要终点和最小关注差，冻结排除规则及停止点。探索 A/B 是固定时长方案而非功效保证；熟悉会话不进入主分析。实验室应另登记招募人数、停止点、设备设置和例外；推荐先做 8–12 人重测估方差。
+- 正式刺激使用隐藏变长块：非对照题按 8/9/10 分块，小尾并入末块，分别平衡刺激顺序及 X 指向；相同条件对照与无靶对照单列。每段遮罩 2.5 s、倒计时 3 s；每约 5 分钟在题间休息 60 s，与块无关。作答只见匿名会话与题号，不显示总题数、分块、逐题正误、帧率或实时分数。失焦/取消封存而不重抽，晚帧（应用相邻采样间隔 >100 ms）与设备错误作为无效原因保留。
+- 被动 A/B/X 复用内容时间轴；主动 **CoverPeek / Reactive ADAD** 需要前台 PacketQpc。按招募表交替选择族序组，在同深度和侧别下使用不同轨迹成员，将成员相对条件顺序跨人反平衡。CoverPeek 主指标是 1.5 s 内首发命中比例，ADAD 为 On-Head%；流畅度偏好另列。Hitch 预设用独立种子抽取 0、1×24、3×8、1×50 ms，同题共享卡顿档、主动段不复用具体触发时刻；应用最大连续采样间隙与请求注入量分别记录，不当作面板持留时间。
+- 完成或安全中止并锁定后才打开结果。在「查看结果」可见配对度量 ECDF、有效数与缺失警告；「导出研究 CSV / JSON」或盲测结果页一次写出 `study-S-<匿名编号>.csv` / `.json`（`vrr.study.v1`）。沿用 `--report-dir`、同卷临时文件先重读核验，两份都通过后再逐文件原子替换（不是跨文件事务；若第二次替换失败会提示重新导出）；CSV 缺值留空、JSON 用 `null`，实得零保留。相同对照分别列 B 选择数、双评分差及答题时长，区分无靶；另列块末与非末描述供顺序敏感性审查。受约束排程不直接声称独立猜测，不对偏好/ABX 套 d′。
+
+离线分析不影响 C++ 应用运行。以 **人** 为统计单元，一个人的多份会话使用同一匿名参与者 ID；应用的 session ID 不能当作 participant。CSV 可带 `participant,block,test,reference`，或给每份报告显式映射 ID。不同终点、任务、设备配置应分开分析。
+
+```powershell
+python -m pip install numpy==2.4.3 scipy==1.18.0
+python -B tools/analyze_paired.py p01.json p02.json --participant P01 --participant P02 --endpoint mean --method t --seed 6701 -o analysis.json
+python -B tools/analyze_paired.py --binomial 17 24 --independent-bernoulli --holm 0.02 0.04 NA
+python -B -m unittest discover -s tests -p test_analyze_paired.py
+```
+
+预注册 `--method t|wilcoxon|descriptive`（默认仅描述和 bootstrap），`--endpoint mean|median|p95`。输出配对 t、`d_z`、均差 t-CI；或零差剔除、并列均秩的符号秩检验（至多 25 个非零差精确，否则使用正态近似）、配对中位差和 `r`。独立 Bernoulli 前提须另行确认才使用精确二项与 Clopper–Pearson；Holm 保留预注册家族中的 NA。人→整配对块分层重抽 10,000 次，导出种子和 95% 区间。单人、零差、零方差或不可计算量明确列 NA 及原因；每格 P95 少于 20 对为 NA、20–99 对为探索。无 NumPy/SciPy 时 CLI 非零退出，格式测试照跑而科学测试明确跳过。v1 不做符号检验、McNemar、混合 logistic、生存分析或 TOST；不显著不代表等效。
+
+### SDR 灰阶与证据边界
+
+「工作台 → SDR 均匀灰阶」为 **39/63/89 码值演示**；Esc 或失焦退出。在线性目标 L=0.02/0.05/0.10 上应用一次标准 sRGB OETF，再以 `floor(255c + 0.5)` 量化，在 SDR RGBA8 UNORM 后缓冲直接写均匀灰（A=1）。绕过光照、贴图、调暗、混合、MSAA 和 HUD。不具备光学校准时不做物理闪烁结论；未验证的 LFC、鼠标轮询率和真固定对照置灰并提示所缺证据。
+
+| 层级 | 可以报告 | 不等于 |
+|---|---|---|
+| 软件一致性 | 隐藏窗后缓冲像素、遮罩/路由、输入与 Present 记录、程序合成负载 | 面板实际扫描、光学亮度或实体轮询率 |
+| 仪器复测 | 受控背光/输出范围下，线性光电或亮度计实测黑白及灰阶、LFC 阈值/迟滞、扫描时序、输入到光，记录带宽和不确定度 | 真人能辨别或操作表现改善 |
+| 人体证据 | 预注册的逐人配对、跨人反平衡、缺失和顺序审查、效应量与区间；无法遮操作员时如实标单盲 | 等效结论或跨硬件普适性 |
+
+无焦点验证：`FPSVRRTestbed.exe --headless --capture-screenshots build/shots-m67-verify`（不加 `--capture-m65-fixtures`）；保留原有截图，另生成 `m67_blind.png`、`m67_vote.png`、`m67_review.png` 及 `m67_gray02.png`、`m67_gray05.png`、`m67_gray10.png`。用 `python -B tests/check_m67_images.py build/shots-m67-verify` 解码并核对中心、多点和全帧码值。
 
 ## 内置实测样本
 

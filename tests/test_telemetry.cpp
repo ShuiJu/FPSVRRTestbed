@@ -228,3 +228,15 @@ VRR_TEST(telemetry, writes_summary_to_long_native_path) {
     fs::remove(NativeReportPath(parent), ec);
     fs::remove(NativeReportPath(root), ec);
 }
+
+VRR_TEST(telemetry, distinguishes_app_cut_gap_from_requested_hitch) {
+    SegmentTiming timing;
+    timing.ObserveGap(-1);
+    timing.ObserveGap(10);
+    timing.ObserveGap(27);
+    timing.ObserveGap(std::numeric_limits<double>::infinity());
+    timing.ObserveInjection(24);
+    timing.ObserveInjection(0);
+    VRR_CHECK(timing.intervals == 2 && timing.maxGapMs == 27);
+    VRR_CHECK(timing.injectedFrames == 1 && timing.injectedMs == 24);
+}

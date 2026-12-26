@@ -516,14 +516,17 @@ void Dx12Context::SubmitComputeFrame() {
     ++computeSubmissions_;
 }
 
-void Dx12Context::ClearBackBufferBlack() {
+void Dx12Context::ClearBackBufferBlack() { ClearBackBufferGray(0); }
+
+void Dx12Context::ClearBackBufferGray(double encoded) {
     frameClearedBlack_ = true;
     hasCachedBackBuffer_ = false;
-    constexpr float black[] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const auto c = static_cast<float>(encoded);
+    const float color[] = {c, c, c, 1.0f};
     const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_PRESENT,
                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
     commandList_->ResourceBarrier(1, &barrier);
-    commandList_->ClearRenderTargetView(GetCurrentBackBufferRtv(), black, 0, nullptr);
+    commandList_->ClearRenderTargetView(GetCurrentBackBufferRtv(), color, 0, nullptr);
 }
 
 void Dx12Context::ResetFrameCommands() {

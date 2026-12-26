@@ -188,7 +188,7 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
                                            SyncMode testMode,
                                            SyncMode referenceMode,
                                            StabilityPreset preset,
-                                           uint32_t seed, uint64_t motionSeed) {
+                                           uint32_t seed, uint64_t motionSeed, std::size_t noTargetControls) {
     protocol_ = protocol;
     comparisonKind_ = BlindComparisonKind::SyncMode;
     testFps_ = 0.0;
@@ -197,59 +197,28 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
     referenceMode_ = referenceMode;
     preset_ = preset;
     trials_.clear();
+    anonymousId_ = 0;
+    trackingExpected_ = false;
     currentTrialIdx_ = -1;
     phase_ = BlindPhase::Idle;
     phaseRemainingSec_ = 0.0;
     currentPlayDurationSec_ = 0.0;
 
-    if (realTrialCount < 0) realTrialCount = 0;
-    const int catchCount = static_cast<int>(
-        std::llround(static_cast<double>(realTrialCount) * kCatchTrialRatio / (1.0 - kCatchTrialRatio)));
-    const int total = realTrialCount + catchCount;
-
-    std::vector<TrialSpec> realTrials;
-    realTrials.reserve(static_cast<size_t>(realTrialCount));
-    for (int i = 0; i < realTrialCount; ++i) {
+    const auto schedule = Counterbalance({static_cast<std::size_t>(std::max(0, realTrialCount)), noTargetControls}, seed);
+    practice_ = schedule.practice;
+    trials_.reserve(schedule.assignments.size());
+    for (const auto& entry : schedule.assignments) {
         TrialSpec t;
-        t.isCatchTrial = false;
-        realTrials.push_back(t);
-    }
-    for (int i = 0; i < catchCount; ++i) {
-        TrialSpec t;
-        t.isCatchTrial = true;
-        realTrials.push_back(t);
-    }
-
-    const uint64_t orderKey = SplitMix64(SplitMix64(seed) ^ 6);
-    uint64_t orderIndex = 0;
-    const auto draw = [&] { return SplitMix64(orderKey + orderIndex++); };
-    for (auto& t : realTrials) t.vrrIsA = (draw() >> 63) != 0;
-    for (size_t n = realTrials.size(); n > 1; --n) {
-        // Rejection removes modulo bias; ordering never consumes a content stream.
-        const uint64_t span = n;
-        const uint64_t threshold = (uint64_t{0} - span) % span;
-        uint64_t bits;
-        do { bits = draw(); } while (bits < threshold);
-        std::swap(realTrials[n - 1], realTrials[static_cast<size_t>(bits % span)]);
-    }
-
-    trials_.reserve(static_cast<size_t>(total));
-    for (int i = 0; i < total; ++i) {
-        TrialSpec t = realTrials[static_cast<size_t>(i)];
-        t.trialIndex = i;
-        t.pairSeed = MotionPairSeed(motionSeed, static_cast<uint64_t>(i));
-        // Map test/reference modes depending on A/B assignment; catches always use test.
-        if (t.isCatchTrial) t.vrrIsA = true;
+        t.assignment = entry;
+        t.trialIndex = static_cast<int>(trials_.size());
+        t.pairSeed = MotionPairSeed(motionSeed, static_cast<uint64_t>(t.trialIndex));
+        t.isCatchTrial = entry.kind != TrialKind::Comparison;
+        t.vrrIsA = entry.testFirst;
         t.modeA = t.vrrIsA ? testMode_ : referenceMode_;
-        t.modeB = (t.isCatchTrial || !t.vrrIsA) ? testMode_ : referenceMode_;
-        t.xMatchesA = t.isCatchTrial || (draw() >> 63) != 0;
+        t.modeB = (t.isCatchTrial ? t.vrrIsA : !t.vrrIsA) ? testMode_ : referenceMode_;
+        t.xMatchesA = entry.xMatchesA;
         t.modeX = t.xMatchesA ? t.modeA : t.modeB;
         t.preset = preset_;
-        t.answered = false;
-        t.chosenIndex = -1;
-        t.choseVrrOrCorrect = false;
-        t.ratingA = 0;
-        t.ratingB = 0;
         trials_.push_back(t);
     }
 }
@@ -260,15 +229,15 @@ void BlindTestController::ConfigureFrameRateSession(BlindProtocol protocol,
                                                     double testFps,
                                                     double referenceFps,
                                                     StabilityPreset preset,
-                                                    uint32_t seed, uint64_t motionSeed) {
-    ConfigureSession(protocol, realTrialCount, sharedSyncMode, sharedSyncMode, preset, seed, motionSeed);
+                                                    uint32_t seed, uint64_t motionSeed, std::size_t noTargetControls) {
+    ConfigureSession(protocol, realTrialCount, sharedSyncMode, sharedSyncMode, preset, seed, motionSeed, noTargetControls);
     comparisonKind_ = BlindComparisonKind::FrameRate;
     const auto clampFps = [](double fps) { return std::isnan(fps) ? 30.0 : std::clamp(fps, 30.0, 1000.0); };
     testFps_ = clampFps(testFps);
     referenceFps_ = clampFps(referenceFps);
     for (auto& t : trials_) {
         t.fpsA = t.vrrIsA ? testFps_ : referenceFps_;
-        t.fpsB = (t.isCatchTrial || !t.vrrIsA) ? testFps_ : referenceFps_;
+        t.fpsB = (t.isCatchTrial ? t.vrrIsA : !t.vrrIsA) ? testFps_ : referenceFps_;
         t.fpsX = t.xMatchesA ? t.fpsA : t.fpsB;
     }
 }
@@ -291,7 +260,11 @@ void BlindTestController::EnterPhase(BlindPhase phase) {
     case BlindPhase::PlayX:
         phaseRemainingSec_ = currentPlayDurationSec_;
         break;
+    case BlindPhase::Rest:
+        phaseRemainingSec_ = 60.0;
+        break;
     case BlindPhase::AwaitResponse:
+        responseSeconds_ = 0;
         phaseRemainingSec_ = 0.0;
         break;
     default:
@@ -308,7 +281,9 @@ bool BlindTestController::IsCountdownPhase(BlindPhase p) {
     return p == BlindPhase::CountdownA || p == BlindPhase::CountdownB || p == BlindPhase::CountdownX;
 }
 
-bool BlindTestController::StartNextTrial() {
+bool BlindTestController::StartNextTrial(bool restDue) {
+    if (phase_ != BlindPhase::Idle && (phase_ != BlindPhase::AwaitResponse ||
+        !GetCurrentTrial() || !GetCurrentTrial()->answered)) return false;
     if (trials_.empty()) {
         phase_ = BlindPhase::Complete;
         return false;
@@ -320,12 +295,14 @@ bool BlindTestController::StartNextTrial() {
     }
     currentTrialIdx_ = next;
     // Nominal stimulus duration per play segment (overridable via AdvancePhase).
-    EnterPhase(BlindPhase::MaskA);
+    trials_[static_cast<std::size_t>(next)].precededByRest = restDue;
+    EnterPhase(restDue ? BlindPhase::Rest : BlindPhase::MaskA);
     return true;
 }
 
 void BlindTestController::AdvancePhase(double dtSec, double stimulusDurationSec) {
     if (!(dtSec > 0.0) || !std::isfinite(dtSec)) return;
+    if (phase_ == BlindPhase::AwaitResponse) responseSeconds_ += dtSec;
     if (phase_ == BlindPhase::Idle || phase_ == BlindPhase::Complete || phase_ == BlindPhase::AwaitResponse) {
         return;
     }
@@ -336,70 +313,128 @@ void BlindTestController::AdvancePhase(double dtSec, double stimulusDurationSec)
     if (IsPlayPhase(phase_) && phaseRemainingSec_ <= 0.0) {
         phaseRemainingSec_ = currentPlayDurationSec_;
     }
-    // Process remaining time iteratively so a large dt advances multiple phases.
-    double remaining = dtSec;
-    while (true) {
-        if (phase_ == BlindPhase::Idle || phase_ == BlindPhase::Complete || phase_ == BlindPhase::AwaitResponse) {
-            break;
-        }
-        if (phaseRemainingSec_ < 0.0) phaseRemainingSec_ = 0.0;
-        if (phaseRemainingSec_ > remaining) {
-            phaseRemainingSec_ -= remaining;
-            break;
-        }
-        remaining -= phaseRemainingSec_;
-        phaseRemainingSec_ = 0.0;
-        // Transition to next phase.
-        const BlindProtocol proto = protocol_;
-        switch (phase_) {
-        case BlindPhase::MaskA:
-            EnterPhase(BlindPhase::CountdownA);
-            break;
-        case BlindPhase::CountdownA:
-            EnterPhase(BlindPhase::PlayA);
-            break;
-        case BlindPhase::PlayA:
-            EnterPhase(BlindPhase::MaskB);
-            break;
-        case BlindPhase::MaskB:
-            EnterPhase(BlindPhase::CountdownB);
-            break;
-        case BlindPhase::CountdownB:
-            EnterPhase(BlindPhase::PlayB);
-            break;
-        case BlindPhase::PlayB:
-            if (proto == BlindProtocol::ABX)
-                EnterPhase(BlindPhase::MaskX);
-            else
-                EnterPhase(BlindPhase::AwaitResponse);
-            break;
-        case BlindPhase::MaskX:
-            EnterPhase(BlindPhase::CountdownX);
-            break;
-        case BlindPhase::CountdownX:
-            EnterPhase(BlindPhase::PlayX);
-            break;
-        case BlindPhase::PlayX:
-            EnterPhase(BlindPhase::AwaitResponse);
-            break;
-        default:
-            break;
-        }
-        if (phase_ == BlindPhase::Idle || phase_ == BlindPhase::Complete ||
-            phase_ == BlindPhase::AwaitResponse) {
-            break;
-        }
-        if (remaining <= 0.0) break;
+    // Discard overshoot: no frame can skip a mask or a countdown.
+    if (dtSec < phaseRemainingSec_) {
+        phaseRemainingSec_ -= dtSec;
+        return;
     }
+    const auto proto = protocol_;
+    switch (phase_) {
+    case BlindPhase::Rest:
+        EnterPhase(BlindPhase::MaskA);
+        break;
+    case BlindPhase::MaskA:
+        EnterPhase(BlindPhase::CountdownA);
+        break;
+    case BlindPhase::CountdownA:
+        EnterPhase(BlindPhase::PlayA);
+        break;
+    case BlindPhase::PlayA:
+        EnterPhase(BlindPhase::MaskB);
+        break;
+    case BlindPhase::MaskB:
+        EnterPhase(BlindPhase::CountdownB);
+        break;
+    case BlindPhase::CountdownB:
+        EnterPhase(BlindPhase::PlayB);
+        break;
+    case BlindPhase::PlayB:
+        if (proto == BlindProtocol::ABX)
+            EnterPhase(BlindPhase::MaskX);
+        else
+            EnterPhase(BlindPhase::AwaitResponse);
+        break;
+    case BlindPhase::MaskX:
+        EnterPhase(BlindPhase::CountdownX);
+        break;
+    case BlindPhase::CountdownX:
+        EnterPhase(BlindPhase::PlayX);
+        break;
+    case BlindPhase::PlayX:
+        EnterPhase(BlindPhase::AwaitResponse);
+        break;
+    default:
+        break;
+    }
+}
+
+const std::vector<TrialSpec>& BlindTestController::GetTrials() const {
+    static const std::vector<TrialSpec> sealed;
+    return IsLocked() ? trials_ : sealed;
+}
+
+void BlindTestController::Abort(MissingReason reason) {
+    if (IsLocked() || trials_.empty()) return;
+    for (auto& trial : trials_) {
+        if (trial.answered) continue;
+        if (trial.trialIndex != currentTrialIdx_) trial.missing = MissingReason::NotReached;
+        else if (trial.missing == MissingReason::None) trial.missing = reason;
+    }
+    EnterPhase(BlindPhase::Complete);
+}
+
+void BlindTestController::ObserveSegmentTiming(double gapMs, double injectionMs) {
+    if (!IsPlayPhase(phase_) || !GetCurrentTrial()) return;
+    const auto segment = (static_cast<int>(phase_) - static_cast<int>(BlindPhase::PlayA)) / 3;
+    auto& timing = trials_[static_cast<std::size_t>(currentTrialIdx_)].timing[static_cast<std::size_t>(segment)];
+    timing.ObserveGap(gapMs);
+    timing.ObserveInjection(injectionMs);
+}
+
+void BlindTestController::NoteLateFrame() {
+    if (!IsPlayPhase(phase_) || !GetCurrentTrial()) return;
+    auto& t = trials_[static_cast<std::size_t>(currentTrialIdx_)];
+    ++t.lateFrames;
+    if (t.missing == MissingReason::None) t.missing = MissingReason::LateFrame;
+}
+
+void BlindTestController::NoteMissing(MissingReason reason) {
+    if (!IsPlayPhase(phase_) || !GetCurrentTrial()) return;
+    auto& t = trials_[static_cast<std::size_t>(currentTrialIdx_)];
+    if (t.missing == MissingReason::None) t.missing = reason;
+}
+
+bool BlindTestController::RecordSegmentMetric(BlindPhase phase, double value) {
+    if (!IsPlayPhase(phase) || IsLocked() || !GetCurrentTrial() || !std::isfinite(value)) return false;
+    auto& t = trials_[static_cast<std::size_t>(currentTrialIdx_)];
+    auto& dest = phase == BlindPhase::PlayA ? t.metricA : phase == BlindPhase::PlayB ? t.metricB : t.metricX;
+    if (dest) return false;
+    dest = value;
+    return true;
+}
+
+SubjectView BlindTestController::PublicView(bool crosshair) const {
+    TrialState state;
+    if (const auto* t = GetCurrentTrial()) state.sealed = t->assignment;
+    state.session = anonymousId_;
+    state.ordinal = currentTrialIdx_ + 1;
+    state.seconds = phaseRemainingSec_;
+    state.crosshair = crosshair;
+    switch (phase_) {
+    case BlindPhase::MaskA: case BlindPhase::MaskB: case BlindPhase::MaskX: state.phase = PublicPhase::Mask; break;
+    case BlindPhase::CountdownA: case BlindPhase::CountdownB: case BlindPhase::CountdownX:
+        state.phase = PublicPhase::Countdown;
+        state.segment = (static_cast<int>(phase_) - static_cast<int>(BlindPhase::CountdownA)) / 3;
+        break;
+    case BlindPhase::PlayA: case BlindPhase::PlayB: case BlindPhase::PlayX:
+        state.phase = PublicPhase::Play;
+        state.segment = (static_cast<int>(phase_) - static_cast<int>(BlindPhase::PlayA)) / 3;
+        break;
+    case BlindPhase::Rest: state.phase = PublicPhase::Rest; break;
+    case BlindPhase::AwaitResponse: state.phase = PublicPhase::AwaitResponse; break;
+    default: return {};
+    }
+    return Redact(state);
 }
 
 bool BlindTestController::SubmitResponse(int chosenIndex, int ratingA, int ratingB) {
     if (phase_ != BlindPhase::AwaitResponse) return false;
     if (currentTrialIdx_ < 0 || currentTrialIdx_ >= static_cast<int>(trials_.size())) return false;
-    if (chosenIndex != 0 && chosenIndex != 1) return false;
+    if ((chosenIndex != 0 && chosenIndex != 1) || ratingA < 0 || ratingA > 7 || ratingB < 0 || ratingB > 7) return false;
     TrialSpec& t = trials_[static_cast<size_t>(currentTrialIdx_)];
     if (t.answered) return false;
     t.answered = true;
+    t.responseSeconds = responseSeconds_;
     t.chosenIndex = chosenIndex;
     t.ratingA = ratingA;
     t.ratingB = ratingB;
@@ -417,7 +452,7 @@ bool BlindTestController::SubmitResponse(int chosenIndex, int ratingA, int ratin
 
 bool BlindTestController::RecordSegmentTracking(BlindPhase segmentPhase, double score, double onHeadPct,
                                                 double rmsErrDeg) {
-    if (!IsPlayPhase(segmentPhase) || currentTrialIdx_ < 0 || currentTrialIdx_ >= static_cast<int>(trials_.size()) ||
+    if (IsLocked() || !IsPlayPhase(segmentPhase) || currentTrialIdx_ < 0 || currentTrialIdx_ >= static_cast<int>(trials_.size()) ||
         !std::isfinite(score) || !std::isfinite(onHeadPct) || !std::isfinite(rmsErrDeg)) {
         return false;
     }
@@ -444,22 +479,32 @@ const TrialSpec* BlindTestController::GetCurrentTrial() const {
 
 BlindAnalysisSummary BlindTestController::Analyze() const {
     BlindAnalysisSummary s;
+    if (!IsLocked()) return s;
+    s.practice = practice_;
     s.totalTrials = static_cast<int>(trials_.size());
     int successes = 0;
     int realAnswered = 0;
     int catchB = 0;
     int catchAnswered = 0;
     for (const auto& t : trials_) {
+        const bool valid = t.answered && t.missing == MissingReason::None;
+        if (!valid) ++s.missing;
+        if (t.assignment.kind == TrialKind::SameTest) ++s.sameTest;
+        if (t.assignment.kind == TrialKind::SameReference) ++s.sameReference;
+        if (t.assignment.kind == TrialKind::NoTarget) ++s.noTarget;
         if (t.isCatchTrial) {
             ++s.catchTrials;
-            if (t.answered) {
+            if (valid && t.assignment.kind != TrialKind::NoTarget) {
                 ++catchAnswered;
                 if (t.chosenIndex == 1) ++catchB;
             }
         } else {
             ++s.realTrials;
-            if (t.answered) {
+            if (valid && !practice_) {
                 ++realAnswered;
+                if (t.metricA && t.metricB) s.pairedDifferences.push_back(t.vrrIsA ? *t.metricA - *t.metricB : *t.metricB - *t.metricA);
+                else if (t.hasTrackingA && t.hasTrackingB) s.pairedDifferences.push_back(t.vrrIsA ? t.trackOnHeadPctA - t.trackOnHeadPctB : t.trackOnHeadPctB - t.trackOnHeadPctA);
+                else if (protocol_ == BlindProtocol::TwoAFC && !trackingExpected_) s.pairedDifferences.push_back(t.choseVrrOrCorrect ? 1 : -1);
                 if (t.choseVrrOrCorrect) ++successes;
                 if (t.hasTrackingA && t.hasTrackingB) {
                     ++s.trackingRealTrials;
@@ -484,8 +529,10 @@ BlindAnalysisSummary BlindTestController::Analyze() const {
         s.meanRmsErrDegRef /= count;
     }
     s.catchRatio = s.totalTrials > 0 ? static_cast<double>(s.catchTrials) / static_cast<double>(s.totalTrials) : 0.0;
-    s.binomial = ComputeExactBinomialTest(successes, realAnswered);
-    s.dPrime = ComputeDPrime2AFC(successes, realAnswered);
+    // Constrained schedule: report descriptives; do not assume i.i.d. guesses.
+    const double na = std::numeric_limits<double>::quiet_NaN();
+    s.binomial = {successes, realAnswered, realAnswered ? static_cast<double>(successes) / realAnswered : na, na, na, false};
+    s.dPrime = na;
     if (catchAnswered > 0) {
         s.orderBiasBRatio = static_cast<double>(catchB) / static_cast<double>(catchAnswered);
     } else {
@@ -565,6 +612,8 @@ std::string CameraModeToken(BlindCameraMode mode) {
     case BlindCameraMode::TargetLock: return "target_lock";
     case BlindCameraMode::SingleFlick: return "single_flick";
     case BlindCameraMode::HeadTrack: return "head_track";
+    case BlindCameraMode::CoverPeek: return "cover_peek";
+    case BlindCameraMode::ReactiveADAD: return "reactive_adad";
     }
     return "score_sweep";
 }

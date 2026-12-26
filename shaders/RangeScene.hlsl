@@ -160,6 +160,7 @@ float4 PSMain(VSOutput i) : SV_Target {
         }
     }
 
+    // The SDR calibration field bypasses this shader; do not apply its OETF to scene materials.
     float dim = 1.0;
     if (g_Params.x > 0.5) {
         if (mat == 9 || mat == 10) dim = 0.58;

@@ -1,4 +1,5 @@
 #include "vrr/core/LoadModulator.hpp"
+#include "vrr/core/HumanLock.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,21 @@ double WrapAngle180(double deg) {
 }
 
 } // namespace
+
+std::vector<HitchEvent> StudyHitchEvents(uint64_t armSeed, double segmentSeconds, std::optional<uint64_t> onsetSeed) {
+    if (!std::isfinite(segmentSeconds) || segmentSeconds <= 0.6) return {};
+    const auto arm = SplitMix64(armSeed) & 3;
+    if (arm == 0) return {}; // randomized no-event control
+    const double u = static_cast<double>(SplitMix64(onsetSeed.value_or(armSeed) ^ 0x94D72u) >> 11) * 0x1p-53;
+    const double onset = 0.3 + (segmentSeconds - 0.6) * u;
+    return {{HitchTriggerType::Timestamp, onset, 0, arm == 1 ? 24.0 : arm == 2 ? 8.0 : 50.0,
+        arm == 2 ? 3 : 1, 1.0}};
+}
+
+void LoadModulator::SetHitches(std::vector<HitchEvent> hitches) {
+    config_.hitches = std::move(hitches);
+    Reset();
+}
 
 void LoadModulator::Configure(const LoadModulatorConfig& cfg) {
     config_ = cfg;

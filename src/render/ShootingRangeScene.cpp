@@ -1,4 +1,5 @@
 #include "vrr/render/ShootingRangeScene.hpp"
+#include "vrr/core/StudyReport.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -826,6 +827,12 @@ void ShootingRangeScene::Shutdown() {
 
 double ShootingRangeScene::GetMeshHeadCenterY() const {
     return agents_[targetFaction_ == core::TargetFaction::T ? 1 : 0].headCenterY;
+}
+
+void ShootingRangeScene::RenderSdrGrayField(Dx12Context& ctx, double relativeLuminance) {
+    // The target is RGBA8 UNORM, not sRGB. Quantize once and bypass all scene
+    // draws, the resolve path, and overlays; this is a code, not measured Y.
+    ctx.ClearBackBufferGray(static_cast<double>(core::QuantizeSrgb(relativeLuminance)) / 255.0);
 }
 
 void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample,

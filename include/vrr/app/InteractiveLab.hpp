@@ -55,6 +55,8 @@ public:
         bool cancelPreview = false;
         QueueEvidenceFixture queueFixture = QueueEvidenceFixture::None;
         int practiceFixture = 0;
+        int studyFixture = 0; // 1 mask/countdown, 2 ballot, 3 locked review
+        int grayStep = 0;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
@@ -67,6 +69,7 @@ public:
     void ObservePracticeFrame(const core::FrameTrace&);
     void RenderConsole();
     bool IsBlack() const;
+    std::optional<double> GrayField() const { return grayField_; }
     bool AllowsOpticalOverlay() const;
     bool AllowsFlashTrigger() const;
     bool ShowsIdleFlashPatch() const {
@@ -120,7 +123,7 @@ private:
     void StopActivity(Activity, double timeSec, bool focusLost);
     void RestoreActivity(double timeSec);
     void BrowseFile(FileMode, double timeSec);
-    void ExportReview();
+    void ExportReview(bool includeStudy = true);
     bool BuildScoreReview(const core::ScoreDocument&);
     void FreezeReview(size_t total);
     void UpdatePractice(double timeSec);
@@ -160,7 +163,7 @@ private:
     void StartCapture();
     void CollectCapture();
     void ExportCapture(bool json);
-    void ExportBlindSession(bool json);
+    void ExportBlindSession();
     static CaptureResult Capture(std::stop_token stop, const std::filesystem::path& reportRoot, uint64_t sessionId);
     void UpdateBoundScene();
 
@@ -210,7 +213,9 @@ private:
     bool reviewingScore_ = false;
     bool hitFeedback_ = true, screenshotPracticeHud_ = false;
     int reviewPracticeMode_ = 0;
+    double lastFrameTimeSec_ = 0;
     bool screenshotShell_ = false;
+    std::optional<double> grayField_;
     MotionExperiment motion_;
     std::filesystem::path reportRoot_;
     std::optional<RawInputSource> raw_;
@@ -227,7 +232,7 @@ private:
     double nextIntervalMs_ = 0.0;
     double refreshRemainder_ = 0.0;
     double nextTelemetrySec_ = 0.0;
-    uint64_t stimulusEpoch_ = 0;
+    uint64_t stimulusEpoch_ = 0, preparedStimulusSerial_ = 0;
     bool interactive_ = false;
     bool initialFlick_ = false;
     bool visible_ = true;

@@ -17,6 +17,8 @@ public:
 
     std::ostream& Stream() { return out_; }
     bool Seal(std::string& error);
+    // Read-only access for validators, after Seal and before Commit.
+    std::filesystem::path PendingPath() const { return sealed_ && !committed_ ? pending_ : std::filesystem::path{}; }
     bool Commit(std::string& error);
 
 private:

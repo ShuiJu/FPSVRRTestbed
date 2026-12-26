@@ -32,6 +32,7 @@ void ExerciseSession(BlindProtocol protocol, int rounds, int catches) {
         VRR_CHECK(!state.blind.result.has_value());
     };
     for (int round = 0; round < rounds; ++round) {
+        if (state.blind.phase == BlindPhase::Rest) phase(BlindPhase::MaskA, 60);
         phase(BlindPhase::MaskA, 2.49);
         VRR_CHECK(experiment.MasksScene() && experiment.SuppressesConsole() && !experiment.StimulusSync());
         const auto firstEpoch = experiment.StimulusEpoch();
@@ -81,7 +82,7 @@ void ExerciseSession(BlindProtocol protocol, int rounds, int catches) {
     if (state.blind.result) {
         VRR_CHECK(state.blind.result->catchTrials == catches);
         VRR_CHECK(state.blind.result->realTrials == rounds - catches);
-        VRR_CHECK_NEAR(state.blind.result->orderBiasBRatio, 1.0, 1e-12);
+        VRR_CHECK(state.blind.result->missing == rounds && state.blind.result->binomial.trials == 0);
     }
     VRR_CHECK(!state.blind.regression);
 }
@@ -323,6 +324,7 @@ VRR_TEST(motion_experiment, blind_target_lock_meta_and_synchronized_starts) {
         VRR_CHECK(state.blind.phase == expected);
     };
     for (int round = 0; round < 2; ++round) {
+        if (state.blind.phase == BlindPhase::Rest) phase(BlindPhase::MaskA, 60);
         phase(BlindPhase::MaskA, 2.49);
         phase(BlindPhase::CountdownA, 0.02);
         VRR_CHECK_NEAR(experiment.SceneTime(now), ComputeMovingTargetLeftmostTimeSec(MovingTargetId::Mid15m), 1e-12);
@@ -358,7 +360,7 @@ VRR_TEST(motion_experiment, blind_target_lock_meta_and_synchronized_starts) {
         vote.voteBlind = true;
         experiment.Apply(state, vote, now);
     }
-    VRR_CHECK(!experiment.BlindTrials().empty());
+    VRR_CHECK(experiment.BlindTrials().empty());
     VRR_CHECK(experiment.LastBlindMeta().targetLabel == GetMovingTargetDesc(MovingTargetId::Mid15m).label);
 }
 
@@ -650,78 +652,61 @@ VRR_TEST(motion_experiment, head_tracking_sample_math_and_scoring) {
     VRR_CHECK_NEAR(start.yawDeg, leftmost.yawDeg, 1e-9);
     VRR_CHECK_NEAR(start.pitchDeg, leftmost.pitchDeg, 1e-9);
     VRR_CHECK(experiment.ShowsBlindCrosshair() && experiment.AllowsBlindHeadTrackInput());
-    VRR_CHECK(experiment.IsBlindHeadTrackOnHead() && state.blind.hud.onHead);
+    VRR_CHECK(experiment.IsBlindHeadTrackOnHead());
     experiment.ReadBlindInput(state.score, loseAim);
     const auto moved = experiment.Camera();
     VRR_CHECK_NEAR(moved.yawDeg, start.yawDeg + loseAim.dx * scale, 1e-9);
     VRR_CHECK_NEAR(moved.pitchDeg, start.pitchDeg - loseAim.dy * scale, 1e-9);
     VRR_CHECK(!experiment.IsBlindHeadTrackOnHead()); // Immediate, without Advance().
     advance(1.0, BlindPhase::CountdownA);
-    VRR_CHECK(experiment.SceneTime(now) == 0.0 && state.blind.hud.trackScore == 0.0);
-    VRR_CHECK(!state.blind.hud.onHead);
+    VRR_CHECK(experiment.SceneTime(now) == 0.0);
     advance(2.0, BlindPhase::PlayA);
     VRR_CHECK_NEAR(experiment.Camera().yawDeg, moved.yawDeg, 1e-12); // No snap at play start.
     VRR_CHECK_NEAR(experiment.Camera().pitchDeg, moved.pitchDeg, 1e-12);
-    VRR_CHECK(state.blind.hud.trackScore == 0.0 && experiment.SceneTime(now) == 0.0);
     experiment.SnapBlindHeadTrackCameraToTarget();
     VRR_CHECK(experiment.IsBlindHeadTrackOnHead());
 
     aimAt(0.25);
     advance(0.25, BlindPhase::PlayA);
-    VRR_CHECK(state.blind.hud.onHead);
     VRR_CHECK_NEAR(experiment.SceneTime(now), 0.25 * targetSpeed, 1e-12);
-    VRR_CHECK_NEAR(state.blind.hud.trackScore, 26.5625, 1e-9);
-    VRR_CHECK_NEAR(state.blind.hud.trackOnHeadPct, 100.0, 1e-9);
     aimAt(0.5);
     advance(0.25, BlindPhase::PlayA);
-    VRR_CHECK_NEAR(state.blind.hud.trackScore, 54.6875, 1e-9);
     experiment.ReadBlindInput(state.score, {.dy = 5000});
     VRR_CHECK(experiment.Camera().pitchDeg == -85.0 && !experiment.IsBlindHeadTrackOnHead());
     advance(0.25, BlindPhase::PlayA);
-    VRR_CHECK_NEAR(state.blind.hud.trackScore, 54.6875, 1e-9);
-    VRR_CHECK(state.blind.hud.trackRmsErrDeg > 1.0);
     aimAt(1.0);
     advance(0.25, BlindPhase::PlayA);
-    VRR_CHECK_NEAR(state.blind.hud.trackScore, 81.25, 1e-9); // Streak restarted after the miss.
-    VRR_CHECK_NEAR(state.blind.hud.trackOnHeadPct, 75.0, 1e-9);
     for (double playTime : {1.5, 2.0, 2.5, 3.0}) {
         aimAt(playTime);
         advance(0.5, BlindPhase::PlayA);
-        VRR_CHECK(state.blind.hud.onHead);
     }
-    VRR_CHECK_NEAR(state.blind.hud.trackScore, 353.125, 1e-9); // Streak multiplier capped at 1.5x.
-    const auto& trials = experiment.BlindTrials();
-    VRR_CHECK(!trials.empty());
-    if (trials.empty()) return;
-    VRR_CHECK(!trials.front().hasTrackingA);
+    VRR_CHECK(experiment.BlindTrials().empty());
     aimAt(8.0);
     advance(100.0, BlindPhase::MaskB); // Only the five seconds remaining in PlayA can be scored.
-    const auto& trial = trials.front();
-    VRR_CHECK(trial.hasTrackingA && !trial.hasTrackingB && !trial.hasTrackingX);
-    VRR_CHECK_NEAR(trial.trackScoreA, 1103.125, 1e-9);
-    VRR_CHECK_NEAR(trial.trackOnHeadPctA, 96.875, 1e-9);
-    VRR_CHECK(trial.trackRmsErrDegA > 1.0);
     VRR_CHECK(!experiment.IsBlindHeadTrackOnHead());
 
     advance(2.5, BlindPhase::CountdownB);
     VRR_CHECK_NEAR(experiment.Camera().yawDeg, leftmost.yawDeg, 1e-9);
-    VRR_CHECK(experiment.IsBlindHeadTrackOnHead() && state.blind.hud.trackScore == 0.0);
+    VRR_CHECK(experiment.IsBlindHeadTrackOnHead());
     advance(3.0, BlindPhase::PlayB);
-    VRR_CHECK(state.blind.hud.trackScore == 0.0 && state.blind.hud.trackOnHeadPct == 0.0);
     experiment.ReadBlindInput(state.score, {.dy = 5000});
     advance(8.0, BlindPhase::MaskX);
-    VRR_CHECK(trial.hasTrackingB && trial.trackScoreB == 0.0);
+
     advance(2.5, BlindPhase::CountdownX);
     VRR_CHECK(experiment.IsBlindHeadTrackOnHead());
     advance(3.0, BlindPhase::PlayX);
     aimAt(8.0);
     advance(8.0, BlindPhase::AwaitResponse);
-    VRR_CHECK(trial.hasTrackingX && !experiment.ShowsBlindHud() && !experiment.ShowsBlindCrosshair());
-    VRR_CHECK(state.blind.hud.lastTrialHasTracking && state.blind.hud.lastHasX);
-    VRR_CHECK(state.blind.hud.lastScoreA == trial.trackScoreA && state.blind.hud.lastScoreB == trial.trackScoreB &&
-              state.blind.hud.lastScoreX == trial.trackScoreX);
-    VRR_CHECK(state.blind.hud.lastOnHeadPctA == trial.trackOnHeadPctA &&
-              state.blind.hud.lastOnHeadPctB == trial.trackOnHeadPctB && state.blind.hud.lastOnHeadPctX == trial.trackOnHeadPctX);
+    VRR_CHECK(!experiment.ShowsBlindHud() && !experiment.ShowsBlindCrosshair());
+    VRR_CHECK(experiment.BlindTrials().empty());
+    experiment.Apply(state, {.abortBlind = true}, now);
+    const auto& trial = experiment.BlindTrials().front();
+    VRR_CHECK(trial.hasTrackingA && trial.hasTrackingB && trial.hasTrackingX);
+    VRR_CHECK_NEAR(trial.trackScoreA, 1103.125, 1e-9);
+    VRR_CHECK_NEAR(trial.trackOnHeadPctA, 96.875, 1e-9);
+    VRR_CHECK(trial.trackRmsErrDegA > 1.0);
+    VRR_CHECK(trial.trackScoreB == 0.0 && trial.lateFrames > 0);
+
 }
 
 VRR_TEST(motion_experiment, blind_frame_rate_comparison_lifecycle) {
@@ -761,8 +746,8 @@ VRR_TEST(motion_experiment, blind_frame_rate_comparison_lifecycle) {
     VRR_CHECK(meta.comparisonKind == BlindComparisonKind::FrameRate);
     VRR_CHECK(meta.testFps == 1000.0 && meta.referenceFps == 240.0);
     VRR_CHECK(meta.sharedSyncMode == "Fixed_VSyncOff_Tearing" && meta.fluctuationMode == "Reflex");
-    VRR_CHECK(state.blind.testConditionLabel == meta.testConditionLabel && meta.testConditionLabel == "1000 FPS");
-    VRR_CHECK(state.blind.referenceConditionLabel == meta.referenceConditionLabel && meta.referenceConditionLabel == "240 FPS");
+    VRR_CHECK(state.blind.testConditionLabel.empty() && meta.testConditionLabel == "1000 FPS");
+    VRR_CHECK(state.blind.referenceConditionLabel.empty() && meta.referenceConditionLabel == "240 FPS");
     state.blind.fpsTest = 360.0;
     state.blind.fpsRef = 480.0;
     state.blind.fpsSharedSync = SyncMode::VRR_VSyncOn;
@@ -777,33 +762,45 @@ VRR_TEST(motion_experiment, blind_frame_rate_comparison_lifecycle) {
         VRR_CHECK(!experiment.StimulusSync() && !experiment.StimulusUsesTestCondition().has_value() &&
                   !experiment.StimulusTargetFps());
     };
-    const auto& trials = experiment.BlindTrials();
-    VRR_CHECK(trials.size() == 24);
-    for (const auto& trial : trials) {
-        const auto segment = [&](BlindPhase countdown, BlindPhase play, bool usesTest, double fps, int index) {
+    VRR_CHECK(experiment.BlindTrials().empty());
+    std::vector<std::array<double, 3>> observed;
+    for (int trial = 0; trial < 24; ++trial) {
+        if (state.blind.phase == BlindPhase::Rest) phase(BlindPhase::MaskA, 60);
+        std::array<double, 3> values{};
+        const auto segment = [&](BlindPhase countdown, BlindPhase play, std::size_t index) {
             checkNeutral();
             phase(countdown, 2.5);
             checkNeutral();
-            VRR_CHECK(state.blind.hud.isCountdown && state.blind.hud.segmentIndex == index);
-            VRR_CHECK(experiment.SceneTime(now) == 0.0 && !experiment.MasksScene());
+            VRR_CHECK(state.blind.hud.isCountdown && state.blind.hud.segmentIndex == static_cast<int>(index));
             phase(play, 3.0);
             VRR_CHECK(experiment.StimulusSync() == sync);
-            VRR_CHECK(experiment.StimulusUsesTestCondition() == usesTest);
-            VRR_CHECK(experiment.StimulusTargetFps() == fps);
+            values[index] = experiment.StimulusTargetFps().value_or(0);
+            VRR_CHECK(experiment.StimulusUsesTestCondition() == (values[index] == 1000));
         };
-        const bool aTest = trial.isCatchTrial || trial.vrrIsA;
-        const bool bTest = trial.isCatchTrial || !trial.vrrIsA;
-        segment(BlindPhase::CountdownA, BlindPhase::PlayA, aTest, trial.fpsA, 0);
-        phase(BlindPhase::MaskB, 8.0);
-        segment(BlindPhase::CountdownB, BlindPhase::PlayB, bTest, trial.fpsB, 1);
-        phase(BlindPhase::MaskX, 8.0);
-        segment(BlindPhase::CountdownX, BlindPhase::PlayX, trial.xMatchesA ? aTest : bTest, trial.fpsX, 2);
-        phase(BlindPhase::AwaitResponse, 8.0);
+        const auto finishPlay = [&](BlindPhase expected) {
+            for (int i = 0; i < 127; ++i) {
+                now += .0625;
+                experiment.Advance(state, now);
+            }
+            phase(expected, .0625);
+        };
+        segment(BlindPhase::CountdownA, BlindPhase::PlayA, 0);
+        finishPlay(BlindPhase::MaskB);
+        segment(BlindPhase::CountdownB, BlindPhase::PlayB, 1);
+        finishPlay(BlindPhase::MaskX);
+        segment(BlindPhase::CountdownX, BlindPhase::PlayX, 2);
+        finishPlay(BlindPhase::AwaitResponse);
         checkNeutral();
-        state.blind.choice = trial.xMatchesA ? 0 : 1;
+        state.blind.choice = values[2] == values[0] ? 0 : 1;
         experiment.Apply(state, {.voteBlind = true}, now);
+        observed.push_back(values);
     }
     VRR_CHECK(state.blind.phase == BlindPhase::Complete);
+    const auto& trials = experiment.BlindTrials();
+    VRR_CHECK(trials.size() == observed.size());
+    for (std::size_t i = 0; i < trials.size(); ++i) {
+        VRR_CHECK(trials[i].fpsA == observed[i][0] && trials[i].fpsB == observed[i][1] && trials[i].fpsX == observed[i][2]);
+    }
     VRR_CHECK(state.blind.result && state.blind.result->binomial.successes == state.blind.result->realTrials);
 }
 
@@ -1135,4 +1132,109 @@ VRR_TEST(motion_experiment, score_v2_cover_uses_expanded_keys_and_no_playback_fe
         VRR_CHECK_NEAR(sample->practiceTarget.head.x,Evaluate(plan.track,end).head.x,1e-12);
         VRR_CHECK(sample->practiceTarget.hitMix == 0);
     }
+}
+
+VRR_TEST(motion_experiment, active_blind_segments_match_stratum_without_replaying_events) {
+    for (const auto task : {BlindCameraMode::CoverPeek, BlindCameraMode::ReactiveADAD}) {
+        MotionExperiment experiment(540.0);
+        experiment.SetBlindFixtureSeed(6701);
+        MotionState state;
+        state.blind.cameraMode = task;
+        state.blind.protocol = BlindProtocol::ABX;
+        experiment.Apply(state, {.startBlind = true}, 0);
+        VRR_CHECK(experiment.BlindIsActiveTask() && state.blind.protocol == BlindProtocol::TwoAFC);
+        VRR_CHECK(!experiment.LockedBlindLog().locked && experiment.BlindTrials().empty());
+        const auto duration = experiment.BlindStimulusDuration();
+        VRR_CHECK(duration == (task == BlindCameraMode::CoverPeek ? 5 : 8));
+        experiment.Advance(state, 2.5);
+        const auto pre = experiment.BlindSceneSample();
+        VRR_CHECK(pre && !pre->practiceTarget.enabled);
+        experiment.Advance(state, 5.5);
+        const auto first = experiment.BlindSceneSample();
+        VRR_CHECK(first && first->practice);
+        if (!first) return;
+        const auto seedA = experiment.BlindHitchSeed();
+        const auto arm = experiment.BlindHitchArmSeed();
+        experiment.Advance(state, 7.5);
+        const auto atA = experiment.BlindSceneSample();
+        VRR_CHECK(atA.has_value());
+        experiment.Advance(state, 7.5 + duration);
+        experiment.Advance(state, 10.0 + duration);
+        experiment.Advance(state, 13.0 + duration);
+        const auto second = experiment.BlindSceneSample();
+        VRR_CHECK(second && experiment.BlindHitchSeed() != seedA && experiment.BlindHitchArmSeed() == arm);
+        if (!second || !atA) return;
+        VRR_CHECK_NEAR(second->practiceTarget.head.z, first->practiceTarget.head.z, 1e-12);
+        experiment.Advance(state, 15.0 + duration);
+        const auto atB = experiment.BlindSceneSample();
+        VRR_CHECK(atB && (atA->practiceTarget.head.x != atB->practiceTarget.head.x ||
+            atA->practiceTarget.velocity.x != atB->practiceTarget.velocity.x));
+        experiment.Apply(state, {.abortBlind = true, .blindStopReason = MissingReason::FocusLost}, 15.1 + duration);
+        const auto log = experiment.LockedBlindLog();
+        VRR_CHECK(log.locked && !log.trials.empty() && log.trials.front().missing == MissingReason::LateFrame);
+        VRR_CHECK(std::count_if(log.trials.begin(), log.trials.end(), [](const auto& t) {
+            return t.assignment.kind == TrialKind::NoTarget;
+        }) == 2);
+    }
+}
+
+VRR_TEST(motion_experiment, cover_peek_mid_frame_click_uses_play_start_qpc) {
+    uint64_t fixture = 6701;
+    TrialAssignment first;
+    do {
+        first = Counterbalance({19, 2}, static_cast<uint32_t>(SplitMix64(fixture))).assignments.front();
+        if (first.kind == TrialKind::Comparison) break;
+        ++fixture;
+    } while (true);
+    const auto family = MotionPairSeed(kDemoMotionSeed, 0) ^ SplitMix64(fixture + 1);
+    const auto stratum = SplitMix64(family);
+    const auto depth = kPracticeDepths[stratum % kPracticeDepths.size()];
+    const auto plan = BuildPractice({PathKind::CoverPeek, depth, (stratum >> 63) ? 1 : -1, false, false, 8},
+                                    ActiveSegmentSeed(family, first.testFirst ? 1u : 0u));
+    VRR_CHECK(plan.firstSilhouette && plan.firstCenter);
+    if (!plan.firstSilhouette || !plan.firstCenter) return;
+
+    constexpr uint64_t hz = 1'000'000'000;
+    constexpr TimeNs start = 5'500'000'000;
+    constexpr TimeNs step = 50'000'000;
+    const auto playAt = [&](TimeNs shotTime) {
+        MotionExperiment experiment(540.0);
+        experiment.SetBlindFixtureSeed(fixture);
+        MotionState state;
+        state.blind.cameraMode = BlindCameraMode::CoverPeek;
+        experiment.Apply(state, {.startBlind = true}, 0);
+        experiment.Advance(state, 2.5, 2'500'000'000);
+        experiment.Advance(state, Seconds(start), start);
+        VRR_CHECK(state.blind.phase == BlindPhase::PlayA);
+        const auto prevCut = start + shotTime - step / 2;
+        for (auto cut = start + step; cut < prevCut; cut += step) experiment.Advance(state, Seconds(cut), cut);
+        experiment.Advance(state, Seconds(prevCut), prevCut);
+        const auto shot = SamplePractice(plan, shotTime);
+        const auto look = ComputeCameraLookAtPoint(plan.eye.x, plan.eye.z, shot.practiceTarget.head, plan.eye.y);
+        const auto dx = static_cast<int32_t>(std::lround(look.yawDeg / (state.score.sensitivity * kCs2DefaultMYaw)));
+        const auto dy = static_cast<int32_t>(std::lround(-look.pitchDeg / (state.score.sensitivity * kCs2DefaultMPitch)));
+        const auto ray = AimFromAngles(plan.eye, dx * state.score.sensitivity * kCs2DefaultMYaw,
+                                      -dy * state.score.sensitivity * kCs2DefaultMPitch);
+        const auto expected = shotTime >= *plan.firstSilhouette && EvaluateShot(shot, ray) == ShotResult::Hit;
+        if (expected) {
+            // Subtracting the half-step from the previous stimulus time is a full frame early.
+            const auto early = shotTime - step;
+            VRR_CHECK(early < *plan.firstSilhouette || EvaluateShot(SamplePractice(plan, early), ray) != ShotResult::Hit);
+        }
+        PacketBatch batch;
+        batch.cut = prevCut + step;
+        batch.active = true;
+        batch.generation = 1;
+        batch.quality = PerPacket;
+        batch.packets.push_back({.tick = prevCut + step / 2, .dx = dx, .dy = dy, .buttons = 1});
+        experiment.ReadPackets(state, batch, hz, true); // same order as the live frame
+        for (auto cut = batch.cut; state.blind.phase == BlindPhase::PlayA && cut <= start + 5'100'000'000; cut += step)
+            experiment.Advance(state, Seconds(cut), cut);
+        experiment.Apply(state, {.abortBlind = true}, 11.0);
+        const auto& trial = experiment.BlindTrials().front();
+        VRR_CHECK(trial.metricA && (*trial.metricA == 1) == expected && trial.lateFrames == 0);
+        return expected;
+    };
+    VRR_CHECK(!playAt(*plan.firstSilhouette - 2'000'000));
+    VRR_CHECK(playAt(*plan.firstCenter + 2'000'000));
 }

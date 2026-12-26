@@ -460,6 +460,7 @@ private:
         load_.CollectCompleted(ctx_);
         double sceneTime = 0.0;
         bool optical = false, flashAllowed = false, black = false;
+        std::optional<double> grayField;
         SceneCameraInput cam = camera_;
         core::SceneSample sample;
         core::LoadTicket loadTicket;
@@ -480,11 +481,12 @@ private:
             if (!preview && liveEpoch_)
                 timeSec = core::Seconds(core::TickToNs(trace.cut - liveEpoch_, ctx_.GetQpcFrequency()));
             if (lab) lab->PrepareFrame(timeSec);
+            if (lab) grayField = lab->GrayField();
             black = window_.ShouldQuit() || (lab && (lab->IsBlack() || lab->IsCancellationMask()));
             if (black && kind == core::FrameKind::Content) trace.kind = core::FrameKind::Mask;
             const double nowMs = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
             if (markFrame) overlay_.BeginFrame(nowMs);
-            if (!black) {
+            if (!black && !grayField) {
                 sceneTime = lab ? lab->SceneTime(timeSec) : timeSec * targetSpeed_;
                 optical = !lab || lab->AllowsOpticalOverlay();
                 flashAllowed = markFrame && optical && (lab ? lab->AllowsFlashTrigger() :
@@ -527,6 +529,7 @@ private:
         if (markFrame) work.submitStart = [&] { backend_.MarkRenderSubmitStart(frameId_); };
         work.record = [&](core::FrameTrace& trace) {
             if (black) ctx_.ClearBackBufferBlack();
+            else if (grayField) ShootingRangeScene::RenderSdrGrayField(ctx_, *grayField);
             else {
                 const bool dispatchLoad = load_.IsEnabled() && load_.GetCurrentIterations() != 0;
                 if (dispatchLoad) {
@@ -557,7 +560,7 @@ private:
                         (!lab || lab->ShowsIdleFlashPatch()) ? DrawMode::IdlePatch : DrawMode::FlashOnTrigger);
                 }
             }
-            if (lab && !lab->IsCancellationMask() && !window_.ShouldQuit()) lab->RenderConsole();
+            if (!grayField && lab && !lab->IsCancellationMask() && !window_.ShouldQuit()) lab->RenderConsole();
             if (loadTicket && kind != core::FrameKind::Calibration)
                 load_.StampStage(ctx_, trace, loadTicket, core::GpuStage::OverlayUi, false);
         };
@@ -1210,6 +1213,12 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         {"m66_stop.png", LightingPreset::BrightNeutral, {.practiceFixture = 3}},
         {"m66_adad.png", LightingPreset::BrightNeutral, {.crosshairOnly = true, .practiceFixture = 4}},
         {"m66_practice.png", LightingPreset::BrightNeutral, {.crosshairOnly = true, .practiceFixture = 5}},
+        {"m67_blind.png", LightingPreset::BrightNeutral, {.studyFixture = 1}},
+        {"m67_vote.png", LightingPreset::BrightNeutral, {.studyFixture = 2}},
+        {"m67_review.png", LightingPreset::BrightNeutral, {.workbenchPage = vrr::app::Page::Review, .studyFixture = 3}},
+        {"m67_gray02.png", LightingPreset::BrightNeutral, {.grayStep = 1}},
+        {"m67_gray05.png", LightingPreset::BrightNeutral, {.grayStep = 2}},
+        {"m67_gray10.png", LightingPreset::BrightNeutral, {.grayStep = 3}},
     };
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {

@@ -11,6 +11,14 @@
 
 namespace vrr::core {
 
+// Consecutive application cuts within one segment, not physical scanout.
+struct SegmentTiming {
+    uint32_t intervals = 0, injectedFrames = 0;
+    double maxGapMs = 0, injectedMs = 0;
+    void ObserveGap(double ms);
+    void ObserveInjection(double ms);
+};
+
 struct AnimationErrorResult {
     std::vector<double> errorsMs;
     double totalAbsErrorMs = 0.0;

@@ -32,7 +32,8 @@ void VoteModal(Ballot s, ConsoleActions& actions, ImVec2 display, bool newRound)
     if (ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
                                ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
         const bool abx = s.protocol == core::BlindProtocol::ABX;
-        ImGui::TextColored(kAccent, "第 %d / %d 轮", s.completedRounds + 1, s.totalRounds);
+        ImGui::TextColored(kAccent, "题目 %d", s.ordinal);
+        if (s.session) ImGui::TextColored(kSubtle, "S-%llu", static_cast<unsigned long long>(s.session));
         Notice(abx ? "判断 X 与 A、B 中的哪一段相同。" : "在 A、B 两段中选择感觉更流畅的一段。");
         {
             ButtonRow choices(7.0f);
@@ -46,7 +47,7 @@ void VoteModal(Ballot s, ConsoleActions& actions, ImVec2 display, bool newRound)
         ImGui::Spacing();
         ButtonRow controls(7.0f);
         ImGui::BeginDisabled(s.choice != 0 && s.choice != 1);
-        actions.voteBlind = controls.Button("提交并进入下一轮");
+        actions.voteBlind = controls.Button("提交作答");
         ImGui::EndDisabled();
         actions.abortBlind = controls.Button("中止试验");
         if (actions.voteBlind || actions.abortBlind) ImGui::CloseCurrentPopup();

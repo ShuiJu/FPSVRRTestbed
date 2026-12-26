@@ -2,14 +2,20 @@
 #include <optional>
 
 #include "vrr/core/RepeatSchedule.hpp"
+#include "vrr/core/TrialSchedule.hpp"
 
 #include <cstdint>
 #include <variant>
 
+namespace vrr::core { enum class MissingReason; }
+
 namespace vrr::app {
 
-enum class Activity { Idle, Formal, Practice, Benchmark, Capture, Recording, Playback };
-enum class PublicPhase { Idle, Mask, Countdown, Play, AwaitResponse, Invalid };
+core::MissingReason BlindPresentMissingReason(int32_t hr);
+
+enum class Activity { Idle, Formal, Practice, Benchmark, Capture, Recording, Playback, GrayField };
+using core::PublicPhase;
+using core::SubjectView;
 enum class Page { Home, Wave, Latency, Measurement, Score, Blind, Practice, Review };
 enum class Preset { Cadence300, ScoreCompare, Queue35, DarkSweep, PeekRT, Reactive };
 enum class PracticeMode { Reactive, PeekAcquisition, PeekSimple, CausalDemo };
@@ -27,15 +33,6 @@ struct KeepAliveEvidence {
 };
 enum class FileMode { OpenScore, SaveScore, SelectSavePath, OpenWave };
 
-// The only projection used by the subject HUD. Remaining time is read from the
-// experiment, never advanced by the session reducer.
-struct SubjectView {
-    PublicPhase phase = PublicPhase::Idle;
-    int ordinal = 0;
-    double remaining = 0;
-    bool crosshair = false;
-};
-
 struct LabConfig {
     double outputHz = 0;
     double targetFps = 300;
@@ -51,14 +48,15 @@ struct ApplyPreset { Preset preset; bool confirmed = false; };
 struct UndoPreset {};
 struct EditSetting { LabConfig config; };
 struct StartSession { Activity activity; bool flick = false;
-    std::optional<PracticeMode> practiceMode{}; bool hitFeedback = true; };
+    std::optional<PracticeMode> practiceMode{}; bool hitFeedback = true; int grayStep = 0; };
 struct CancelSession {};
 struct FocusLost {};
 struct ResumeSession {};
 struct CastVote { int choice; int ratingA; int ratingB; };
 struct ChooseFile { FileMode mode; };
 struct FileClosed {};
-struct SaveReport {};
+enum class ReportKind { All, Study, Other };
+struct SaveReport { ReportKind kind = ReportKind::All; };
 struct ToggleConsole {};
 struct Navigate { Page page; };
 struct CloseRequested {};

@@ -1,5 +1,9 @@
 #include "TestHarness.hpp"
 #include "vrr/app/SessionController.hpp"
+#include "vrr/core/BlindTestController.hpp"
+
+#include <windows.h>
+#include <dxgi.h>
 
 using namespace vrr::app;
 
@@ -134,4 +138,12 @@ VRR_TEST(session_controller, SamePracticePresetStillAdvancesUiRevision) {
     const auto undone = Reduce(reactive.state,UndoPreset{});
     VRR_CHECK(undone.state.config.practiceMode == PracticeMode::PeekAcquisition);
     VRR_CHECK(undone.state.practicePresetRevision > reactive.state.practicePresetRevision);
+}
+
+VRR_TEST(session_controller, blind_present_distinguishes_occlusion_and_failure) {
+    using vrr::core::MissingReason;
+    VRR_CHECK(BlindPresentMissingReason(S_OK) == MissingReason::None);
+    VRR_CHECK(BlindPresentMissingReason(S_FALSE) == MissingReason::None);
+    VRR_CHECK(BlindPresentMissingReason(DXGI_STATUS_OCCLUDED) == MissingReason::FocusLost);
+    VRR_CHECK(BlindPresentMissingReason(DXGI_ERROR_DEVICE_REMOVED) == MissingReason::DeviceError);
 }

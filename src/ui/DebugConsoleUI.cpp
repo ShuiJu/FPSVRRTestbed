@@ -211,17 +211,30 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode) {
 }
 
 ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode, const WorkbenchView& view) {
+    if (mode == ConsoleUiMode::VoteOnly || mode == ConsoleUiMode::BlindHudOnly) {
+        return BuildBlind(view.subject, state.blind.protocol, state.blind.choice, state.blind.ratingA, state.blind.ratingB);
+    }
+    if (mode == ConsoleUiMode::Normal && BlindInProgress(state.blind.phase)) { SkipFrame(); return {}; }
+    return BuildImpl(&state, mode, view, nullptr);
+}
+
+ConsoleActions DebugConsoleUI::BuildBlind(const app::SubjectView& subject, core::BlindProtocol protocol,
+                                         int& choice, int& ratingA, int& ratingB) {
+    const bool vote = subject.phase == app::PublicPhase::AwaitResponse;
+    if (!vote && subject.phase != app::PublicPhase::Countdown && subject.phase != app::PublicPhase::Rest &&
+        !(subject.phase == app::PublicPhase::Play && subject.crosshair)) { SkipFrame(); return {}; }
+    WorkbenchView restricted;
+    restricted.subject = subject;
+    auto ballot = BlindInput{protocol, choice, ratingA, ratingB};
+    return BuildImpl(nullptr, vote ? ConsoleUiMode::VoteOnly : ConsoleUiMode::BlindHudOnly, restricted, &ballot);
+}
+
+ConsoleActions DebugConsoleUI::BuildImpl(ConsoleState* normal, ConsoleUiMode mode, const WorkbenchView& view, BlindInput* ballot) {
     ConsoleActions actions;
     if (!impl_) return actions;
     const bool voteOnly = mode == ConsoleUiMode::VoteOnly;
     const bool practiceHud = mode == ConsoleUiMode::PracticeHudOnly;
     const bool hudOnly = mode == ConsoleUiMode::BlindHudOnly || practiceHud;
-    if ((voteOnly && state.blind.phase != core::BlindPhase::AwaitResponse) ||
-        (mode == ConsoleUiMode::BlindHudOnly && !state.blind.hud.active) ||
-        (!voteOnly && !hudOnly && BlindInProgress(state.blind.phase))) {
-        SkipFrame();
-        return actions;
-    }
     auto& ui = *impl_;
     ui.drawReady = ui.wantsMouse = ui.wantsKeyboard = false;
     ui.commands.clear();
@@ -262,14 +275,14 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode, co
     if (hudOnly) {
         ui.ballotRound = -1;
         if (practiceHud) PracticeHud(view, display);
-        else BlindHudOverlay(view.subject, view.segment, display, scale);
+        else BlindHudOverlay(view.subject, display, scale);
     } else if (voteOnly) {
-        const int round = state.blind.completedRounds;
-        VoteModal({state.blind.protocol, round, state.blind.totalRounds, state.blind.choice,
-                   state.blind.ratingA, state.blind.ratingB}, actions, display, changedMode || round != ui.ballotRound);
+        const int round = view.subject.ordinal;
+        VoteModal({ballot->protocol, round, view.subject.session, ballot->choice, ballot->ratingA, ballot->ratingB}, actions, display, changedMode || round != ui.ballotRound);
         ui.ballotRound = round;
         ui.wantsMouse = ui.wantsKeyboard = true;
     } else {
+        auto& state = *normal;
         ui.ballotRound = -1;
         const float pad = 12.0f * scale;
         const bool capture = view.session.activity == app::Activity::Capture;

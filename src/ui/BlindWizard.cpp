@@ -67,24 +67,23 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
                  TargetLockState& targetLock, const ScoreTabState& score, const FlickDemoState& flick,
                  const DisplayProjectionState& projection, const WorkbenchView& view, CommandSink& cmd, bool& preflight) {
     const auto settings = [&] { return std::tuple{s.comparisonKind, s.protocol, s.totalRounds, s.cameraMode,
-        s.preset, s.useImportedWaveform, s.fpsTest, s.fpsRef, targetLock.target, targetLock.human,
+        s.preset, s.activeCohort, s.minimumEffect, s.useImportedWaveform, s.fpsTest, s.fpsRef, targetLock.target, targetLock.human,
         targetLock.speedScale, score.sensitivity, score.dpi, projection.aspect, projection.cs2FovDeg}; };
     const auto initial = settings();
     ImGui::TextUnformatted("对比维度");
     constexpr const char* comparisons[] = {"同步模式对比", "帧率对比"};
     EnumButtons(s.comparisonKind, comparisons, 7.5f);
-    ImGui::TextUnformatted("试验协议");
-    constexpr const char* protocols[] = {"2AFC · 双选偏好", "ABX · 匹配辨别"};
-    EnumButtons(s.protocol, protocols, 8.0f);
-    ImGui::TextUnformatted("试验轮数");
-    ButtonRow rounds(4.0f, 2);
-    if (rounds.Button("24", s.totalRounds == 24)) s.totalRounds = 24;
-    if (rounds.Button("30", s.totalRounds == 30)) s.totalRounds = 30;
-    ImGui::TextUnformatted("盲测镜头");
-    constexpr const char* viewModes[] = {"乐谱横扫", "锁移动靶", "一次定位", "追头跟枪"};
+    ImGui::TextUnformatted("会话方案");
+    ButtonRow rounds(5.5f, 3);
+    if (rounds.Button("探索 A", s.totalRounds == 24)) s.totalRounds = 24;
+    if (rounds.Button("探索 B", s.totalRounds == 30)) s.totalRounds = 30;
+    if (rounds.Button("熟悉", s.totalRounds < 8)) s.totalRounds = 4;
+    Notice("探索方案不代表统计功效；熟悉会话不进入主分析。");
+    ImGui::TextUnformatted("盲测任务");
+    constexpr const char* viewModes[] = {"乐谱横扫", "锁移动靶", "一次定位", "追头跟枪", "CoverPeek", "ADAD"};
     const auto previousCamera = s.cameraMode;
-    if (EnumButtons(s.cameraMode, viewModes, 5.2f) && previousCamera == core::BlindCameraMode::TargetLock &&
-        s.cameraMode != core::BlindCameraMode::TargetLock && targetLock.human) {
+    if (EnumButtons(s.cameraMode, viewModes, 5.2f)) s.minimumEffect = 0;
+    if (previousCamera == core::BlindCameraMode::TargetLock && s.cameraMode != core::BlindCameraMode::TargetLock && targetLock.human) {
         targetLock.human = false;
         targetLock.status = "已解除拟人锁：盲测镜头已离开被动移动靶锁定。";
         s.status = targetLock.status;
@@ -102,6 +101,17 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         DoubleSlider("##blindTargetSpeed", "移动速度", targetLock.speedScale, 0.25, 4.0, "%.2f×");
         ImGui::TextWrapped("CS2 灵敏度 %.3f · DPI %d · %.2f cm/360", score.sensitivity, score.dpi,
                            core::ComputeCs2CmPer360(score.dpi, score.sensitivity));
+    }
+    const bool activeTask = s.cameraMode == core::BlindCameraMode::CoverPeek || s.cameraMode == core::BlindCameraMode::ReactiveADAD;
+    if (activeTask) {
+        s.protocol = core::BlindProtocol::TwoAFC;
+        Notice("主动任务使用不同但同层的轨迹；与流畅度偏好分开报告。CoverPeek 点击目标；ADAD 持续追头。");
+        constexpr const char* cohorts[] = {"族序组 1", "族序组 2"};
+        ImGui::Combo("按招募表交替分派", &s.activeCohort, cohorts, IM_ARRAYSIZE(cohorts));
+    } else {
+        ImGui::TextUnformatted("试验协议");
+        constexpr const char* protocols[] = {"2AFC · 双选偏好", "ABX · 匹配辨别"};
+        EnumButtons(s.protocol, protocols, 8.0f);
     }
     ImGui::TextWrapped("画面：CS2 FOV %.1f° · %s · %s", projection.cs2FovDeg,
                        core::GetAspectRatioDesc(projection.aspect).shortLabel,
@@ -134,15 +144,29 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         }
         const char* modeA = kSyncLabels[static_cast<int>(preset.modeA)];
         const char* modeB = kSyncLabels[static_cast<int>(preset.modeB)];
-        if (preset.allowHitch) ImGui::TextWrapped("%s 对照 %s · 卡顿 %.0f ms", modeA, modeB, preset.hitchMs);
+        if (preset.allowHitch) ImGui::TextWrapped("%s 对照 %s · 随机时间卡顿及无事件负控", modeA, modeB);
         else ImGui::TextWrapped("%s 对照 %s · 无注入卡顿", modeA, modeB);
     }
-    Notice("每段测量前含 3 秒倒计时（移动靶固定在最左侧），含约 20% 对照轮。");
+    Notice("每段统一遮罩和倒计时；逐题不反馈。请预注册终点、排除规则及停止点。");
     if (!view.legacyLayout) {
-        if (settings() != initial) preflight = false;
         Section("资格与锁定");
-        const bool inputReady = s.cameraMode != core::BlindCameraMode::HeadTrack || view.input.packetQpc;
-        if (!inputReady) Notice("追头盲测需要 PacketQpc 输入。", kWarning);
+        const bool onHead = s.cameraMode == core::BlindCameraMode::HeadTrack || s.cameraMode == core::BlindCameraMode::ReactiveADAD;
+        ImGui::TextUnformatted(onHead ? "最小关注差 · On-Head 百分点" : "最小关注差 · 比例（0–1）");
+        double minimum = s.minimumEffect > 0 ? s.minimumEffect : core::DefaultStudyMinimum(s.cameraMode);
+        if (CommitNumberInline("##studyMinimum", minimum, .001, onHead ? 100. : 1., "%.3f")) s.minimumEffect = minimum;
+        if (settings() != initial) preflight = false;
+        const bool inputReady = (!activeTask && s.cameraMode != core::BlindCameraMode::HeadTrack) || view.input.packetQpc;
+        if (!inputReady) Notice("主动任务需要 PacketQpc 输入。", kWarning);
+        const auto selected = presets.empty() ? nullptr : &presets[static_cast<std::size_t>(
+            std::clamp(s.preset, 0, static_cast<int>(presets.size()) - 1))];
+        const bool syncCompare = s.comparisonKind == core::BlindComparisonKind::SyncMode;
+        const bool gpuReady = !syncCompare || !selected || !selected->gpuBound || view.gpuCalibrated;
+        const auto tears = [](core::SyncMode mode) { return mode == core::SyncMode::Fixed_VSyncOff_Tearing; };
+        const bool needsTearing = syncCompare ? selected && (tears(selected->modeA) || tears(selected->modeB)) : tears(s.fpsSharedSync);
+        const bool syncReady = !needsTearing || view.tearingAvailable;
+        if (!gpuReady) Notice("当前预设缺少已验证的 GPU 校准。", kWarning);
+        if (!syncReady) Notice("DXGI 不支持请求撕裂；不会静默替换此条件。", kWarning);
+        canStart = canStart && gpuReady && syncReady;
         Notice("正式播放关闭光电闪白与实时评分；条件表只在完成后揭盲。");
         if (ImGui::Button("先做独立追头练习")) { preflight = false; cmd.emplace_back(app::Navigate{app::Page::Practice}); }
         ImGui::Checkbox("已检查输入和光学设置，锁定条件", &preflight);
@@ -158,41 +182,16 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
 void BlindResults(const BlindTabState& s, ConsoleActions& actions) {
     if (s.result) {
         const auto& result = *s.result;
-        ImGui::Text("已完成  %d / %d 轮", s.completedRounds, result.totalTrials);
+        ImGui::Text("已锁定 · 共 %d 题 · 缺失/无效 %d", result.totalTrials, result.missing);
         ImGui::TextWrapped("测试条件：%s", s.testConditionLabel.c_str());
         ImGui::TextWrapped("对照条件：%s", s.referenceConditionLabel.c_str());
         const auto& b = result.binomial;
-        ImGui::Text("总计 %d 轮 · 正式 %d · 对照 %d", result.totalTrials, result.realTrials, result.catchTrials);
-        ImGui::Text("对照轮比例  %.1f%%", result.catchRatio * 100.0);
-        if (b.trials > 0) {
-            ImGui::Text("命中率  %d / %d（%.1f%%）", b.successes, b.trials, b.accuracy * 100.0);
-            ImGui::TextWrapped("精确二项检验  单侧 p = %.4g   %s", b.oneSidedP,
-                               b.oneSidedP < 0.05 ? "显著（p < 0.05）" : "不显著（p ≥ 0.05）");
-            ImGui::TextWrapped("双侧 p = %.4g   %s", b.twoSidedP,
-                               b.significantTwoSided05 ? "显著（p < 0.05）" : "不显著");
-            ImGui::Text("d'（2AFC 换算）  %.3f", result.dPrime);
-        } else {
-            Notice("无正式作答，无法检验。");
-        }
-        ImGui::Text("对照轮 B 选择比例  %.1f%%", result.orderBiasBRatio * 100.0);
-        if (result.orderBiasWarning) Notice("注意：对照轮出现顺序偏差。", kWarning);
-        if (result.hasTrackingSummary) {
-            Section("追头跟枪（测试 vs 对照）");
-            ImGui::TextWrapped("平均得分：%.1f vs %.1f（差值 %+.1f）", result.meanScoreTest, result.meanScoreRef,
-                               result.meanScoreTest - result.meanScoreRef);
-            ImGui::TextWrapped("平均锁头：%.1f%% vs %.1f%%", result.meanOnHeadPctTest, result.meanOnHeadPctRef);
-            ImGui::TextWrapped("平均 RMS 误差：%.2f° vs %.2f°", result.meanRmsErrDegTest, result.meanRmsErrDegRef);
-        }
-        if (s.regression) {
-            const auto& fit = *s.regression;
-            ImGui::Text("线性回归  斜率 %.4g / 截距 %.4g", fit.slope, fit.intercept);
-            ImGui::Text("r = %.4f   R² = %.4f", fit.r, fit.rSquared);
-        } else {
-            Notice("线性回归不可用：待采集动画误差关联数据。");
-        }
-        ButtonRow exports(6.0f, 2);
-        actions.exportBlindCsv = exports.Button("导出 CSV");
-        actions.exportBlindJson = exports.Button("导出 JSON");
+        if (result.practice) Notice("熟悉会话，不进入主分析。");
+        if (b.trials > 0) ImGui::Text("%s：%d / %d（%.1f%%）", s.protocol == core::BlindProtocol::ABX ?
+            "X 匹配正确" : "偏好测试条件", b.successes, b.trials, b.accuracy * 100.0);
+        Notice("仅描述：未验证独立 Bernoulli 假设，不报告二项显著性或 d′。");
+        ImGui::Text("相同测试 %d · 相同对照 %d · 无靶 %d", result.sameTest, result.sameReference, result.noTarget);
+        actions.exportBlindCsv = AccentButton("导出 CSV + JSON");
     } else {
         Notice("完成试验后显示统计；作答期间不显示结果。");
     }

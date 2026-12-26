@@ -21,6 +21,18 @@
 
 namespace vrr::core {
 
+void SegmentTiming::ObserveGap(double ms) {
+    if (!(ms > 0) || !std::isfinite(ms)) return;
+    ++intervals;
+    maxGapMs = std::max(maxGapMs, ms);
+}
+void SegmentTiming::ObserveInjection(double ms) {
+    if (!(ms > 0) || !std::isfinite(ms)) return;
+    ++injectedFrames;
+    injectedMs += ms;
+}
+
+
 std::vector<PresentMatch> MatchPresentRows(const std::vector<FrameTrace>& frames,
                                           const std::vector<PresentMonRow>& rows, int64_t toleranceTicks) {
     using Key = std::pair<uint32_t, uint64_t>;

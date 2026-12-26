@@ -93,13 +93,15 @@ VRR_TEST(blind_controller, catch_trial_ratio_and_shuffle) {
     BlindTestController ctrl;
     ctrl.ConfigureSession(BlindProtocol::TwoAFC, 24, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOff_Tearing,
                           StabilityPreset::TightJitter, 42u);
+    VRR_CHECK(ctrl.GetTrials().empty());
+    ctrl.Abort(MissingReason::Cancelled);
     const auto& trials = ctrl.GetTrials();
     int catchCount = 0, vrrA = 0;
     for (const auto& t : trials) {
         if (t.isCatchTrial) {
             ++catchCount;
             VRR_CHECK(t.modeA == t.modeB);
-            VRR_CHECK(t.modeA == SyncMode::VRR_VSyncOn);
+            VRR_CHECK(t.modeA == (t.vrrIsA ? SyncMode::VRR_VSyncOn : SyncMode::Fixed_VSyncOff_Tearing));
         } else {
             if (t.vrrIsA) ++vrrA;
             VRR_CHECK(t.modeA != t.modeB);
@@ -117,6 +119,7 @@ VRR_TEST(blind_controller, catch_trial_ratio_and_shuffle) {
     // 20 real -> 5 catch, 25 total.
     ctrl.ConfigureSession(BlindProtocol::ABX, 20, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
                           StabilityPreset::WideTail, 7u);
+    ctrl.Abort(MissingReason::Cancelled);
     int c2 = 0;
     for (const auto& t : ctrl.GetTrials()) {
         if (t.isCatchTrial) ++c2;
@@ -151,7 +154,7 @@ VRR_TEST(blind_controller, twoafc_state_machine_mask_enforced) {
     ctrl.ConfigureSession(BlindProtocol::TwoAFC, 3, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOff_Tearing,
                           StabilityPreset::TightJitter, 42u);
     VRR_CHECK(ctrl.GetPhase() == BlindPhase::Idle);
-    VRR_CHECK(ctrl.GetTrials().size() == 4); // 3 real + 1 catch
+    VRR_CHECK(ctrl.GetTrials().empty() && ctrl.IsPractice());
 
     const double stimulusSec = 0.5;
     int trialCount = 0;
@@ -185,7 +188,7 @@ VRR_TEST(blind_controller, abx_state_machine_with_maskx) {
     BlindTestController ctrl;
     ctrl.ConfigureSession(BlindProtocol::ABX, 4, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
                           StabilityPreset::TightJitter, 99u);
-    VRR_CHECK(ctrl.GetTrials().size() == 5); // 4 real + 1 catch
+    VRR_CHECK(ctrl.GetTrials().empty() && ctrl.IsPractice());
     const double stimulusSec = 0.25;
     int trialCount = 0;
     while (ctrl.StartNextTrial()) {
@@ -209,15 +212,15 @@ VRR_TEST(blind_controller, large_dt_advance_and_response_validation) {
     ctrl.ConfigureSession(BlindProtocol::TwoAFC, 2, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
                           StabilityPreset::TightJitter, 5u);
     VRR_CHECK(ctrl.StartNextTrial());
-    // Skip MaskA + CountdownA + PlayA in one step and land in MaskB.
+    // A long hitch consumes only the current phase.
     ctrl.AdvancePhase(6.5, 1.0);
-    VRR_CHECK(ctrl.GetPhase() == BlindPhase::MaskB);
+    VRR_CHECK(ctrl.GetPhase() == BlindPhase::CountdownA);
     // Invalid response indices rejected.
     VRR_CHECK(!ctrl.SubmitResponse(0));
     VRR_CHECK(!ctrl.SubmitResponse(2));
     VRR_CHECK(!ctrl.SubmitResponse(-1));
     // Finish trial.
-    ctrl.AdvancePhase(5.5, 1.0);
+    for (int i = 0; i < 4; ++i) ctrl.AdvancePhase(100.0, 1.0);
     VRR_CHECK(ctrl.GetPhase() == BlindPhase::PlayB);
     ctrl.AdvancePhase(1.0, 1.0);
     VRR_CHECK(ctrl.GetPhase() == BlindPhase::AwaitResponse);
@@ -308,7 +311,7 @@ VRR_TEST(blind_controller, export_csv_and_json_with_special_strings_and_non_fini
     VRR_CHECK(parsed["summary"]["totalTrials"] == summary.totalTrials);
     VRR_CHECK(parsed["summary"]["realTrials"] == summary.realTrials);
     VRR_CHECK(parsed["summary"]["catchTrials"] == summary.catchTrials);
-    VRR_CHECK_NEAR(parsed["summary"]["accuracy"].get<double>(), summary.binomial.accuracy, 1e-12);
+    VRR_CHECK(parsed["summary"]["accuracy"].is_null() && summary.practice);
     VRR_CHECK(parsed["trials"].is_array() && parsed["trials"].size() == trials.size());
     for (size_t i = 0; i < trials.size(); ++i) {
         const auto& jt = parsed["trials"][i];
@@ -320,9 +323,9 @@ VRR_TEST(blind_controller, export_csv_and_json_with_special_strings_and_non_fini
         VRR_CHECK(jt["choseVrrOrCorrect"] == trials[i].choseVrrOrCorrect);
         VRR_CHECK(jt["ratingA"] == trials[i].ratingA);
         VRR_CHECK(jt["ratingB"] == trials[i].ratingB);
-        if (trials[i].vrrIsA) {
+        if (!trials[i].isCatchTrial && trials[i].vrrIsA) {
             VRR_CHECK(jt["modeA"] == "VRR_VSyncOn");
-        } else {
+        } else if (!trials[i].isCatchTrial) {
             VRR_CHECK(jt["modeB"] == "VRR_VSyncOn");
         }
         if (trials[i].isCatchTrial) {
@@ -481,15 +484,14 @@ VRR_TEST(blind_controller, frame_rate_comparison_2afc_and_abx) {
             VRR_CHECK(t.modeA == sharedSync && t.modeB == sharedSync && t.modeX == sharedSync);
             if (t.isCatchTrial) {
                 ++catchCount;
-                VRR_CHECK(t.vrrIsA && t.xMatchesA);
-                VRR_CHECK(t.fpsA == 1000.0 && t.fpsB == 1000.0 && t.fpsX == 1000.0);
+                VRR_CHECK(t.fpsA == (t.vrrIsA ? 1000.0 : 30.0) && t.fpsA == t.fpsB && t.fpsA == t.fpsX);
             } else {
                 VRR_CHECK(t.fpsA == (t.vrrIsA ? 1000.0 : 30.0));
                 VRR_CHECK(t.fpsB == (t.vrrIsA ? 30.0 : 1000.0));
                 VRR_CHECK(t.fpsX == (t.xMatchesA ? t.fpsA : t.fpsB));
                 if (!t.xMatchesA) ++xMatchesBCount;
             }
-            ctrl.AdvancePhase(30.0, 0.5);
+            while (ctrl.GetPhase() != BlindPhase::AwaitResponse) ctrl.AdvancePhase(30.0, 0.5);
             const bool correctSideIsA = protocol == BlindProtocol::ABX ? t.xMatchesA : t.vrrIsA;
             VRR_CHECK(ctrl.SubmitResponse(!t.isCatchTrial && correctSideIsA ? 0 : 1));
             VRR_CHECK(t.choseVrrOrCorrect);
@@ -553,7 +555,7 @@ VRR_TEST(blind_controller, head_tracking_metrics_analysis_and_export) {
     while (ctrl.StartNextTrial()) {
         const auto& t = *ctrl.GetCurrentTrial();
         // Segment results are submitted after leaving the play phase.
-        ctrl.AdvancePhase(6.5, 1.0);
+        for (int phase = 0; phase < 3; ++phase) ctrl.AdvancePhase(6.5, 1.0);
         VRR_CHECK(ctrl.GetPhase() == BlindPhase::MaskB);
         VRR_CHECK(!ctrl.RecordSegmentTracking(BlindPhase::CountdownA, 100.0, 80.0, 1.0));
         VRR_CHECK(!ctrl.RecordSegmentTracking(BlindPhase::PlayA, notANumber, 80.0, 1.0));
@@ -561,7 +563,7 @@ VRR_TEST(blind_controller, head_tracking_metrics_analysis_and_export) {
         VRR_CHECK(!ctrl.RecordSegmentTracking(BlindPhase::PlayA, 100.0, 80.0, -infinity));
         VRR_CHECK(!t.hasTrackingA);
         VRR_CHECK(record(BlindPhase::PlayA, t.vrrIsA));
-        ctrl.AdvancePhase(6.5, 1.0);
+        for (int phase = 0; phase < 3; ++phase) ctrl.AdvancePhase(6.5, 1.0);
         const bool skipB = !t.isCatchTrial && !omittedB;
         if (skipB) {
             omittedB = true;
@@ -570,10 +572,10 @@ VRR_TEST(blind_controller, head_tracking_metrics_analysis_and_export) {
         } else {
             VRR_CHECK(record(BlindPhase::PlayB, !t.vrrIsA));
         }
-        ctrl.AdvancePhase(6.5, 1.0);
+        for (int phase = 0; phase < 3; ++phase) ctrl.AdvancePhase(6.5, 1.0);
         VRR_CHECK(ctrl.RecordSegmentTracking(BlindPhase::PlayX, 500.0, 90.0, 2.0));
         VRR_CHECK(t.hasTrackingA && t.hasTrackingB == !skipB && t.hasTrackingX);
-        VRR_CHECK(ctrl.Analyze().trackingRealTrials == tracked); // Not yet answered.
+        VRR_CHECK(ctrl.Analyze().trackingRealTrials == 0); // Not yet answered.
         VRR_CHECK(ctrl.SubmitResponse(t.xMatchesA ? 0 : 1));
         if (!skipB && !t.isCatchTrial) {
             ++tracked;
@@ -581,7 +583,7 @@ VRR_TEST(blind_controller, head_tracking_metrics_analysis_and_export) {
             trackedTestAsB |= !t.vrrIsA;
         }
     }
-    VRR_CHECK(omittedB && trackedTestAsA && trackedTestAsB);
+    VRR_CHECK(omittedB && tracked == 23 && trackedTestAsA && trackedTestAsB);
     auto summary = ctrl.Analyze();
     VRR_CHECK(summary.hasTrackingSummary && summary.trackingRealTrials == 23);
     VRR_CHECK_NEAR(summary.meanScoreTest, 100.0, 1e-12);
@@ -669,6 +671,8 @@ VRR_TEST(blind_controller, motion_seed_is_shared_and_separate_from_order) {
     configure(first, 9, root);
     configure(reordered, 43, root);
     configure(changed, 9, root - 1);
+    for (auto* ctrl : {&first, &reordered, &changed}) ctrl->Abort(MissingReason::Cancelled);
+    VRR_CHECK(first.GetTrials().size() == 30);
     for (size_t i = 0; i < first.GetTrials().size(); ++i) {
         const auto& t = first.GetTrials()[i];
         const auto& differentContent = changed.GetTrials()[i];
@@ -688,4 +692,60 @@ VRR_TEST(blind_controller, motion_seed_is_shared_and_separate_from_order) {
     VRR_CHECK(json.at("trials").at(0).at("pair_seed").get<uint64_t>() == MotionPairSeed(root));
     const auto rows = ReadCsv(FormatBlindSessionCsv(first.GetTrials(), first.Analyze(), meta));
     VRR_CHECK(rows[1].back() == std::to_string(MotionPairSeed(root)));
+}
+
+VRR_TEST(blind_controller, sealed_until_lock_and_preserves_late_abort) {
+    BlindTestController ctrl;
+    ctrl.ConfigureSession(BlindProtocol::TwoAFC, 8, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
+                          StabilityPreset::TightJitter, 22u, kDemoMotionSeed, 1);
+    VRR_CHECK(ctrl.StartNextTrial());
+    VRR_CHECK(!ctrl.StartNextTrial() && ctrl.GetTrials().empty() && ctrl.Analyze().totalTrials == 0);
+    ctrl.AdvancePhase(100, 1);
+    VRR_CHECK(ctrl.PublicView(true).phase == PublicPhase::Countdown);
+    ctrl.AdvancePhase(100, 1);
+    ctrl.NoteLateFrame();
+    ctrl.Abort(MissingReason::FocusLost);
+    VRR_CHECK(ctrl.IsLocked() && ctrl.GetTrials().size() == 11);
+    VRR_CHECK(ctrl.GetTrials().front().missing == MissingReason::LateFrame && ctrl.GetTrials().front().lateFrames == 1);
+    VRR_CHECK(ctrl.GetTrials().back().missing == MissingReason::NotReached);
+    VRR_CHECK(!ctrl.SubmitResponse(0) && ctrl.Analyze().missing == 11);
+    VRR_CHECK(std::isnan(ctrl.Analyze().dPrime) && std::isnan(ctrl.Analyze().binomial.twoSidedP));
+}
+
+VRR_TEST(blind_controller, fixed_rest_does_not_follow_hidden_blocks) {
+    BlindTestController ctrl;
+    ctrl.ConfigureSession(BlindProtocol::TwoAFC, 25, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
+                          StabilityPreset::TightJitter, 9u);
+    ctrl.SetAnonymousSession(1234);
+    VRR_CHECK(ctrl.StartNextTrial());
+    for (int i = 0; i < 6; ++i) ctrl.AdvancePhase(100, 1);
+    VRR_CHECK(ctrl.SubmitResponse(0));
+    VRR_CHECK(ctrl.StartNextTrial(true)); // external wall-clock timer, not a block boundary
+    const auto view = ctrl.PublicView(false);
+    VRR_CHECK(view.phase == PublicPhase::Rest && view.ordinal == 2 && view.remaining == 0 && view.session == 1234);
+    ctrl.AdvancePhase(100, 1);
+    VRR_CHECK(ctrl.GetPhase() == BlindPhase::MaskA && ctrl.GetPhaseRemainingSec() == 2.5);
+    ctrl.AdvancePhase(100, 1);
+    VRR_CHECK(ctrl.GetPhase() == BlindPhase::CountdownA && ctrl.GetPhaseRemainingSec() == 3);
+}
+
+VRR_TEST(blind_controller, abort_keeps_first_missing_reason_and_marks_future_trials) {
+    for (const auto first : {MissingReason::None, MissingReason::LateFrame, MissingReason::DeviceError, MissingReason::FocusLost}) {
+        BlindTestController ctrl;
+        ctrl.ConfigureSession(BlindProtocol::TwoAFC, 8, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
+                              StabilityPreset::TightJitter, 22u);
+        VRR_CHECK(ctrl.StartNextTrial());
+        ctrl.AdvancePhase(2.5, 1);
+        ctrl.AdvancePhase(3, 1);
+        if (first != MissingReason::None) {
+            if (first == MissingReason::LateFrame) ctrl.NoteLateFrame();
+            else ctrl.NoteMissing(first);
+            ctrl.NoteDeviceError();
+            ctrl.NoteLateFrame();
+        }
+        ctrl.Abort(MissingReason::Cancelled);
+        const auto& trials = ctrl.GetTrials();
+        VRR_CHECK(trials.front().missing == (first == MissingReason::None ? MissingReason::Cancelled : first));
+        for (std::size_t i = 1; i < trials.size(); ++i) VRR_CHECK(trials[i].missing == MissingReason::NotReached);
+    }
 }

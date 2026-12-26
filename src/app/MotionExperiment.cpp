@@ -27,18 +27,6 @@ bool IsPlay(BlindPhase phase) {
     return phase == BlindPhase::PlayA || phase == BlindPhase::PlayB || phase == BlindPhase::PlayX;
 }
 
-int VisibleSegmentIndex(BlindPhase phase) {
-    switch (phase) {
-    case BlindPhase::CountdownA:
-    case BlindPhase::PlayA: return 0;
-    case BlindPhase::CountdownB:
-    case BlindPhase::PlayB: return 1;
-    case BlindPhase::CountdownX:
-    case BlindPhase::PlayX: return 2;
-    default: return -1;
-    }
-}
-
 const char* SyncConditionLabel(core::SyncMode mode) {
     switch (mode) {
     case core::SyncMode::VRR_VSyncOn: return "VRR + VSync";
@@ -366,23 +354,30 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
     auto& blind = state.blind;
     if (activePreset_) {
         if (actions.abortBlind) {
-            blind_ = {};
+            blind_.Abort(actions.blindStopReason);
+            blind.result = blind_.Analyze();
+            blind.testConditionLabel = lastBlindMeta_.testConditionLabel;
+            blind.referenceConditionLabel = lastBlindMeta_.referenceConditionLabel;
             activePreset_.reset();
-            blind.status = "盲测已中止，未生成结果。";
+            blind.status = "试验已中止并封存，缺失原因已保留。";
             ClearVote(blind);
         } else if (AwaitsVote() && actions.voteBlind &&
                    blind_.SubmitResponse(blind.choice, blind.ratingA, blind.ratingB)) {
             ClearVote(blind);
-            if (blind_.StartNextTrial()) {
+            if (blind_.StartNextTrial(nowSec - blindRestEpoch_ >= 300.0)) {
+                if (blind_.GetPhase() == BlindPhase::MaskA) StageBlindSegment(0);
                 try { BakeBlindLock(); }
                 catch (const std::invalid_argument& ex) {
-                    blind_ = {};
+                    blind_.Abort(core::MissingReason::DeviceError);
+                    blind.result = blind_.Analyze();
                     activePreset_.reset();
                     blind.status = std::string("拟人锁计划不可用，已中止盲测：") + ex.what();
                 }
                 blindTickSec_ = nowSec;
             } else {
                 blind.result = blind_.Analyze();
+                blind.testConditionLabel = lastBlindMeta_.testConditionLabel;
+                blind.referenceConditionLabel = lastBlindMeta_.referenceConditionLabel;
                 activePreset_.reset();
                 blind.status = "盲测已完成。";
             }
@@ -426,17 +421,31 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
         lastLiveInputSec_.reset();
         lastTargetTickSec_.reset();
         blind.preset = std::clamp(blind.preset, 0, static_cast<int>(presets_.size()) - 1);
-        blind.totalRounds = blind.totalRounds == 30 ? 30 : 24;
+        blind.totalRounds = blind.totalRounds < 8 ? std::max(1, blind.totalRounds) : blind.totalRounds == 30 ? 30 : 24;
+        blindCameraMode_ = blind.cameraMode;
+        if (BlindIsActiveTask()) blind.protocol = core::BlindProtocol::TwoAFC;
+        const std::size_t noTarget = BlindIsActiveTask() ? 2 : 0;
         activePreset_ = static_cast<std::size_t>(blind.preset);
         const auto& preset = *ActivePreset();
         const int catchRounds = static_cast<int>(std::lround(blind.totalRounds * core::BlindTestController::kCatchTrialRatio));
-        const uint32_t seed = static_cast<uint32_t>(std::random_device{}());
+        std::random_device random;
+        uint64_t fixtureIndex = 0;
+        const auto nextSeed = [&] {
+            if (blindFixtureSeed_) return core::SplitMix64(*blindFixtureSeed_ + fixtureIndex++);
+            const auto high = static_cast<uint64_t>(random()) << 32;
+            return high | random();
+        };
+        const uint32_t seed = static_cast<uint32_t>(nextSeed());
+        lastBlindContentKey_ = nextSeed();
+        blindHitchKey_ = nextSeed();
+        blindAnonymousId_ = nextSeed();
+        blindCohort_ = static_cast<unsigned>(std::clamp(blind.activeCohort, 0, 1));
+        blindRestEpoch_ = nowSec;
         blindHuman_ = state.targetLock.human && blind.cameraMode == core::BlindCameraMode::TargetLock;
         if (blindHuman_) {
             if (state.targetLock.motionSeed) blindMotionSeed_ = *state.targetLock.motionSeed;
             else {
-                std::random_device random;
-                blindMotionSeed_ = (static_cast<uint64_t>(random()) << 32) | random();
+                blindMotionSeed_ = nextSeed();
             }
         } else blindMotionSeed_ = core::kDemoMotionSeed;
         blindComparisonKind_ = blind.comparisonKind;
@@ -445,17 +454,19 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
         if (compareFps) {
             blind_.ConfigureFrameRateSession(blind.protocol, blind.totalRounds - catchRounds,
                                              blindFpsSharedSync_, blind.fpsTest, blind.fpsRef,
-                                             core::StabilityPreset::TightJitter, seed, blindMotionSeed_);
+                                             core::StabilityPreset::TightJitter, seed, blindMotionSeed_, noTarget);
         } else {
             blind_.ConfigureSession(blind.protocol, blind.totalRounds - catchRounds,
-                                    preset.modeA, preset.modeB, preset.stability, seed, blindMotionSeed_);
+                                    preset.modeA, preset.modeB, preset.stability, seed, blindMotionSeed_, noTarget);
         }
         blindTestFps_ = blind_.GetTestFps();
         blindRefFps_ = blind_.GetReferenceFps();
+        blind_.SetAnonymousSession(blindAnonymousId_);
+        blind_.ExpectObjectiveMetric(BlindIsActiveTask() || blindCameraMode_ == core::BlindCameraMode::HeadTrack);
         blind_.StartNextTrial();
         blindTickSec_ = nowSec;
         stimulusTimeSec_ = 0.0;
-        blindCameraMode_ = blind.cameraMode;
+        StageBlindSegment(0);
         blindTarget_ = lockTarget_;
         blindTargetSpeedScale_ = targetSpeedScale_;
         blindFlickParams_ = SanitizeFlickParams(
@@ -476,6 +487,11 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
         lastBlindMeta_ = {};
         lastBlindMeta_.protocol = blind.protocol;
         lastBlindMeta_.seed = seed;
+        lastBlindMeta_.activeContentSeed = lastBlindContentKey_;
+        lastBlindMeta_.hitchSeed = blindHitchKey_;
+        lastBlindMeta_.activeCohort = blindCohort_;
+        const bool validMinimum = std::isfinite(blind.minimumEffect) && blind.minimumEffect > 0;
+        lastBlindMeta_.minimumEffect = validMinimum ? blind.minimumEffect : core::DefaultStudyMinimum(blindCameraMode_);
         lastBlindMeta_.lockStyle = blindHuman_ ? core::LockStyle::HumanLockV1 : core::LockStyle::Perfect;
         lastBlindMeta_.lockVersion = blindHuman_ ? core::kHumanLockVersion : 0;
         lastBlindMeta_.motionSeed = blindMotionSeed_;
@@ -498,8 +514,8 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
             lastBlindMeta_.importedRawReplay = blind.importedRawReplay;
             lastBlindMeta_.importedAvgFps = blind.importedAvgFps;
         }
-        blind.testConditionLabel = lastBlindMeta_.testConditionLabel;
-        blind.referenceConditionLabel = lastBlindMeta_.referenceConditionLabel;
+        blind.testConditionLabel.clear();
+        blind.referenceConditionLabel.clear();
         lastBlindMeta_.useTargetLock = blindCameraMode_ == core::BlindCameraMode::TargetLock;
         lastBlindMeta_.targetLabel = core::GetMovingTargetDesc(blindTarget_).label;
         lastBlindMeta_.targetSpeedScale = blindTargetSpeedScale_;
@@ -754,6 +770,8 @@ void MotionExperiment::FinishRecording(ScoreTabState& state) {
 void MotionExperiment::ReadPackets(MotionState& state, const core::PacketBatch& b, uint64_t hz, bool controlled) {
     auto& score = state.score;
     if (!hz) return;
+    if (activePreset_ && PlaysBlind() && ShowsBlindCrosshair() && (!b.active || b.quality != core::PerPacket))
+        blind_.NoteDeviceError();
     if (recording_ && (!controlled || !b.active || b.generation != recordGeneration_ || b.quality != core::PerPacket)) {
         recording_->meta.quality |= b.quality & ~core::PerPacket;
         if (b.generation != recordGeneration_) recording_->meta.quality |= core::FocusLost;
@@ -794,9 +812,25 @@ void MotionExperiment::ReadPackets(MotionState& state, const core::PacketBatch& 
                 core::IntegrateMovement(packetPose_,interval(*packetTick_,p.tick));
             if (targetLockEnabled_) packetPose_.yaw = lastLockedYawDeg_;
             const double sens = recording_ ? recording_->meta.sensitivity : score.sensitivity;
-            core::ApplyPacket(packetPose_,p,sens,core::kCs2DefaultMYaw,core::kCs2DefaultMYaw);
+            core::ApplyPacket(packetPose_,p,sens,core::kCs2DefaultMYaw,core::kCs2DefaultMPitch);
             if (targetLockEnabled_) packetPose_.yaw = lastLockedYawDeg_;
             packetTick_ = p.tick;
+            if (blind && blindPractice_ && PlaysBlindCoverPeek() && !blindFirstShot_ && (p.buttons & 1u) &&
+                blindPlayStartCut_ && p.tick >= *blindPlayStartCut_ && p.tick <= b.cut) {
+                // The batch belongs to the interval from the preceding cut to this one.
+                // Score on the play segment's QPC timeline, independent of when Advance runs.
+                const auto elapsed = toNs(p.tick - *blindPlayStartCut_);
+                const auto duration = core::ToTimeNs(BlindSegmentDuration());
+                if (elapsed <= duration) {
+                    const auto t = std::clamp(elapsed, core::TimeNs{0}, duration);
+                    const auto& plan = *blindPractice_;
+                    const auto scene = core::SamplePractice(plan, t);
+                    blindFirstShot_ = true;
+                    const auto onset = plan.firstSilhouette.value_or(plan.track.duration);
+                    blindFirstHit_ = t >= onset && t <= onset + core::kPeekFollowup &&
+                        core::EvaluateShot(scene, core::AimFromAngles(plan.eye, packetPose_.yaw, packetPose_.pitch)) == core::ShotResult::Hit;
+                }
+            }
         }
         if (recording_ && recording_->packets.size() < core::kMaxScoreRecords) {
             p.tick -= origin; p.seq = recording_->packets.size();
@@ -917,7 +951,7 @@ void MotionExperiment::SnapBlindHeadTrackCameraToTarget() {
     if (AllowsBlindHeadTrackInput()) AimBlindHeadTrackAtTarget(lastSceneTimeSec_);
 }
 
-void MotionExperiment::Advance(MotionState& state, double nowSec) {
+void MotionExperiment::Advance(MotionState& state, double nowSec, std::optional<int64_t> cut) {
     lastNormalTimeSec_ = nowSec;
     lockTarget_ = ClampTargetId(state.targetLock.target);
     targetSpeedScale_ = ClampTargetSpeed(state.targetLock.speedScale);
@@ -957,7 +991,7 @@ void MotionExperiment::Advance(MotionState& state, double nowSec) {
 
     lastSceneTimeSec_ = SceneTime(nowSec);
     if (activePreset_) {
-        AdvanceBlind(nowSec);
+        AdvanceBlind(nowSec, cut);
     } else {
         AdvanceScore(state.score, nowSec);
         AdvanceFlick(state, nowSec);
@@ -1025,7 +1059,72 @@ void MotionExperiment::AdvanceScoreMovement(double fromSec, double toSec) {
     MoveCamera(scoreCamera_, held, toSec - fromSec, 0.0);
 }
 
+bool MotionExperiment::BlindIsActiveTask() const {
+    return blindCameraMode_ == core::BlindCameraMode::CoverPeek || blindCameraMode_ == core::BlindCameraMode::ReactiveADAD;
+}
+
+void MotionExperiment::PrepareActiveSegment(unsigned segment) {
+    blindPractice_.reset();
+    const auto* t = blind_.GetCurrentTrial();
+    if (!BlindIsActiveTask() || !t) return;
+    // Two-sequence Latin assignment of family member to condition. Identical-condition controls
+    // still use different members. The cohort is assigned by the study enrollment list.
+    const auto member = t->assignment.kind == core::TrialKind::Comparison && segment < 2 ?
+        static_cast<unsigned>(segment == 0 ? t->vrrIsA : !t->vrrIsA) ^ blindCohort_ : segment;
+    const auto seed = core::ActiveSegmentSeed(t->pairSeed ^ lastBlindContentKey_, member);
+    const auto stratum = core::SplitMix64(t->pairSeed ^ lastBlindContentKey_);
+    const auto kind = blindCameraMode_ == core::BlindCameraMode::CoverPeek ? core::PathKind::CoverPeek : core::PathKind::ReactiveADAD;
+    const auto depth = core::kPracticeDepths[stratum % core::kPracticeDepths.size()];
+    const auto side = (stratum >> 63) ? 1 : -1;
+    // Distinct deterministic family members, matched by depth and side; no exact-event replay.
+    blindPractice_ = core::BuildPractice({kind, depth, side, false, false, 8}, seed);
+    blindPractice_->catchTrial = t->assignment.kind == core::TrialKind::NoTarget;
+}
+
+void MotionExperiment::StageBlindSegment(unsigned segment) {
+    const auto& t = *blind_.GetCurrentTrial();
+    const auto sync = segment == 0 ? t.modeA : segment == 1 ? t.modeB : t.modeX;
+    const bool test = t.isCatchTrial || segment == 0 ? t.vrrIsA : segment == 1 ? !t.vrrIsA : t.xMatchesA == t.vrrIsA;
+    stagedStimulus_ = StagedStimulus{sync, test, ++stagedSerial_, segment};
+    PrepareActiveSegment(segment);
+}
+
+std::optional<MotionExperiment::StagedStimulus> MotionExperiment::MaskedStimulus() const {
+    return activePreset_ && IsMask(blind_.GetPhase()) ? stagedStimulus_ : std::nullopt;
+}
+
+std::optional<core::SceneSample> MotionExperiment::BlindSceneSample() const {
+    if (!activePreset_ || !(PlaysBlind() || IsBlindCountdown())) return std::nullopt;
+    if (blindPractice_) {
+        auto sample = core::SamplePractice(*blindPractice_, core::ToTimeNs(stimulusTimeSec_));
+        if (IsBlindCountdown()) sample.practiceTarget.enabled = false;
+        return sample;
+    }
+    return std::nullopt;
+}
+
+uint64_t MotionExperiment::BlindHitchArmSeed() const {
+    const auto* t = blind_.GetCurrentTrial();
+    return t ? core::SplitMix64(blindHitchKey_ + static_cast<uint64_t>(t->trialIndex)) : 0;
+}
+
+uint64_t MotionExperiment::BlindHitchSeed() const {
+    auto seed = BlindHitchArmSeed();
+    if (BlindIsActiveTask() && stagedStimulus_) seed = core::ActiveSegmentSeed(seed, stagedStimulus_->segment);
+    return seed;
+}
+
+core::SessionLog MotionExperiment::LockedBlindLog() const {
+    if (!blind_.IsLocked()) return {};
+    const char* endpoint = blindCameraMode_ == core::BlindCameraMode::CoverPeek ? "first_shot_hit_within_1500ms" :
+        blindCameraMode_ == core::BlindCameraMode::HeadTrack || blindCameraMode_ == core::BlindCameraMode::ReactiveADAD ?
+        "on_head_pct" : lastBlindMeta_.protocol == core::BlindProtocol::ABX ? "x_match_accuracy" : "test_preference";
+    return {true, blind_.IsPractice(), "S-" + std::to_string(blindAnonymousId_), lastBlindMeta_, blind_.GetTrials(), endpoint};
+}
+
 double MotionExperiment::BlindSegmentDuration() const {
+    // Constant within task across family members and catch; no timing side channel.
+    if (BlindIsActiveTask()) return blindCameraMode_ == core::BlindCameraMode::CoverPeek ? 5.0 : 8.0;
     if (blindCameraMode_ == core::BlindCameraMode::SingleFlick) {
         return blindFlickParams_.preHoldSec + blindFlickParams_.durationSec + blindFlickParams_.postHoldSec;
     }
@@ -1033,12 +1132,25 @@ double MotionExperiment::BlindSegmentDuration() const {
 }
 
 void MotionExperiment::AimBlindHeadTrackAtTarget(double sceneTimeSec) {
+    if (blindPractice_) {
+        // Neutral pose in countdown, including no-target controls.
+        headTrackCamera_ = {};
+        headTrackOnHead_ = false;
+        return;
+    }
     const auto look = core::ComputeCameraLookAtTarget(0.0, 0.0, blindTarget_, sceneTimeSec);
     headTrackCamera_ = {look.yawDeg, look.pitchDeg, 0.0, 0.0};
     headTrackOnHead_ = SampleBlindHeadTrack(sceneTimeSec).onHead;
 }
 
 core::HeadTrackingSample MotionExperiment::SampleBlindHeadTrack(double sceneTimeSec) const {
+    if (blindPractice_) {
+        const auto scene = core::SamplePractice(*blindPractice_, core::ToTimeNs(stimulusTimeSec_));
+        const auto& target = scene.practiceTarget;
+        auto sample = core::EvaluateHeadTrackingSample(0, 0, headTrackCamera_.yawDeg, headTrackCamera_.pitchDeg, target.head, target.radius);
+        sample.onHead = sample.onHead && target.enabled && (!scene.wall || core::SampleExposure(*scene.wall, target, blindPractice_->eye).center);
+        return sample;
+    }
     static const auto plan = core::MakeLegacyScene();
     const auto scene = core::SampleScene(plan, core::ToTimeNs(sceneTimeSec));
     const auto& target = scene.moving[static_cast<size_t>(blindTarget_)];
@@ -1064,16 +1176,20 @@ double MotionExperiment::BlindHeadTrackRmsErrDeg() const {
     return headTrackTotalSec_ > 0.0 ? std::sqrt(headTrackSumSqErr_ / headTrackTotalSec_) : 0.0;
 }
 
-void MotionExperiment::AdvanceBlind(double nowSec) {
+void MotionExperiment::AdvanceBlind(double nowSec, std::optional<int64_t> cut) {
     const BlindPhase before = blind_.GetPhase();
-    if (before == BlindPhase::AwaitResponse) return;
+
     const double dt = nowSec - blindTickSec_;
     if (!std::isfinite(dt) || dt <= 0.0) return;
     blindTickSec_ = nowSec;
     // Start the next phase on the current frame; discarded overrun cannot skip a mask/countdown.
+    if (before == BlindPhase::AwaitResponse) { blind_.AdvancePhase(dt, BlindSegmentDuration()); return; }
     const double stepDt = std::min(dt, blind_.GetPhaseRemainingSec());
-    const bool headTrack = blindCameraMode_ == core::BlindCameraMode::HeadTrack;
+    const bool headTrack = blindCameraMode_ == core::BlindCameraMode::HeadTrack || blindCameraMode_ == core::BlindCameraMode::ReactiveADAD;
     if (IsPlay(before)) {
+        // Conservative unexplained wall-clock gap, separate from intentional 50 ms injection.
+        blind_.ObserveSegmentTiming(1000 * dt, 0);
+        if (dt > 0.100) blind_.NoteLateFrame();
         stimulusTimeSec_ += stepDt;
         if (headTrack) {
             const auto sample = SampleBlindHeadTrack(stimulusTimeSec_ * blindTargetSpeedScale_);
@@ -1094,18 +1210,30 @@ void MotionExperiment::AdvanceBlind(double nowSec) {
     blind_.AdvancePhase(stepDt, BlindSegmentDuration());
     const BlindPhase after = blind_.GetPhase();
     if (after != before) {
+        if (before == BlindPhase::Rest) blindRestEpoch_ = nowSec;
         if (headTrack && IsPlay(before)) {
             blind_.RecordSegmentTracking(before, headTrackScore_, BlindHeadTrackOnHeadPct(),
                                          BlindHeadTrackRmsErrDeg());
         }
+        if (before == BlindPhase::PlayA || before == BlindPhase::PlayB || before == BlindPhase::PlayX) {
+            if (blindCameraMode_ == core::BlindCameraMode::CoverPeek && blindPractice_) {
+                const bool caught = blindPractice_->catchTrial;
+                blind_.RecordSegmentMetric(before, (caught ? blindFirstShot_ : blindFirstHit_) ? 1.0 : 0.0);
+            }
+        }
         stimulusTimeSec_ = 0.0;
+        blindPlayStartCut_ = IsPlay(after) ? cut : std::nullopt;
+        if (after == BlindPhase::MaskA) StageBlindSegment(0);
+        if (after == BlindPhase::MaskB) StageBlindSegment(1);
+        if (after == BlindPhase::MaskX) StageBlindSegment(2);
         if (IsPlay(after)) {
+            blindFirstShot_ = blindFirstHit_ = false;
             ++stimulusEpoch_;
             ResetBlindHeadTrackSegment();
             if (headTrack) headTrackOnHead_ = SampleBlindHeadTrack(SceneTime(nowSec)).onHead;
         }
     }
-    if (headTrack && IsBlindCountdown()) {
+    if ((headTrack || BlindIsActiveTask()) && IsBlindCountdown()) {
         const double sceneTimeSec = SceneTime(nowSec);
         if (after != before) AimBlindHeadTrackAtTarget(sceneTimeSec);
         else headTrackOnHead_ = SampleBlindHeadTrack(sceneTimeSec).onHead;
@@ -1118,34 +1246,8 @@ void MotionExperiment::SyncBlindState(BlindTabState& state) const {
                                                                  : std::max(0, blind_.GetCurrentTrialIndex());
     if (!AwaitsVote()) ClearVote(state);
 
-    auto& hud = state.hud;
-    hud = {};
-    hud.active = ShowsBlindHud();
-    hud.isCountdown = IsBlindCountdown();
-    hud.isHeadTrack = ShowsBlindCrosshair();
-    if (hud.active) {
-        hud.segmentIndex = VisibleSegmentIndex(state.phase);
-        hud.remainingSec = blind_.GetPhaseRemainingSec();
-        hud.onHead = IsBlindHeadTrackOnHead();
-        if (hud.isHeadTrack && PlaysBlind()) {
-            hud.trackScore = headTrackScore_;
-            hud.trackOnHeadPct = BlindHeadTrackOnHeadPct();
-            hud.trackRmsErrDeg = BlindHeadTrackRmsErrDeg();
-        }
-    }
-    if (AwaitsVote()) {
-        const auto* trial = blind_.GetCurrentTrial();
-        if (trial && trial->hasTrackingA && trial->hasTrackingB) {
-            hud.lastTrialHasTracking = true;
-            hud.lastScoreA = trial->trackScoreA;
-            hud.lastScoreB = trial->trackScoreB;
-            hud.lastScoreX = trial->trackScoreX;
-            hud.lastOnHeadPctA = trial->trackOnHeadPctA;
-            hud.lastOnHeadPctB = trial->trackOnHeadPctB;
-            hud.lastOnHeadPctX = trial->trackOnHeadPctX;
-            hud.lastHasX = trial->hasTrackingX;
-        }
-    }
+    const auto publicView = BlindSubject();
+    state.hud = {ShowsBlindHud(), IsBlindCountdown(), publicView.crosshair, publicView.segment, publicView.remaining};
 }
 
 bool MotionExperiment::SuppressesConsole() const {
@@ -1162,7 +1264,7 @@ bool MotionExperiment::IsScorePlaying() const {
 }
 
 bool MotionExperiment::MasksScene() const {
-    return IsMask(blind_.GetPhase()) || AwaitsVote();
+    return IsMask(blind_.GetPhase()) || blind_.GetPhase() == BlindPhase::Rest || AwaitsVote();
 }
 
 bool MotionExperiment::PlaysBlind() const {
@@ -1174,11 +1276,15 @@ bool MotionExperiment::IsBlindCountdown() const {
 }
 
 bool MotionExperiment::ShowsBlindHud() const {
-    return activePreset_ && (IsBlindCountdown() || (PlaysBlind() && blindCameraMode_ == core::BlindCameraMode::HeadTrack));
+    return activePreset_ && (IsBlindCountdown() || blind_.GetPhase() == BlindPhase::Rest || (PlaysBlind() && ShowsBlindCrosshair()));
 }
 
 bool MotionExperiment::ShowsBlindCrosshair() const {
-    return activePreset_ && blindCameraMode_ == core::BlindCameraMode::HeadTrack && (IsBlindCountdown() || PlaysBlind());
+    return activePreset_ && (BlindIsActiveTask() || blindCameraMode_ == core::BlindCameraMode::HeadTrack) && (IsBlindCountdown() || PlaysBlind());
+}
+
+bool MotionExperiment::PlaysBlindCoverPeek() const {
+    return activePreset_ && blindCameraMode_ == core::BlindCameraMode::CoverPeek && PlaysBlind();
 }
 
 bool MotionExperiment::AllowsBlindHeadTrackInput() const {
@@ -1206,24 +1312,13 @@ core::FluctuationMode MotionExperiment::BlindFpsFluctuationMode() const {
 }
 
 std::optional<core::SyncMode> MotionExperiment::StimulusSync() const {
-    if (!PlaysBlind()) return std::nullopt;
-    const auto& trial = *blind_.GetCurrentTrial();
-    switch (blind_.GetPhase()) {
-    case BlindPhase::PlayA: return trial.modeA;
-    case BlindPhase::PlayB: return trial.modeB;
-    default: return trial.modeX;
-    }
+    if (!PlaysBlind() || !stagedStimulus_) return std::nullopt;
+    return stagedStimulus_->sync;
 }
 
 std::optional<bool> MotionExperiment::StimulusUsesTestCondition() const {
-    if (!PlaysBlind()) return std::nullopt;
-    const auto& trial = *blind_.GetCurrentTrial();
-    if (trial.isCatchTrial) return true;
-    switch (blind_.GetPhase()) {
-    case BlindPhase::PlayA: return trial.vrrIsA;
-    case BlindPhase::PlayB: return !trial.vrrIsA;
-    default: return trial.xMatchesA == trial.vrrIsA;
-    }
+    if (!PlaysBlind() || !stagedStimulus_) return std::nullopt;
+    return stagedStimulus_->test;
 }
 
 std::optional<double> MotionExperiment::StimulusTargetFps() const {
@@ -1238,7 +1333,7 @@ MotionCamera MotionExperiment::Camera(double normalTimeSec, std::optional<core::
     if (activePreset_) {
         MotionCamera camera;
         if (PlaysBlind() || IsBlindCountdown()) {
-            if (blindCameraMode_ == core::BlindCameraMode::HeadTrack) return headTrackCamera_;
+            if (BlindIsActiveTask() || blindCameraMode_ == core::BlindCameraMode::HeadTrack) return headTrackCamera_;
             if (blindCameraMode_ == core::BlindCameraMode::TargetLock) {
                 const auto lock = core::QueryLock(*blindLockPlan_, IsBlindCountdown() ? 0 : core::ToTimeNs(stimulusTimeSec_));
                 if (locked) *locked = core::LockedTarget{blindTarget_, lock.target};

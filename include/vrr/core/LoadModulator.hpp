@@ -3,6 +3,7 @@
 #include "vrr/core/Types.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace vrr::core {
@@ -36,6 +37,9 @@ struct HitchEvent {
     int firedBurstIndex = 0;
 };
 
+std::vector<HitchEvent> StudyHitchEvents(uint64_t armSeed, double segmentSeconds,
+                                         std::optional<uint64_t> onsetSeed = std::nullopt);
+
 struct LoadModulatorConfig {
     double baseFps = 300.0;
     double minFrametimeMs = 0.5;
@@ -51,6 +55,7 @@ public:
     void Configure(const LoadModulatorConfig& cfg);
     void SetAlphaPattern(std::vector<double> alphaPattern);
     void Reset();
+    void SetHitches(std::vector<HitchEvent>);
 
     double EvaluateBaseFps(double yawDeg, double pitchDeg, double timeSec) const;
     double NextTargetFrametimeMs(double yawDeg, double pitchDeg, double timeSec);

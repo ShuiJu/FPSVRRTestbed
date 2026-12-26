@@ -11,6 +11,7 @@
 namespace vrr::core {
 
 constexpr double kCs2DefaultMYaw = 0.022;              // deg/count
+constexpr double kCs2DefaultMPitch = 0.022;            // deg/count
 constexpr double kCmPerInch = 2.54;
 constexpr double kCs2StandardHfovDeg = 106.260205;     // 16:9 horizontal FOV
 
