@@ -58,6 +58,7 @@ void SceneTab(OsLttTabState& s, WaveformTabState& wave, ConsoleActions& actions,
         actions.exportCsv = exports.Button("导出 CSV");
         actions.exportJson = exports.Button("导出 JSON");
         ImGui::EndDisabled();
+        Notice("此处为 PresentMon 显示侧指标；保活计数及 Present 入口间隙属于应用侧，不能代替物理扫描。");
         Status(s.status);
     }
     EndCard();

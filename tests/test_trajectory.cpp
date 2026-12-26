@@ -72,7 +72,7 @@ VRR_TEST(trajectory, scene_geometry_and_visible_practice_hit) {
     VRR_CHECK(original.moving[0].hitMix == 0 && original.fixed[0].head.x == kStaticTargets[0].x);
     VRR_CHECK(original.moving[2].enabled && !original.moving[2].exposed);
     plan.practiceFeedback = true;
-    plan.includeFar = false;
+    plan.layout = SceneLayout::Experiment;
     const auto practice = SampleScene(plan, ToTimeNs(1), hits);
     VRR_CHECK(!practice.moving[2].enabled && !practice.fixed[2].enabled);
     VRR_CHECK_NEAR(practice.moving[0].hitMix, .625, 1e-12);

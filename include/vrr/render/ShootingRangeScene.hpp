@@ -31,7 +31,7 @@ public:
     ShootingRangeScene(const ShootingRangeScene&) = delete;
     ShootingRangeScene& operator=(const ShootingRangeScene&) = delete;
 
-    bool Initialize(Dx12Context& ctx, std::string* outError = nullptr);
+    bool Initialize(Dx12Context& ctx, std::string* outError = nullptr, uint32_t requestedSamples = 0);
     void Shutdown();
 
     uint32_t GetMsaaSampleCount() const { return msaaSampleCount_; }
@@ -49,11 +49,13 @@ public:
     double GetMeshHeadCenterY() const;
     std::string GetLastError() const { return lastError_; }
 
-    // Records the whole visible pass into ctx's current command list. The back buffer is
-    // transitioned PRESENT -> RENDER_TARGET, rendered via 4x MSAA, resolved into the back
-    // buffer, and left in RENDER_TARGET state for overlay composition and presentation.
+    // 1x draws directly, 2x/4x resolve; both leave the back buffer in RENDER_TARGET.
+    // Fixture overrides never change the independently reviewed production defaults.
+    enum class Fixture { None, ColorNone, ColorBack, IdNone, IdBack };
+    struct AgentPassHooks { std::function<void()> begin, end; };
     void Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample,
-                const std::function<void()>& beforeResolve = {});
+                const std::function<void()>& sceneRecorded = {}, Fixture fixture = Fixture::None,
+                const AgentPassHooks* agentPass = nullptr);
 
 private:
     struct Vertex {
@@ -65,7 +67,7 @@ private:
     static_assert(sizeof(Vertex) == 36);
     static_assert(offsetof(Vertex, pos) == 0 && offsetof(Vertex, normal) == 12 &&
                   offsetof(Vertex, uv) == 24 && offsetof(Vertex, mat) == 32);
-    struct MsaaResources;
+    struct SceneTargets;
     struct AgentMesh {
         Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer;
         Microsoft::WRL::ComPtr<ID3D12Resource> indexBuffer;
@@ -79,8 +81,9 @@ private:
     };
 
     bool CreateRootSignatureAndPso(Dx12Context& ctx, std::string* outError);
-    bool CreateMsaaTargets(Dx12Context& ctx, std::string* outError);
-    bool CreateGeometry(Dx12Context& ctx, std::string* outError);
+    bool CreateAgentPso(ID3D12Device* device, D3D12_GRAPHICS_PIPELINE_STATE_DESC desc,
+                        D3D12_CULL_MODE cull, ID3D12PipelineState** out, std::string* error);
+    bool CreateTargets(Dx12Context& ctx, std::string* outError);
     bool CreateAgents(Dx12Context& ctx, std::string* outError);
 
     void AddQuad(const float p0[3], const float p1[3], const float p2[3], const float p3[3],
@@ -90,14 +93,15 @@ private:
     void BuildCorridor();
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_, idWorldPso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> agentPso_[2], idAgentPso_[2];
     Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer_;
     D3D12_VERTEX_BUFFER_VIEW vbv_{};
     uint32_t vertexCount_ = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
     AgentMesh agents_[core::kTargetFactionCount];
 
-    MsaaResources* msaa_ = nullptr;
+    SceneTargets* targets_ = nullptr;
     uint32_t msaaSampleCount_ = 4;
     LightingPreset lightingPreset_ = LightingPreset::BrightNeutral;
     core::TargetFaction targetFaction_ = core::TargetFaction::CT;

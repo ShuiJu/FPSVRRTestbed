@@ -15,6 +15,7 @@ struct QueueEvidenceView {
     uint32_t maxLatencyReadback = 0;
     std::optional<uint32_t> appInterval;
     app::QueueEvidenceFixture fixture = app::QueueEvidenceFixture::None;
+    app::KeepAliveEvidence keepAlive;
 };
 struct DisplayEvidence {
     unsigned width = 0, height = 0;

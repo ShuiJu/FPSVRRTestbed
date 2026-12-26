@@ -183,3 +183,10 @@ float4 PSMain(VSOutput i) : SV_Target {
 float4 ReflectSceneLayout(float4 p : POSITION) : SV_Position {
     return mul(p, g_ViewProj) + g_CamTime + g_Params + g_LightDir + g_InstanceOffset + g_InstanceState;
 }
+
+// Hidden readback fixtures only. Same vertex/depth/raster path as the color pair.
+float4 PSFixtureId(VSOutput i) : SV_Target {
+    if (i.mat == 12) return float4(1, 0, 0, 1); // Far40m
+    if (i.mat == 11) return float4(1, 1, 1, 1); // near/mid agents
+    return float4(0, 0, 0, 1); // corridor still writes depth
+}

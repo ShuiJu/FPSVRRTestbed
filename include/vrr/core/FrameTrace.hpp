@@ -1,11 +1,12 @@
 #pragma once
 
-#include "vrr/core/Trajectory.hpp"
+#include "vrr/core/RepeatSchedule.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace vrr::core {
@@ -38,6 +39,17 @@ struct FrameTrace {
     bool loadTimestampReserved = false, waitedOnWaitable = false;
     int32_t hr = 0;
 };
+
+struct PresentTally {
+    uint64_t attempts = 0, successes = 0, failures = 0, occluded = 0;
+    void Record(int32_t hr);
+    PresentTally Since(const PresentTally& baseline) const;
+};
+struct PresentGapStats {
+    uint64_t samples = 0, overRefresh = 0;
+    double p99Ms = 0, maxMs = 0;
+};
+PresentGapStats SummarizePresentGaps(std::span<const FrameTrace> frames, uint64_t qpcHz, double refreshHz);
 
 // Single render thread, fixed capacity, oldest records overwritten and accounted for.
 class PresentTraceRing {

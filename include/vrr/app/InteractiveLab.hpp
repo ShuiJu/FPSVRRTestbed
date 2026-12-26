@@ -57,6 +57,7 @@ public:
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
     void Pace();
+    void SetKeepAlive(core::KeepAlive mode) { keepAlive_ = mode; }
     int64_t SampleInput(uint64_t& lastSeq);
     bool IsCancellationMask() const { return cancelMask_; }
     void PrepareFrame(double timeSec);
@@ -183,6 +184,7 @@ private:
     bool cancelMask_ = false;
     std::string lastScorePath_;
     core::FramePacer pacer_;
+    core::KeepAlive keepAlive_ = core::KeepAlive::Off;
     Waveform wave_;
     std::future<CaptureResult> captureResult_;
     std::jthread captureThread_;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "vrr/core/RepeatSchedule.hpp"
+
 #include <cstdint>
 #include <variant>
 
@@ -11,6 +13,10 @@ enum class Page { Home, Wave, Latency, Measurement, Score, Blind, Practice, Revi
 enum class Preset { Cadence300, ScoreCompare, Queue35, DarkSweep };
 // Read-only evidence fixture; never a request to change a live chain.
 enum class QueueEvidenceFixture { None, SimulatedDeep };
+struct KeepAliveEvidence {
+    core::KeepAlive mode = core::KeepAlive::Off;
+    uint64_t attempts = 0, successes = 0, failures = 0, skips = 0;
+};
 enum class FileMode { OpenScore, SaveScore, SelectSavePath, OpenWave };
 
 // The only projection used by the subject HUD. Remaining time is read from the

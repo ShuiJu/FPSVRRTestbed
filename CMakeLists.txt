@@ -20,6 +20,7 @@ add_library(vrr_core STATIC
     src/core/QuantileWarper.cpp
     src/core/LoadModulator.cpp
     src/core/FramePacer.cpp
+    src/core/RepeatSchedule.cpp
     src/core/InputScore.cpp
     src/core/InputTimeline.cpp
     src/core/ScoreV2.cpp
@@ -69,6 +70,8 @@ if(VRR_BUILD_TESTS)
         tests/test_quantile_warper.cpp
         tests/test_load_modulator.cpp
         tests/test_frame_pacer.cpp
+        tests/test_repeat_schedule.cpp
+        tests/test_scene_policy.cpp
         tests/test_input_score.cpp
         tests/test_input_timeline.cpp
         tests/test_score_v2.cpp
@@ -94,6 +97,8 @@ if(VRR_BUILD_TESTS)
         quantile_warper
         load_modulator
         frame_pacer
+        repeat_schedule
+        scene_policy
         input_score
         input_timeline
         score_v2
@@ -152,6 +157,7 @@ if(VRR_BUILD_APP AND WIN32)
 
     vrr_compile_shader(RangeScene.hlsl VSMain vs_5_0 RangeSceneVS.h g_RangeSceneVS)
     vrr_compile_shader(RangeScene.hlsl PSMain ps_5_0 RangeScenePS.h g_RangeScenePS)
+    vrr_compile_shader(RangeScene.hlsl PSFixtureId ps_5_0 RangeSceneIdPS.h g_RangeSceneIdPS)
     vrr_compile_shader(SyntheticLoadCS.hlsl CSMain cs_5_0 SyntheticLoadCS.h g_SyntheticLoadCS)
     vrr_compile_shader(OverlayQuad.hlsl VSMain vs_5_0 OverlayQuadVS.h g_OverlayQuadVS)
     vrr_compile_shader(OverlayQuad.hlsl PSMain ps_5_0 OverlayQuadPS.h g_OverlayQuadPS)
@@ -162,6 +168,7 @@ if(VRR_BUILD_APP AND WIN32)
         ${VRR_GENERATED_SHADER_DIR}/RangeSceneLayout.h
         ${VRR_GENERATED_SHADER_DIR}/RangeSceneVS.h
         ${VRR_GENERATED_SHADER_DIR}/RangeScenePS.h
+        ${VRR_GENERATED_SHADER_DIR}/RangeSceneIdPS.h
         ${VRR_GENERATED_SHADER_DIR}/SyntheticLoadCS.h
         ${VRR_GENERATED_SHADER_DIR}/OverlayQuadVS.h
         ${VRR_GENERATED_SHADER_DIR}/OverlayQuadPS.h

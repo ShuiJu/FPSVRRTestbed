@@ -5,6 +5,48 @@
 
 namespace vrr::core {
 
+void PresentTally::Record(int32_t hr) {
+    ++attempts;
+    if (hr == 0) ++successes;
+    else {
+        ++failures; // any non-S_OK result is not a successful presentation
+        if (hr == 0x087A0001) ++occluded; // DXGI_STATUS_OCCLUDED
+    }
+}
+
+PresentTally PresentTally::Since(const PresentTally& b) const {
+    return {attempts - b.attempts, successes - b.successes, failures - b.failures, occluded - b.occluded};
+}
+
+PresentGapStats SummarizePresentGaps(std::span<const FrameTrace> frames, uint64_t qpcHz, double refreshHz) {
+    PresentGapStats stats;
+    if (!qpcHz || !std::isfinite(refreshHz) || refreshHz <= 0) return stats;
+    std::vector<int64_t> gaps;
+    const FrameTrace* previous = nullptr;
+    for (const auto& f : frames) {
+        if (f.kind != FrameKind::Content && f.kind != FrameKind::Repeat) {
+            previous = nullptr; // never bridge mask, calibration, or readback
+            continue;
+        }
+        if (f.hr != 0) continue; // measure consecutive successful entries
+        if (previous && f.chainEpoch == previous->chainEpoch && f.epoch == previous->epoch &&
+            f.flags == previous->flags && f.interval == previous->interval && f.presentIn >= previous->presentIn) {
+            const auto dt = f.presentIn - previous->presentIn;
+            gaps.push_back(dt);
+            if (static_cast<double>(dt) * refreshHz > static_cast<double>(qpcHz)) ++stats.overRefresh;
+        }
+        previous = &f;
+    }
+    stats.samples = gaps.size();
+    if (!gaps.empty()) {
+        std::sort(gaps.begin(), gaps.end());
+        const double msPerTick = 1000.0 / static_cast<double>(qpcHz);
+        stats.p99Ms = static_cast<double>(gaps[(99 * gaps.size() + 99) / 100 - 1]) * msPerTick;
+        stats.maxMs = static_cast<double>(gaps.back()) * msPerTick;
+    }
+    return stats;
+}
+
 const char* FrameKindName(FrameKind kind) {
     switch (kind) {
     case FrameKind::Content: return "Content";

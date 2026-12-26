@@ -51,3 +51,22 @@ VRR_TEST(frame_trace, gpu_clock_alignment_requires_bracket) {
     VRR_CHECK(!AlignGpuTick(1501, 1000, 100, {1000, 500, true}, {1500, 552, true}).qpc);
     VRR_CHECK(!AlignGpuTick(1200, 1000, 100, {}, {1500, 552, true}).qpc);
 }
+
+VRR_TEST(frame_trace, successful_application_present_gaps_use_raw_clock) {
+    FrameTrace frames[] = {
+        {.kind = FrameKind::Content, .presentIn = 100},
+        {.kind = FrameKind::Repeat, .presentIn = 110},
+        {.kind = FrameKind::Repeat, .presentIn = 115, .hr = -1},
+        {.kind = FrameKind::Content, .presentIn = 121},
+        {.kind = FrameKind::Mask, .presentIn = 122},
+        {.kind = FrameKind::Content, .presentIn = 150},
+        {.kind = FrameKind::Content, .presentIn = 180, .chainEpoch = 2},
+    };
+    const auto gaps = SummarizePresentGaps(frames, 1000, 100);
+    VRR_CHECK(gaps.samples == 2 && gaps.overRefresh == 1);
+    VRR_CHECK(gaps.p99Ms == 11 && gaps.maxMs == 11);
+    PresentTally tally;
+    for (const auto& f : frames) tally.Record(f.hr);
+    tally.Record(0x087A0001);
+    VRR_CHECK(tally.attempts == 8 && tally.successes == 6 && tally.failures == 2 && tally.occluded == 1);
+}

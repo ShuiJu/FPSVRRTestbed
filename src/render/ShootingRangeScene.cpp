@@ -16,6 +16,7 @@
 #include "RangeSceneLayout.h"
 
 #include "RangeScenePS.h"
+#include "RangeSceneIdPS.h"
 #include "vrr/core/TargetTracking.hpp"
 #include "vrr/render/D3D12Helpers.hpp"
 #include "RangeSceneVS.h"
@@ -313,14 +314,11 @@ HRESULT PrepareAgentTexture(ID3D12Device* device, IWICBitmapSource* source, Text
 
 } // namespace
 
-struct ShootingRangeScene::MsaaResources {
+struct ShootingRangeScene::SceneTargets {
     ComPtr<ID3D12Resource> color;
     ComPtr<ID3D12Resource> depth;
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
     ComPtr<ID3D12DescriptorHeap> dsvHeap;
-    uint32_t sampleCount = 1;
-    uint32_t width = 0;
-    uint32_t height = 0;
 };
 
 ShootingRangeScene::ShootingRangeScene() = default;
@@ -390,6 +388,7 @@ bool ShootingRangeScene::CreateRootSignatureAndPso(Dx12Context& ctx, std::string
     pso.SampleMask = UINT_MAX;
     pso.RasterizerState = d3dutil::RasterizerDesc();
     pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso.RasterizerState.FrontCounterClockwise = FALSE;
     pso.DepthStencilState = d3dutil::DepthStencilDesc();
     pso.InputLayout = {layout, _countof(layout)};
     pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -404,40 +403,40 @@ bool ShootingRangeScene::CreateRootSignatureAndPso(Dx12Context& ctx, std::string
         if (outError) *outError = "CreateGraphicsPipelineState failed: " + HrToString(hr);
         return false;
     }
-    return true;
+    if (!CreateAgentPso(device, pso, D3D12_CULL_MODE_NONE, agentPso_[0].ReleaseAndGetAddressOf(), outError) ||
+        !CreateAgentPso(device, pso, D3D12_CULL_MODE_BACK, agentPso_[1].ReleaseAndGetAddressOf(), outError)) return false;
+
+    pso.PS = {g_RangeSceneIdPS, sizeof(g_RangeSceneIdPS)};
+    hr = device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&idWorldPso_));
+    if (FAILED(hr)) {
+        if (outError) *outError = "Create ID world PSO failed: " + HrToString(hr);
+        return false;
+    }
+    return CreateAgentPso(device, pso, D3D12_CULL_MODE_NONE, idAgentPso_[0].ReleaseAndGetAddressOf(), outError) &&
+           CreateAgentPso(device, pso, D3D12_CULL_MODE_BACK, idAgentPso_[1].ReleaseAndGetAddressOf(), outError);
 }
 
-bool ShootingRangeScene::CreateMsaaTargets(Dx12Context& ctx, std::string* outError) {
-    ID3D12Device* device = ctx.GetDevice();
-    const uint32_t w = ctx.GetWidth();
-    const uint32_t h = ctx.GetHeight();
+bool ShootingRangeScene::CreateAgentPso(ID3D12Device* device, D3D12_GRAPHICS_PIPELINE_STATE_DESC desc,
+                                        D3D12_CULL_MODE cull, ID3D12PipelineState** out, std::string* error) {
+    desc.RasterizerState.CullMode = cull;
+    desc.RasterizerState.FrontCounterClockwise = FALSE;
+    const auto hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(out));
+    if (FAILED(hr) && error) *error = "CreateAgentPso failed: " + HrToString(hr);
+    return SUCCEEDED(hr);
+}
 
-    uint32_t samples = 4;
-    for (uint32_t tryCount : {4u, 2u, 1u}) {
-        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q{};
-        q.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        q.SampleCount = tryCount;
-        q.Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
-        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) &&
-            q.NumQualityLevels > 0) {
-            samples = tryCount;
-            break;
-        }
-    }
-    msaaSampleCount_ = samples;
-
-    msaa_ = new MsaaResources();
-    msaa_->sampleCount = samples;
-    msaa_->width = w;
-    msaa_->height = h;
+bool ShootingRangeScene::CreateTargets(Dx12Context& ctx, std::string* outError) {
+    auto* device = ctx.GetDevice();
+    const auto samples = msaaSampleCount_;
+    targets_ = new SceneTargets();
 
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
 
     D3D12_RESOURCE_DESC cdesc{};
     cdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    cdesc.Width = w;
-    cdesc.Height = h;
+    cdesc.Width = ctx.GetWidth();
+    cdesc.Height = ctx.GetHeight();
     cdesc.DepthOrArraySize = 1;
     cdesc.MipLevels = 1;
     cdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -445,15 +444,28 @@ bool ShootingRangeScene::CreateMsaaTargets(Dx12Context& ctx, std::string* outErr
     cdesc.SampleDesc.Quality = 0;
     cdesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     cdesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    D3D12_CLEAR_VALUE ccv{};
-    ccv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    const float clearColor[4] = {0.5f * 0.60f, 0.5f * 0.60f, 0.5f * 0.60f, 1.0f};
-    std::memcpy(ccv.Color, clearColor, sizeof(clearColor));
-    HRESULT hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cdesc, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                                 &ccv, IID_PPV_ARGS(&msaa_->color));
-    if (FAILED(hr)) {
-        if (outError) *outError = "Create MSAA color failed: " + HrToString(hr);
-        return false;
+    HRESULT hr = S_OK;
+    if (samples > 1) {
+        D3D12_CLEAR_VALUE ccv{};
+        ccv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        const float clearColor[4] = {0.30f, 0.30f, 0.30f, 1.0f};
+        std::memcpy(ccv.Color, clearColor, sizeof(clearColor));
+        hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cdesc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                             &ccv, IID_PPV_ARGS(&targets_->color));
+        if (FAILED(hr)) {
+            if (outError) *outError = "Create MSAA color failed: " + HrToString(hr);
+            return false;
+        }
+        D3D12_DESCRIPTOR_HEAP_DESC rtvHd{};
+        rtvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtvHd.NumDescriptors = 1;
+        hr = device->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&targets_->rtvHeap));
+        if (FAILED(hr)) {
+            if (outError) *outError = "Create MSAA RTV heap failed: " + HrToString(hr);
+            return false;
+        }
+        device->CreateRenderTargetView(targets_->color.Get(), nullptr,
+                                       targets_->rtvHeap->GetCPUDescriptorHandleForHeapStart());
     }
 
     D3D12_RESOURCE_DESC ddesc = cdesc;
@@ -464,38 +476,24 @@ bool ShootingRangeScene::CreateMsaaTargets(Dx12Context& ctx, std::string* outErr
     dcv.DepthStencil.Depth = 1.0f;
     dcv.DepthStencil.Stencil = 0;
     hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ddesc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dcv,
-                                         IID_PPV_ARGS(&msaa_->depth));
+                                         IID_PPV_ARGS(&targets_->depth));
     if (FAILED(hr)) {
-        if (outError) *outError = "Create MSAA depth failed: " + HrToString(hr);
+        if (outError) *outError = "Create scene D32 depth failed: " + HrToString(hr);
         return false;
     }
-
-    D3D12_DESCRIPTOR_HEAP_DESC rtvHd{};
-    rtvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtvHd.NumDescriptors = 1;
-    hr = device->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&msaa_->rtvHeap));
-    if (FAILED(hr)) {
-        if (outError) *outError = "Create MSAA RTV heap failed: " + HrToString(hr);
-        return false;
-    }
-    D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
-    rtvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    rtvd.ViewDimension = samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
-    device->CreateRenderTargetView(msaa_->color.Get(), &rtvd,
-                                   msaa_->rtvHeap->GetCPUDescriptorHandleForHeapStart());
 
     D3D12_DESCRIPTOR_HEAP_DESC dsvHd{};
     dsvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
     dsvHd.NumDescriptors = 1;
-    hr = device->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&msaa_->dsvHeap));
+    hr = device->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&targets_->dsvHeap));
     if (FAILED(hr)) {
-        if (outError) *outError = "Create MSAA DSV heap failed: " + HrToString(hr);
+        if (outError) *outError = "Create scene DSV heap failed: " + HrToString(hr);
         return false;
     }
     D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
     dsvd.Format = DXGI_FORMAT_D32_FLOAT;
     dsvd.ViewDimension = samples > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
-    device->CreateDepthStencilView(msaa_->depth.Get(), &dsvd, msaa_->dsvHeap->GetCPUDescriptorHandleForHeapStart());
+    device->CreateDepthStencilView(targets_->depth.Get(), &dsvd, targets_->dsvHeap->GetCPUDescriptorHandleForHeapStart());
     return true;
 }
 
@@ -623,44 +621,6 @@ void ShootingRangeScene::BuildCorridor() {
     }
 }
 
-bool ShootingRangeScene::CreateGeometry(Dx12Context& ctx, std::string* outError) {
-    BuildCorridor();
-    vertexCount_ = static_cast<uint32_t>(vertices_.size());
-    const UINT64 bytes = static_cast<UINT64>(vertices_.size() * sizeof(Vertex));
-
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = bytes;
-    rd.Height = 1;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels = 1;
-    rd.Format = DXGI_FORMAT_UNKNOWN;
-    rd.SampleDesc.Count = 1;
-    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    HRESULT hr = ctx.GetDevice()->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                            nullptr, IID_PPV_ARGS(&vertexBuffer_));
-    if (FAILED(hr)) {
-        if (outError) *outError = "Create vertex buffer failed: " + HrToString(hr);
-        return false;
-    }
-    void* mapped = nullptr;
-    D3D12_RANGE empty{0, 0};
-    hr = vertexBuffer_->Map(0, &empty, &mapped);
-    if (FAILED(hr)) {
-        if (outError) *outError = "Map vertex buffer failed: " + HrToString(hr);
-        return false;
-    }
-    std::memcpy(mapped, vertices_.data(), static_cast<size_t>(bytes));
-    vertexBuffer_->Unmap(0, nullptr);
-
-    vbv_.BufferLocation = vertexBuffer_->GetGPUVirtualAddress();
-    vbv_.StrideInBytes = sizeof(Vertex);
-    vbv_.SizeInBytes = static_cast<UINT>(bytes);
-    return true;
-}
-
 bool ShootingRangeScene::CreateAgents(Dx12Context& ctx, std::string* outError) {
     auto* device = ctx.GetDevice();
     auto fail = [&](const char* step, HRESULT hr) {
@@ -680,6 +640,29 @@ bool ShootingRangeScene::CreateAgents(Dx12Context& ctx, std::string* outError) {
     if (FAILED(hr)) return fail("Create agent upload allocator", hr);
     hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list));
     if (FAILED(hr)) return fail("Create agent upload command list", hr);
+
+    BuildCorridor();
+    vertexCount_ = static_cast<uint32_t>(vertices_.size());
+    const auto corridorBytes = static_cast<UINT>(vertices_.size() * sizeof(Vertex));
+    hr = CreateBuffer(device, corridorBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, vertexBuffer_);
+    if (FAILED(hr)) return fail("Create corridor VB", hr);
+    ComPtr<ID3D12Resource> corridorStaging;
+    hr = CreateBuffer(device, corridorBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, corridorStaging);
+    if (FAILED(hr)) return fail("Create corridor VB staging", hr);
+    {
+        void* mapped = nullptr;
+        const D3D12_RANGE empty{0, 0};
+        hr = corridorStaging->Map(0, &empty, &mapped);
+        if (FAILED(hr)) return fail("Map corridor VB staging", hr);
+        std::memcpy(mapped, vertices_.data(), corridorBytes);
+        corridorStaging->Unmap(0, nullptr);
+        std::vector<Vertex>().swap(vertices_);
+    }
+    list->CopyBufferRegion(vertexBuffer_.Get(), 0, corridorStaging.Get(), 0, corridorBytes);
+    const auto corridorReady = d3dutil::Transition(vertexBuffer_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    list->ResourceBarrier(1, &corridorReady);
+    vbv_ = {vertexBuffer_->GetGPUVirtualAddress(), corridorBytes, sizeof(Vertex)};
 
     ComApartment apartment;
     ComPtr<IWICImagingFactory> factory;
@@ -772,24 +755,49 @@ bool ShootingRangeScene::HasLoadedAgentAssets() const {
     return initialized_ && std::ranges::all_of(agents_, [](const AgentMesh& mesh) { return mesh.assetLoaded; });
 }
 
-bool ShootingRangeScene::Initialize(Dx12Context& ctx, std::string* outError) {
+bool ShootingRangeScene::Initialize(Dx12Context& ctx, std::string* outError, uint32_t requestedSamples) {
     Shutdown();
     lastError_.clear();
-    if (!CreateRootSignatureAndPso(ctx, outError)) return false;
-    if (!CreateMsaaTargets(ctx, outError)) return false;
-    if (!CreateGeometry(ctx, outError)) return false;
+    const auto supported = [&](DXGI_FORMAT format, D3D12_FORMAT_SUPPORT1 required) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+        auto* device = ctx.GetDevice();
+        if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+            (support.Support1 & required) != required) return 0u;
+        uint32_t mask = 1;
+        constexpr auto msaaColor = D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET |
+                                   D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
+        if (format == DXGI_FORMAT_R8G8B8A8_UNORM && (support.Support1 & msaaColor) != msaaColor) return mask;
+        for (const uint32_t n : {2u, 4u}) {
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q{format, n, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
+            if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) &&
+                q.NumQualityLevels > 0) mask |= n;
+        }
+        return mask;
+    };
+    msaaSampleCount_ = core::SelectSampleCount(requestedSamples,
+        supported(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_FORMAT_SUPPORT1_RENDER_TARGET),
+        supported(DXGI_FORMAT_D32_FLOAT, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL));
+    if (!msaaSampleCount_) {
+        if (outError) *outError = (requestedSamples ? "--msaa " + std::to_string(requestedSamples) : "Automatic MSAA") +
+            " unsupported: both RGBA8 and D32 must support the sample count";
+        return false;
+    }
+    if (!CreateRootSignatureAndPso(ctx, outError) || !CreateTargets(ctx, outError)) return false;
     if (!CreateAgents(ctx, outError)) return false;
     initialized_ = true;
     return true;
 }
 
 void ShootingRangeScene::Shutdown() {
-    delete msaa_;
-    msaa_ = nullptr;
+    delete targets_;
+    targets_ = nullptr;
     vertexBuffer_.Reset();
     srvHeap_.Reset();
     for (auto& agent : agents_) agent = {};
     pso_.Reset();
+    idWorldPso_.Reset();
+    for (auto& pso : agentPso_) pso.Reset();
+    for (auto& pso : idAgentPso_) pso.Reset();
     rootSignature_.Reset();
     vertexCount_ = 0;
     initialized_ = false;
@@ -800,14 +808,17 @@ double ShootingRangeScene::GetMeshHeadCenterY() const {
 }
 
 void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample,
-                                const std::function<void()>& beforeResolve) {
-    if (!initialized_ || !msaa_) return;
+                                const std::function<void()>& sceneRecorded, Fixture fixture,
+                                const AgentPassHooks* agentPass) {
+    if (!initialized_ || !targets_) return;
     ID3D12GraphicsCommandList* cmd = ctx.GetCommandList();
     ID3D12Resource* backBuffer = ctx.GetCurrentBackBuffer();
     const uint32_t w = ctx.GetWidth();
     const uint32_t h = ctx.GetHeight();
 
-    const float clearCol[4] = {0.50f * 0.60f, 0.50f * 0.60f, 0.50f * 0.60f, 1.0f};
+    const bool idPass = fixture == Fixture::IdNone || fixture == Fixture::IdBack;
+    const float clear = idPass ? 0.0f : 0.30f;
+    const float clearCol[4] = {clear, clear, clear, 1.0f};
 
     SceneCB cb{};
     const vrr::core::Mat4 vp = vrr::core::BuildViewProj(cam.yawDeg, cam.pitchDeg, cam.moveOffsetX, cam.moveOffsetZ,
@@ -824,11 +835,16 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     cmd->RSSetViewports(1, &vpDx);
     cmd->RSSetScissorRects(1, &scRect);
 
-    // Begin rendering into the offscreen MSAA color + depth targets.
-    D3D12_CPU_DESCRIPTOR_HANDLE msaaRtv = msaa_->rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_CPU_DESCRIPTOR_HANDLE dsv = msaa_->dsvHeap->GetCPUDescriptorHandleForHeapStart();
-    cmd->OMSetRenderTargets(1, &msaaRtv, FALSE, &dsv);
-    cmd->ClearRenderTargetView(msaaRtv, clearCol, 0, nullptr);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+    if (msaaSampleCount_ == 1) {
+        const auto toRtv = d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT,
+                                               D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd->ResourceBarrier(1, &toRtv);
+        rtv = ctx.GetCurrentBackBufferRtv();
+    } else rtv = targets_->rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    const auto dsv = targets_->dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    cmd->ClearRenderTargetView(rtv, clearCol, 0, nullptr);
     cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
     cmd->SetGraphicsRootSignature(rootSignature_.Get());
@@ -836,21 +852,27 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     cmd->SetDescriptorHeaps(_countof(heaps), heaps);
     cmd->SetGraphicsRootDescriptorTable(1, srvHeap_->GetGPUDescriptorHandleForHeapStart());
     cmd->SetGraphicsRoot32BitConstants(0, kSceneRootConstants, &cb, 0);
-    cmd->SetPipelineState(pso_.Get());
+    cmd->SetPipelineState(idPass ? idWorldPso_.Get() : pso_.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->IASetVertexBuffers(0, 1, &vbv_);
     cmd->DrawInstanced(vertexCount_, 1, 0, 0);
 
+    if (agentPass) agentPass->begin();
     const int factionIndex = targetFaction_ == core::TargetFaction::T ? 1 : 0;
     const auto& mesh = agents_[factionIndex];
+    // CT loses silhouette coverage; T exceeds the color tolerance. Keep NONE independently.
+    constexpr bool reviewedBack[core::kTargetFactionCount] = {false, false};
+    const bool back = fixture == Fixture::ColorBack || fixture == Fixture::IdBack ||
+        (fixture == Fixture::None && mesh.assetLoaded && reviewedBack[factionIndex]);
+    cmd->SetPipelineState(idPass ? idAgentPso_[back].Get() : agentPso_[back].Get());
     cmd->IASetVertexBuffers(0, 1, &mesh.vbv);
     cmd->IASetIndexBuffer(&mesh.ibv);
     cb.params.y = static_cast<float>(factionIndex);
     cb.params.z = mesh.textured ? 1.0f : 0.0f;
-    cb.params.w = kAgentMaterials[factionIndex];
     const auto drawAgent = [&](const core::TargetState& target) {
         if (!target.enabled) return;
         const auto& head = target.head;
+        cb.params.w = idPass ? (head.z > 30.0 ? 12.0f : 11.0f) : kAgentMaterials[factionIndex];
         cb.instanceOffset = {static_cast<float>(head.x), 0.0f, static_cast<float>(head.z),
                              static_cast<float>(target.scale)};
         cb.instanceState = {static_cast<float>(target.hitMix), 0, 0, 0};
@@ -859,21 +881,23 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     };
     for (const auto& target : sample.fixed) drawAgent(target);
     for (const auto& target : sample.moving) drawAgent(target);
+    if (agentPass) agentPass->end();
 
-    if (beforeResolve) beforeResolve();
+    if (sceneRecorded) sceneRecorded();
+    if (msaaSampleCount_ == 1) return;
     // Resolve MSAA into the back buffer.
     D3D12_RESOURCE_BARRIER barriers[3];
     uint32_t nb = 0;
     // msaa color RENDER_TARGET -> RESOLVE_SOURCE
-    barriers[nb++] = d3dutil::Transition(msaa_->color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+    barriers[nb++] = d3dutil::Transition(targets_->color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                          D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
     // back buffer PRESENT -> RESOLVE_DEST
     barriers[nb++] = d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT,
                                          D3D12_RESOURCE_STATE_RESOLVE_DEST);
     cmd->ResourceBarrier(nb, barriers);
-    cmd->ResolveSubresource(backBuffer, 0, msaa_->color.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    cmd->ResolveSubresource(backBuffer, 0, targets_->color.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
 
-    barriers[0] = d3dutil::Transition(msaa_->color.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+    barriers[0] = d3dutil::Transition(targets_->color.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
                                       D3D12_RESOURCE_STATE_RENDER_TARGET);
     barriers[1] = d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_RESOLVE_DEST,
                                       D3D12_RESOURCE_STATE_RENDER_TARGET);

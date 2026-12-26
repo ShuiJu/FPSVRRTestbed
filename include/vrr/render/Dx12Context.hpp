@@ -19,6 +19,7 @@
 #include "vrr/core/Types.hpp"
 #include "vrr/core/QueuePolicy.hpp"
 #include "vrr/core/FrameTrace.hpp"
+#include "vrr/core/FramePacer.hpp"
 
 namespace vrr::render {
 
@@ -80,7 +81,15 @@ public:
     void Shutdown();
 
     FrameResult ExecutePresentTransaction(core::FrameKind kind, const FrameWork& work);
-    bool PresentCachedFrame();
+    static constexpr core::TimeNs kRepeatTargetGapMarginNs = 50'000;
+    core::TimeNs GetRepeatTargetGapTicks(core::KeepAlive mode) const;
+    void PaceRepeats(core::FramePacer& pacer, double intervalMs, core::KeepAlive mode);
+    core::RepeatResult TryPresentCached(core::TimeNs deadline);
+    const auto& GetRepeatOutcomes() const { return repeatOutcomes_; }
+    const core::PresentTally& GetPresentTally(core::FrameKind kind) const {
+        return presentTallies_[static_cast<size_t>(kind)];
+    }
+    uint64_t GetRepeatWaitAttempts() const { return repeatWaitAttempts_; }
     void BeginComputeFrame();
     void SubmitComputeFrame();
     void ClearBackBufferBlack();
@@ -116,17 +125,19 @@ public:
     bool IsTearingSupported() const { return tearingSupported_; }
 
     void SetSyncMode(vrr::core::SyncMode mode) {
-        if (syncMode_ != mode) hasCachedBackBuffer_ = false;
+        if (syncMode_ != mode) {
+            hasCachedBackBuffer_ = false;
+            lastContentPresent_ = lastContentCut_ = 0;
+            repeatGuard_.Reset();
+        }
         syncMode_ = mode;
     }
     vrr::core::SyncMode GetSyncMode() const { return syncMode_; }
     uint64_t GetPresentCallCount() const { return presentCallCount_; }
     HRESULT GetLastPresentHr() const { return lastPresentHr_; }
 
-    ID3D12Resource* GetMotionVectorBuffer() const { return motionVectorBuffer_.Get(); }
-    ID3D12Resource* GetResolvedDepthBuffer() const { return resolvedDepthBuffer_.Get(); }
     bool HasCachedBackBuffer() const { return hasCachedBackBuffer_; }
-    uint64_t GetKeepAlivePresentCount() const { return keepAlivePresentCount_; }
+    uint64_t GetKeepAlivePresentCount() const { return GetPresentTally(core::FrameKind::Repeat).successes; }
 
 private:
     bool CreateSwapChain(const Dx12InitOptions& options, std::string* outError);
@@ -178,13 +189,17 @@ private:
     HANDLE fenceEvent_ = nullptr;
     HANDLE frameLatencyWaitable_ = nullptr;
 
-    // Reserved for future Reflex 2 Frame Warp extension (created but not written yet).
-    Microsoft::WRL::ComPtr<ID3D12Resource> motionVectorBuffer_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> resolvedDepthBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> cachedBackBuffer_;
     bool hasCachedBackBuffer_ = false;
     bool frameClearedBlack_ = false;
-    uint64_t keepAlivePresentCount_ = 0;
+    uint64_t cachedChainEpoch_ = 0, repeatWaitAttempts_ = 0;
+    int64_t lastContentPresent_ = 0, lastContentCut_ = 0;
+    core::RepeatGuard repeatGuard_;
+    // Timing proposal only, scoped to the synchronous pacer callback. No wait token is stored.
+    std::optional<core::RepeatWindow> pendingRepeat_;
+    std::array<uint64_t, static_cast<size_t>(core::RepeatResult::Count)> repeatOutcomes_{};
+    std::array<core::PresentTally, static_cast<size_t>(core::FrameKind::Readback) + 1> presentTallies_{};
+    void CountRepeat(core::RepeatResult result, uint64_t n = 1);
 
     uint64_t presentCallCount_ = 0;
     HRESULT lastPresentHr_ = S_OK;

@@ -46,9 +46,13 @@ inline constexpr std::array<WallFace, 5> kCorridorOccluders{{
     {-2.5f, -.05f, 0, 3, 14.98f, 2}, {.05f, 2.5f, 0, 3, 14.98f, 2},
 }};
 struct HitEvent { TimeNs time; MovingTargetId id; bool moving; bool visible; };
+enum class SceneLayout : uint8_t { Experiment, LegacyLayout };
+struct VisibilityMask {
+    std::array<bool, 3> fixed{}, moving{};
+};
 struct ScenePlan {
     std::array<CompiledTrack, 3> fixed, moving;
-    bool includeFar = true; // six-target legacy visual layout
+    SceneLayout layout = SceneLayout::Experiment;
     bool practiceFeedback = false;
     double eyeX = 0, eyeZ = 0;
     double meshHeadCenterY = kCameraEyeY;
@@ -59,7 +63,16 @@ struct LockedTarget { MovingTargetId id; TargetState state; };
 struct SceneSample {
     std::array<TargetState, 3> fixed, moving;
 };
-ScenePlan MakeLegacyScene();
+VisibilityMask VisibleTargets(const ScenePlan&);
+ScenePlan MakeRangeScene(SceneLayout = SceneLayout::Experiment);
+inline ScenePlan MakeLegacyScene() { return MakeRangeScene(SceneLayout::LegacyLayout); }
+
+// 0 = automatic selection, no silent fallback for a nonzero request.
+constexpr uint32_t SelectSampleCount(uint32_t requested, uint32_t rgba8, uint32_t d32) {
+    for (const uint32_t n : {4u, 2u, 1u})
+        if ((!requested || requested == n) && (rgba8 & n) && (d32 & n)) return n;
+    return 0;
+}
 SceneSample SampleScene(const ScenePlan&, TimeNs elapsed, std::span<const HitEvent> hits = {},
                         const LockedTarget* locked = nullptr);
 

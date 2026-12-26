@@ -100,8 +100,21 @@ TargetPoint3D EvaluateMovingTargetCenter(MovingTargetId id, double animTimeSec) 
     return EvaluateSpec(LegacySine(id), {}, Seconds(ToTimeNs(animTimeSec))).head;
 }
 
-ScenePlan MakeLegacyScene() {
+VisibilityMask VisibleTargets(const ScenePlan& plan) {
+    const auto visible = [&](const CompiledTrack& track) {
+        return plan.layout == SceneLayout::LegacyLayout || track.spec.id != MovingTargetId::Far40m;
+    };
+    VisibilityMask mask;
+    for (size_t i = 0; i < mask.fixed.size(); ++i) {
+        mask.fixed[i] = visible(plan.fixed[i]);
+        mask.moving[i] = visible(plan.moving[i]);
+    }
+    return mask;
+}
+
+ScenePlan MakeRangeScene(SceneLayout layout) {
     ScenePlan plan;
+    plan.layout = layout;
     for (size_t i = 0; i < plan.fixed.size(); ++i) {
         const auto& d = kStaticTargets[i];
         plan.fixed[i] = Compile({1, PathKind::Static, d.id, 0, 0, 1, d.x, d.y, d.z}, {}, 0);
@@ -112,10 +125,11 @@ ScenePlan MakeLegacyScene() {
 
 SceneSample SampleScene(const ScenePlan& plan, TimeNs elapsed, std::span<const HitEvent> hits, const LockedTarget* locked) {
     SceneSample scene;
-    const auto evaluate = [&](const CompiledTrack& track, bool moving) {
+    const auto mask = VisibleTargets(plan);
+    const auto evaluate = [&](const CompiledTrack& track, bool moving, bool enabled) {
         auto state = moving && locked && locked->id == track.spec.id ? locked->state : Evaluate(track, elapsed);
         state.hitMix = 0;
-        state.enabled = plan.includeFar || track.spec.id != MovingTargetId::Far40m;
+        state.enabled = enabled;
         state.exposed = state.enabled;
         state.scale = state.head.y / plan.meshHeadCenterY;
         if (state.exposed && state.head.z != plan.eyeZ) {
@@ -140,8 +154,8 @@ SceneSample SampleScene(const ScenePlan& plan, TimeNs elapsed, std::span<const H
         return state;
     };
     for (size_t i = 0; i < scene.fixed.size(); ++i) {
-        scene.fixed[i] = evaluate(plan.fixed[i], false);
-        scene.moving[i] = evaluate(plan.moving[i], true);
+        scene.fixed[i] = evaluate(plan.fixed[i], false, mask.fixed[i]);
+        scene.moving[i] = evaluate(plan.moving[i], true, mask.moving[i]);
     }
     return scene;
 }

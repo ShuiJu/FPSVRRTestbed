@@ -163,3 +163,44 @@ VRR_TEST(frame_pacer, keep_alive_shares_phase_with_wait_frame) {
     VRR_CHECK(elapsed > 0.0 && elapsed < 200.0);
     VRR_CHECK(total >= 25.0 && total < 300.0);
 }
+
+VRR_TEST(frame_pacer, off_bypasses_repeat_callback_and_skip_observer) {
+    FramePacer pacer;
+    int calls = 0;
+    pacer.WaitFrameWithRepeats(1.0, 0, {.mode = KeepAlive::Off},
+        [&](const RepeatWindow&) { ++calls; return RepeatResult::Presented; },
+        [&](RepeatResult, uint64_t) { ++calls; });
+    VRR_CHECK(calls == 0);
+}
+
+VRR_TEST(frame_pacer, busy_and_timeout_do_not_refresh_stall_anchor) {
+    FramePacer pacer;
+    pacer.SetMode(PacingMode::RelativeInterval);
+    const auto hz = FramePacer::QueryFrequency();
+    const auto origin = FramePacer::QueryCounter();
+    int calls = 0;
+    uint64_t stalls = 0;
+    bool progressUnchanged = true;
+    pacer.WaitFrameWithRepeats(100.0, origin,
+        {.mode = KeepAlive::Budgeted, .lastContent = origin, .targetGap = hz / 400, .longStall = hz / 25},
+        [&](const RepeatWindow& window) {
+            progressUnchanged &= window.lastProgress == origin;
+            return ++calls % 2 ? RepeatResult::Busy : RepeatResult::WaitTimeout;
+        },
+        [&](RepeatResult reason, uint64_t n) {
+            if (reason == RepeatResult::LongStall) stalls += n;
+        });
+    VRR_CHECK(calls >= 2 && progressUnchanged);
+    VRR_CHECK(stalls == 1);
+}
+
+VRR_TEST(frame_pacer, no_cache_stops_further_repeat_callbacks) {
+    FramePacer pacer;
+    pacer.SetMode(PacingMode::RelativeInterval);
+    const auto origin = FramePacer::QueryCounter();
+    int calls = 0;
+    pacer.WaitFrameWithRepeats(35.0, origin,
+        {.mode = KeepAlive::Budgeted, .lastContent = origin, .targetGap = FramePacer::QueryFrequency() / 400},
+        [&](const RepeatWindow&) { ++calls; return RepeatResult::NoCache; }, {});
+    VRR_CHECK(calls == 1);
+}

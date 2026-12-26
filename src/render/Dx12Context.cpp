@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdio>
 #include <vector>
+#include <utility>
 
 using Microsoft::WRL::ComPtr;
 
@@ -266,13 +267,21 @@ bool Dx12Context::CreateChain(const core::QueuePolicy& policy, LUID adapterLuid,
         error = "failed to re-acquire selected AdapterLuid";
         return false;
     }
-    ComPtr<IDXGIOutput> boundOutput;
-    DXGI_OUTPUT_DESC outputDesc{};
-    if (!adapterInfo_.outputName.empty() &&
-        (FAILED(adapter_->EnumOutputs(0, &boundOutput)) || FAILED(boundOutput->GetDesc(&outputDesc)) ||
-         Utf8(outputDesc.DeviceName) != adapterInfo_.outputName)) {
-        error = "output no longer matches adapter probe";
-        return false;
+    if (!adapterInfo_.outputName.empty()) {
+        bool found = false;
+        for (UINT i = 0;; ++i) {
+            ComPtr<IDXGIOutput> output;
+            if (FAILED(adapter_->EnumOutputs(i, &output))) break;
+            DXGI_OUTPUT_DESC desc{};
+            if (SUCCEEDED(output->GetDesc(&desc)) && Utf8(desc.DeviceName) == adapterInfo_.outputName) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            error = "output no longer matches adapter probe";
+            return false;
+        }
     }
 
     if (options.enableDebugLayer) {
@@ -350,54 +359,31 @@ bool Dx12Context::CreateChain(const core::QueuePolicy& policy, LUID adapterLuid,
         return false;
     }
 
-    // Match the swap-chain resource exactly so CopyResource can be used in both directions.
-    D3D12_HEAP_PROPERTIES cacheHeap{};
-    cacheHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC cacheDesc{};
-    cacheDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    cacheDesc.Width = width_;
-    cacheDesc.Height = height_;
-    cacheDesc.DepthOrArraySize = 1;
-    cacheDesc.MipLevels = 1;
-    cacheDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    cacheDesc.SampleDesc.Count = 1;
-    cacheDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    cacheDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    hr = device_->CreateCommittedResource(&cacheHeap, D3D12_HEAP_FLAG_NONE, &cacheDesc,
-                                           D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
-                                           IID_PPV_ARGS(&cachedBackBuffer_));
-    if (FAILED(hr)) {
-        if (outError) *outError = "CreateCommittedResource(cached frame) failed: " + HrToString(hr);
-        Shutdown();
-        return false;
+    // Allocate before any timed frame, only on chains that can use the repeat path.
+    if (policy_.repeats && tearingSupported_) {
+        // Match the swap-chain resource exactly so CopyResource can be used in both directions.
+        D3D12_HEAP_PROPERTIES cacheHeap{};
+        cacheHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC cacheDesc{};
+        cacheDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        cacheDesc.Width = width_;
+        cacheDesc.Height = height_;
+        cacheDesc.DepthOrArraySize = 1;
+        cacheDesc.MipLevels = 1;
+        cacheDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        cacheDesc.SampleDesc.Count = 1;
+        cacheDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        cacheDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        hr = device_->CreateCommittedResource(&cacheHeap, D3D12_HEAP_FLAG_NONE, &cacheDesc,
+                                               D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                               IID_PPV_ARGS(&cachedBackBuffer_));
+        if (FAILED(hr)) {
+            if (outError) *outError = "CreateCommittedResource(cached frame) failed: " + HrToString(hr);
+            Shutdown();
+            return false;
+        }
     }
     hasCachedBackBuffer_ = false;
-
-    // Reserved Frame Warp resources (created but not yet written).
-    auto createTex = [&](DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out) {
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = width_;
-        rd.Height = height_;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = fmt;
-        rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        rd.Flags = flags;
-        D3D12_CLEAR_VALUE cv{};
-        cv.Format = fmt;
-        const D3D12_CLEAR_VALUE* cvPtr = nullptr;
-        if (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
-            cvPtr = &cv;
-        }
-        return device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                cvPtr, IID_PPV_ARGS(&out));
-    };
-    createTex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, motionVectorBuffer_);
-    createTex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, resolvedDepthBuffer_);
 
     frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
     presentCallCount_ = 0;
@@ -438,12 +424,15 @@ void Dx12Context::Shutdown() {
     for (auto& bb : backBuffers_) bb.Reset();
     for (auto& ca : commandAllocators_) ca.Reset();
     commandList_.Reset();
-    motionVectorBuffer_.Reset();
-    resolvedDepthBuffer_.Reset();
     cachedBackBuffer_.Reset();
     hasCachedBackBuffer_ = false;
     frameClearedBlack_ = false;
-    keepAlivePresentCount_ = 0;
+    lastContentPresent_ = lastContentCut_ = 0;
+    cachedChainEpoch_ = repeatWaitAttempts_ = 0;
+    repeatGuard_.Reset();
+    pendingRepeat_.reset();
+    repeatOutcomes_.fill(0);
+    presentTallies_.fill({});
     latencyReadback_ = 0;
     rtvHeap_.Reset();
     swapChain_.Reset();
@@ -555,11 +544,11 @@ void Dx12Context::SubmitCommands(core::FrameTrace* trace) {
 
 void Dx12Context::SubmitFrame(FrameOutput output, core::FrameTrace* trace, const FrameWork* work) {
     if (!initialized_ || !frameBegun_ || frameListClosed_) return;
-    const bool cacheFrame = policy_.repeats && tearingSupported_ && output == FrameOutput::Present &&
-        syncMode_ == vrr::core::SyncMode::Fixed_VSyncOff_Tearing &&
+    const bool cacheFrame = trace && trace->kind == core::FrameKind::Content && output == FrameOutput::Present &&
+        syncMode_ == core::SyncMode::Fixed_VSyncOff_Tearing &&
         !frameClearedBlack_ && cachedBackBuffer_;
     if (cacheFrame) {
-        if (trace && work && work->cacheTimestamp) work->cacheTimestamp(*trace, true);
+        if (work && work->cacheTimestamp) work->cacheTimestamp(*trace, true);
         auto* backBuffer = GetCurrentBackBuffer();
         const D3D12_RESOURCE_BARRIER toCopy[] = {
             d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -576,7 +565,7 @@ void Dx12Context::SubmitFrame(FrameOutput output, core::FrameTrace* trace, const
                                 D3D12_RESOURCE_STATE_COPY_SOURCE),
         };
         commandList_->ResourceBarrier(2, afterCopy);
-        if (trace && work && work->cacheTimestamp) work->cacheTimestamp(*trace, false);
+        if (work && work->cacheTimestamp) work->cacheTimestamp(*trace, false);
     } else if (output == FrameOutput::Present) {
         const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                  D3D12_RESOURCE_STATE_PRESENT);
@@ -631,6 +620,7 @@ HRESULT Dx12Context::CallPresent(core::FrameTrace& trace) {
     lastPresentHr_ = swapChain_->Present(syncInterval, presentFlags);
     trace.presentOut = QpcNow();
     trace.hr = lastPresentHr_;
+    presentTallies_[static_cast<size_t>(trace.kind)].Record(trace.hr);
     return lastPresentHr_;
 }
 
@@ -645,9 +635,108 @@ void Dx12Context::RecordCachedCopy() {
     commandList_->ResourceBarrier(1, &toPresent);
 }
 
-bool Dx12Context::PresentCachedFrame() {
-    const auto result = ExecutePresentTransaction(core::FrameKind::Repeat, {});
-    return result.attempted && result.hr == S_OK;
+void Dx12Context::CountRepeat(core::RepeatResult result, uint64_t n) {
+    repeatOutcomes_[static_cast<size_t>(result)] += n;
+    if (result >= core::RepeatResult::Off) repeatSkipped_ += n;
+}
+
+core::TimeNs Dx12Context::GetRepeatTargetGapTicks(core::KeepAlive mode) const {
+    const double reported = adapterInfo_.refreshHz;
+    const double hz = mode == core::KeepAlive::Legacy5x && !(reported > 1.0) ? 60.0 : reported;
+    return core::TargetGapTicks(qpcFreq_, hz, kRepeatTargetGapMarginNs);
+}
+
+void Dx12Context::PaceRepeats(core::FramePacer& pacer, double intervalMs, core::KeepAlive mode) {
+    const double reported = adapterInfo_.refreshHz;
+    const double hz = mode == core::KeepAlive::Legacy5x && !(reported > 1.0) ? 60.0 : reported;
+    const auto ticksPerMs = static_cast<double>(qpcFreq_) / 1000.0;
+    const auto sinceCut = lastContentPresent_ - lastContentCut_;
+    const auto gap = GetRepeatTargetGapTicks(mode);
+    const auto stall = static_cast<core::TimeNs>(std::max({10.0 * ticksPerMs, 2.0 * intervalMs * ticksPerMs,
+                                                        3.0 * static_cast<double>(gap)}));
+    const core::RepeatBudget budget{.mode = mode, .lastContent = lastContentPresent_,
+        .targetGap = gap, .legacyInterval = static_cast<core::TimeNs>(
+            core::ComputeTearingKeepAliveIntervalMs(hz) * ticksPerMs),
+        .submitOffset = std::max<core::TimeNs>(0, sinceCut), .longStall = stall};
+    pacer.WaitFrameWithRepeats(intervalMs, lastContentCut_, budget, [this](const core::RepeatWindow& window) {
+        pendingRepeat_ = window;
+        return TryPresentCached(window.cut);
+    }, [this](core::RepeatResult why, uint64_t n) { CountRepeat(why, n); });
+}
+
+core::RepeatResult Dx12Context::TryPresentCached(core::TimeNs deadline) {
+    using core::RepeatResult;
+    const auto conclude = [&](RepeatResult result) { CountRepeat(result); return result; };
+    const auto timing = std::exchange(pendingRepeat_, std::nullopt);
+    if (!initialized_ || poisoned_ || inTransaction_ || frameBegun_)
+        Require(E_UNEXPECTED, "Repeat Present transaction unavailable");
+    const auto start = QpcNow();
+    const auto guard = repeatGuard_.Ticks(qpcFreq_);
+    if (!timing || timing->cut != deadline) return conclude(RepeatResult::NotDue);
+    auto window = *timing;
+    window.guard = guard;
+    if (const auto why = core::CheckRepeatWindow(window, start)) return conclude(*why);
+    if (const auto why = core::CheckRepeatCache(policy_.repeats && policy_.gate == core::Gate::EarlyWait,
+        tearingSupported_ && syncMode_ == core::SyncMode::Fixed_VSyncOff_Tearing,
+        frameClearedBlack_, hasCachedBackBuffer_ && cachedChainEpoch_ == chainEpoch_ && cachedContentId_ == contentId_))
+        return conclude(*why);
+    const auto slot = swapChain_->GetCurrentBackBufferIndex();
+    if (slot >= bufferCount_) Require(E_UNEXPECTED, "repeat slot index invalid");
+    const auto completed = GetCompletedFence();
+    if (const auto why = core::CheckRepeatSlot(completed, fenceValues_[slot])) return conclude(*why);
+    const auto ready = QpcNow();
+    if (const auto why = core::CheckRepeatWindow(window, ready)) return conclude(*why);
+
+    core::FrameTrace t{};
+    t.chainEpoch = chainEpoch_;
+    t.epoch = epoch_;
+    t.epochQpc = epochQpc_;
+    t.kind = core::FrameKind::Repeat;
+    t.contentId = cachedContentId_;
+    t.backbufferIndex = slot;
+    t.wake = start;
+    t.fenceReady = ready;
+    // No callable is given the consumed token; no rejection branch after WAIT_OBJECT_0.
+    inTransaction_ = true;
+    ++repeatWaitAttempts_;
+    const DWORD wait = WaitForSingleObjectEx(frameLatencyWaitable_, 0, FALSE);
+    if (wait != WAIT_OBJECT_0) {
+        inTransaction_ = false;
+        if (wait == WAIT_TIMEOUT) return conclude(RepeatResult::WaitTimeout);
+        poisoned_ = true;
+        admissionFailure_ = "repeat_waitable_failed";
+        return conclude(RepeatResult::WaitFailed);
+    }
+    ++waitableAdmissions_;
+    t.slotReady = QpcNow();
+    t.waitedOnWaitable = true;
+    t.waitableTicks = t.slotReady - ready;
+    frameIndex_ = slot;
+    try {
+        t.submitStart = QpcNow();
+        ResetFrameCommands();
+        RecordCachedCopy();
+        SubmitCommands(&t);
+        t.submitEnd = QpcNow();
+        for (size_t i = 0; i < contentInFlight_.size(); ++i)
+            if (contentInFlight_[i] && fenceValues_[i] > completed) ++t.inflightContent;
+        const HRESULT hr = CallPresent(t);
+        t.fence = FinishFrame(false); // protect submitted work even when Present fails
+        trace_.Push(t);
+        inTransaction_ = false;
+        repeatGuard_.Observe(QpcNow() - start);
+        if (FAILED(hr) || hr == DXGI_STATUS_OCCLUDED) poisoned_ = true;
+        return conclude(hr == S_OK ? RepeatResult::Presented : hr == DXGI_STATUS_OCCLUDED ?
+            RepeatResult::Occluded : RepeatResult::PresentFailed);
+    } catch (...) {
+        if (frameBegun_ && frameListClosed_) {
+            try { t.fence = FinishFrame(false); } catch (...) {}
+        }
+        if (t.presentId) trace_.Push(t);
+        poisoned_ = true;
+        inTransaction_ = false;
+        throw;
+    }
 }
 
 namespace {
@@ -664,13 +753,8 @@ core::WaitResult WaitForAdmission(HANDLE handle, uint32_t timeout, bool alertabl
 FrameResult Dx12Context::ExecutePresentTransaction(core::FrameKind kind, const FrameWork& work) {
     using core::FrameKind;
     using core::WaitResult;
-    const bool repeat = kind == FrameKind::Repeat;
-    if (!initialized_ || poisoned_ || inTransaction_ || frameBegun_)
+    if (!initialized_ || poisoned_ || inTransaction_ || frameBegun_ || kind == FrameKind::Repeat)
         Require(E_UNEXPECTED, "Present transaction unavailable");
-    const auto skipRepeat = [&]() -> FrameResult { ++repeatSkipped_; return {}; };
-    if (repeat && (!policy_.repeats || policy_.gate == core::Gate::NoExplicitWait || !tearingSupported_ ||
-                   !hasCachedBackBuffer_ || syncMode_ != core::SyncMode::Fixed_VSyncOff_Tearing))
-        return skipRepeat();
 
     FrameResult result;
     auto& t = result.trace;
@@ -686,27 +770,6 @@ FrameResult Dx12Context::ExecutePresentTransaction(core::FrameKind kind, const F
             frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
             t.backbufferIndex = frameIndex_;
         };
-        if (repeat) {
-            selectSlot();
-            if (GetCompletedFence() < fenceValues_[frameIndex_]) {
-                inTransaction_ = false;
-                return skipRepeat();
-            }
-            t.fenceReady = QpcNow();
-            const auto admitted = WaitForAdmission(frameLatencyWaitable_, 0, false);
-            if (admitted == WaitResult::Timeout) {
-                inTransaction_ = false;
-                return skipRepeat();
-            }
-            if (admitted != WaitResult::Ready) {
-                admissionFailure_ = "repeat_waitable_failed";
-                Require(E_FAIL, admissionFailure_);
-            }
-            ++waitableAdmissions_;
-            t.slotReady = QpcNow();
-            t.waitedOnWaitable = true;
-            t.waitableTicks = t.slotReady - t.fenceReady;
-        } else {
             core::RunAdmissionOrder(policy_.gate, [&](bool waitable) {
                 selectSlot();
                 const auto fenceStart = QpcNow();
@@ -735,25 +798,22 @@ FrameResult Dx12Context::ExecutePresentTransaction(core::FrameKind kind, const F
                 t.submitStart = QpcNow();
                 if (work.submitStart) work.submitStart();
             });
-        }
         ResetFrameCommands();
-        t.contentId = repeat ? cachedContentId_ : ++contentId_;
-        if (repeat) {
-            RecordCachedCopy();
-            SubmitCommands(&t);
-        } else {
-            if (work.record) work.record(t);
-            else ClearBackBufferBlack();
-            const auto output = kind == FrameKind::Readback ? FrameOutput::Readback : FrameOutput::Present;
-            SubmitFrame(output, &t, &work);
-            if (hasCachedBackBuffer_ && output == FrameOutput::Present) cachedContentId_ = t.contentId;
-            t.submitEnd = QpcNow();
-            if (work.submitted) work.submitted();
-            if (output == FrameOutput::Readback) {
-                WaitForGpuIdle();
-                if (work.readback) work.readback();
-                PrepareReadbackForPresent();
-            }
+        t.contentId = ++contentId_;
+        if (work.record) work.record(t);
+        else ClearBackBufferBlack();
+        const auto output = kind == FrameKind::Readback ? FrameOutput::Readback : FrameOutput::Present;
+        SubmitFrame(output, &t, &work);
+        if (hasCachedBackBuffer_ && output == FrameOutput::Present && t.kind == FrameKind::Content) {
+            cachedContentId_ = t.contentId;
+            cachedChainEpoch_ = chainEpoch_;
+        } else hasCachedBackBuffer_ = false;
+        t.submitEnd = QpcNow();
+        if (work.submitted) work.submitted();
+        if (output == FrameOutput::Readback) {
+            WaitForGpuIdle();
+            if (work.readback) work.readback();
+            PrepareReadbackForPresent();
         }
         const auto completed = GetCompletedFence();
         for (size_t i = 0; i < contentInFlight_.size(); ++i)
@@ -766,7 +826,13 @@ FrameResult Dx12Context::ExecutePresentTransaction(core::FrameKind kind, const F
         // Even a failed Present must fence the work that has already been submitted.
         t.fence = FinishFrame(t.kind == FrameKind::Content);
         trace_.Push(t);
-        if (repeat && result.hr == S_OK) ++keepAlivePresentCount_;
+        if (t.kind == FrameKind::Content && result.hr == S_OK) {
+            lastContentPresent_ = t.presentIn;
+            lastContentCut_ = t.cut;
+        } else {
+            hasCachedBackBuffer_ = false;
+            lastContentPresent_ = lastContentCut_ = 0;
+        }
         if (FAILED(result.hr) || result.hr == DXGI_STATUS_OCCLUDED) poisoned_ = true;
         inTransaction_ = false;
         return result;

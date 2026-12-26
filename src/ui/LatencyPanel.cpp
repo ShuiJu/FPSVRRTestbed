@@ -29,6 +29,11 @@ void LatencyTab(LatencyTabState& s, float scale) {
                            name.data(), gate.data(), q.policy.maxLatency, q.maxLatencyReadback);
         if (q.appInterval) ImGui::Text("最近真实调用 appInterval = %u · PM 未关联", *q.appInterval);
         else Notice("尚无 Present 实参 · PM 未关联");
+        const auto& keep = q.keepAlive;
+        ImGui::TextWrapped("保活 %s · 尝试 %llu / 成功 %llu / 失败 %llu / 跳过 %llu（应用侧）",
+                           core::KeepAliveName(keep.mode), static_cast<unsigned long long>(keep.attempts),
+                           static_cast<unsigned long long>(keep.successes),
+                           static_cast<unsigned long long>(keep.failures), static_cast<unsigned long long>(keep.skips));
         if (q.fixture == app::QueueEvidenceFixture::SimulatedDeep) {
             Notice("模拟示例（并非实测，不改变当前链）", kWarning);
             ImGui::TextWrapped("deep3 / NoExplicitWait · 请求/回读 3/3 · appInterval=1 / PM=0（模拟差异）");

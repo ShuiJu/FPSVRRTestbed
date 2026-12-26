@@ -1118,6 +1118,8 @@ void InteractiveLab::ExportReview() {
 void InteractiveLab::PrepareFrame(double timeSec) {
     cancelMask_ = false;
     if (const auto* last = ctx_.GetPresentTrace().Latest()) state_.latency.queue.appInterval = last->interval;
+    const auto& repeat = ctx_.GetPresentTally(core::FrameKind::Repeat);
+    state_.latency.queue.keepAlive = {keepAlive_, repeat.attempts, repeat.successes, repeat.failures, ctx_.GetRepeatSkipped()};
     requestFlash_ = false;
     RecordFrameInterval();
     if (!interactive_) {
@@ -1263,16 +1265,11 @@ void InteractiveLab::Pace() {
         return;
     }
     if (nextIntervalMs_ <= 0.0 || (interactive_ && !window_.KeyMessages().empty())) return;
-    if (interactive_ && ctx_.GetQueuePolicy().repeats && !load_.IsEnabled() &&
+    if (interactive_ && keepAlive_ != core::KeepAlive::Off && !load_.IsEnabled() &&
         backend_.GetMode() == latency::LowLatencyMode::Off &&
         session_.activity != Activity::Formal && GetForegroundWindow() == window_.GetHwnd() &&
-        ctx_.GetSyncMode() == SyncMode::Fixed_VSyncOff_Tearing && !IsBlack() && ctx_.HasCachedBackBuffer()) {
-        const double reportedHz = ctx_.GetAdapterInfo().refreshHz;
-        const double refreshHz = std::isfinite(reportedHz) && reportedHz > 1.0 ? reportedHz : 60.0;
-        const double keepAliveMs = core::ComputeTearingKeepAliveIntervalMs(refreshHz);
-        const double maxGuardMs = std::max(0.5, (1000.0 / refreshHz) * 1.15);
-        pacer_.WaitFrameWithKeepAlive(nextIntervalMs_, keepAliveMs, maxGuardMs,
-                                     [this] { return ctx_.PresentCachedFrame(); });
+        ctx_.GetSyncMode() == SyncMode::Fixed_VSyncOff_Tearing && !IsBlack() && !IsCancellationMask()) {
+        ctx_.PaceRepeats(pacer_, nextIntervalMs_, keepAlive_);
     } else {
         pacer_.WaitFrame(nextIntervalMs_);
     }

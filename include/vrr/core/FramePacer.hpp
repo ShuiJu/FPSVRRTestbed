@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vrr/core/Types.hpp"
+#include "vrr/core/RepeatSchedule.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -33,6 +34,11 @@ public:
     double WaitFrameWithKeepAlive(double targetIntervalMs, double keepAliveIntervalMs, double maxGuardMs,
                                  const std::function<bool()>& callback);
 
+    using RepeatCallback = std::function<RepeatResult(const RepeatWindow&)>;
+    using SkipCallback = std::function<void(RepeatResult, uint64_t)>;
+    double WaitFrameWithRepeats(double intervalMs, TimeNs lastRealCut, RepeatBudget budget,
+                                const RepeatCallback& repeat, const SkipCallback& skip);
+
     static double QueryTimeMs();
     static int64_t QueryCounter();
     static int64_t QueryFrequency();
@@ -40,6 +46,10 @@ public:
 private:
     double WaitFrameImpl(double targetIntervalMs, double keepAliveIntervalMs, double maxGuardMs,
                          const std::function<bool()>& callback);
+
+    int64_t BeginWait(double intervalMs, int64_t now, int64_t firstAnchor = 0);
+    void WaitUntil(int64_t deadline);
+    double EndWait(int64_t now);
 
     void* timerHandle_ = nullptr; // HANDLE
     PacingMode mode_ = PacingMode::PhaseLocked;
