@@ -103,6 +103,7 @@ struct BlindTabState {
 struct DisplayProjectionState {
     double cs2FovDeg = core::kCs2DefaultFovDeg;
     core::AspectRatioPreset aspect = core::AspectRatioPreset::Ratio16_9;
+    core::TargetFaction targetFaction = core::TargetFaction::CT;
     int viewportWidth = 1920;
     int viewportHeight = 1080;
 };

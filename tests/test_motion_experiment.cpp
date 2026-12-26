@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
 
 namespace {
@@ -496,6 +497,17 @@ VRR_TEST(motion_experiment, flick_lifecycle_input_exclusion_and_loop) {
     pose(0.0, 0.0);
 }
 
+VRR_TEST(motion_experiment, target_faction_descriptions_and_invalid_ids) {
+    const auto& ct = GetTargetFactionDesc(TargetFaction::CT);
+    const auto& t = GetTargetFactionDesc(TargetFaction::T);
+    VRR_CHECK(ct.id == TargetFaction::CT && std::string_view(ct.cliName) == "ct");
+    VRR_CHECK(t.id == TargetFaction::T && std::string_view(t.cliName) == "t");
+    VRR_CHECK(std::string_view(ct.shortLabel) == "CT (SAS)");
+    VRR_CHECK(std::string_view(t.shortLabel) == "T (Phoenix)");
+    VRR_CHECK(GetTargetFactionDesc(static_cast<TargetFaction>(-1)).id == TargetFaction::CT);
+    VRR_CHECK(GetTargetFactionDesc(static_cast<TargetFaction>(kTargetFactionCount)).id == TargetFaction::CT);
+}
+
 VRR_TEST(motion_experiment, blind_single_flick_replays_same_timeline_and_snapshots_settings) {
     MotionExperiment experiment(540.0);
     ConsoleState state;
@@ -508,6 +520,7 @@ VRR_TEST(motion_experiment, blind_single_flick_replays_same_timeline_and_snapsho
     state.flick.loop = true;
     state.projection.cs2FovDeg = 110.0;
     state.projection.aspect = AspectRatioPreset::Ratio5_4;
+    state.projection.targetFaction = TargetFaction::T;
     experiment.Apply(state, {.triggerFlick = true}, 0.0);
     experiment.Apply(state, {.startBlind = true}, 0.25);
     VRR_CHECK(experiment.GetFlickPhase() == FlickPhase::Idle);
@@ -515,13 +528,14 @@ VRR_TEST(motion_experiment, blind_single_flick_replays_same_timeline_and_snapsho
 
     // Live options are not the settings used for any of the three segments or the export.
     state.flick = {};
-    state.projection = {};
+    state.projection = {.targetFaction = TargetFaction::CT};
     state.blind.cameraMode = BlindCameraMode::TargetLock;
     const auto& meta = experiment.LastBlindMeta();
     VRR_CHECK(meta.cameraMode == BlindCameraMode::SingleFlick && !meta.useTargetLock);
     VRR_CHECK(meta.flickTargetLabel == GetStaticTargetDesc(MovingTargetId::Mid15m).label);
     VRR_CHECK(meta.flickDurationSec == 0.75 && meta.flickAccelWeight == 4.0 && meta.flickDecelWeight == 2.0);
     VRR_CHECK(meta.cs2FovDeg == 110.0 && meta.aspectRatio == "5:4");
+    VRR_CHECK(meta.targetFaction == "t" && experiment.BlindTargetFaction() == TargetFaction::T);
     VRR_CHECK(meta.stimulusDurationSec == 2.25);
 
     const BlindPhase play[] = {BlindPhase::PlayA, BlindPhase::PlayB, BlindPhase::PlayX};
@@ -536,6 +550,7 @@ VRR_TEST(motion_experiment, blind_single_flick_replays_same_timeline_and_snapsho
     for (int i = 0; i < 3; ++i) {
         advance(2.5, play[i]);
         VRR_CHECK(experiment.SceneTime(now) == 0.0 && experiment.SuppressesConsole());
+        VRR_CHECK(meta.targetFaction == "t" && experiment.BlindTargetFaction() == TargetFaction::T);
         VRR_CHECK(experiment.Camera().yawDeg == 0.0 && experiment.Camera().pitchDeg == 0.0);
         advance(0.375, play[i]);
         VRR_CHECK(experiment.Camera().yawDeg == 0.0 && experiment.Camera().pitchDeg == 0.0);

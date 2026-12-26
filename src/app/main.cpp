@@ -57,6 +57,7 @@ struct Options {
     double flickDecelWeight = 1.0;
     SyncMode syncMode = SyncMode::VRR_VSyncOn;
     LightingPreset lighting = LightingPreset::BrightNeutral;
+    vrr::core::TargetFaction targetFaction = vrr::core::TargetFaction::CT;
     LowLatencyMode latencyMode = LowLatencyMode::Off;
     int width = 0;
     int height = 0;
@@ -68,6 +69,15 @@ vrr::core::AspectRatioPreset ParseAspectRatio(std::wstring_view value) {
         if (std::equal(value.begin(), value.end(), name.begin(), name.end())) return desc.id;
     }
     std::fprintf(stderr, "--aspect expects 16:9, 16:10, 3:2, 4:3, or 5:4 (got %ls)\n", value.data());
+    std::exit(2);
+}
+
+vrr::core::TargetFaction ParseTargetFaction(std::wstring_view value) {
+    for (const auto& desc : vrr::core::kTargetFactions) {
+        const std::string_view name(desc.cliName);
+        if (std::equal(value.begin(), value.end(), name.begin(), name.end())) return desc.id;
+    }
+    std::fprintf(stderr, "--target-faction expects ct or t (got %ls)\n", value.data());
     std::exit(2);
 }
 
@@ -130,6 +140,8 @@ Options ParseArgs(int argc, wchar_t** argv) {
             }
         } else if (arg == L"--target-speed") {
             o.targetSpeed = std::clamp(number(false), 0.25, 4.0);
+        } else if (arg == L"--target-faction") {
+            o.targetFaction = ParseTargetFaction(needValue());
         } else if (arg == L"--fov") {
             o.cs2FovDeg = std::clamp(number(false), vrr::core::kCs2MinFovDeg, vrr::core::kCs2MaxFovDeg);
         } else if (arg == L"--aspect") {
@@ -398,6 +410,7 @@ bool RunSelfTest(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, S
     json["adapter"]["physical"] = adapterOk;
     json["tearingSupported"] = ctx.IsTearingSupported();
     json["msaaSampleCount"] = scene.GetMsaaSampleCount();
+    json["agentAssetsLoaded"] = scene.HasLoadedAgentAssets();
     json["gpuCalibration"] = {{"calibrated", calibOk}, {"converged", rep.converged}, {"interceptMs", rep.interceptMs},
                               {"slopeMsPerIter", rep.slopeMsPerIter}, {"trimScale", rep.trimScale},
                               {"iterationsAt4Ms", rep.iterationsAt4Ms}, {"measuredAt4Ms", rep.measuredAt4Ms},
@@ -446,6 +459,8 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         {"m5_flick_landed.png", LightingPreset::BrightNeutral, {.landedFlickTarget = nearTarget, .crosshairOnly = true}},
         {"m5_aspect_4_3.png", LightingPreset::BrightNeutral,
          {.aspect = vrr::core::AspectRatioPreset::Ratio4_3, .crosshairOnly = true}},
+        {"m5_target_t_phoenix.png", LightingPreset::BrightNeutral,
+         {.targetFaction = vrr::core::TargetFaction::T, .crosshairOnly = true}},
     };
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {
@@ -640,6 +655,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     scene.SetLightingPreset(opt.lighting);
     scene.SetProjection(opt.cs2FovDeg, opt.aspectPreset);
+    scene.SetTargetFaction(opt.targetFaction);
 
     OslttFlashOverlay overlay;
     if (!overlay.Initialize(ctx, &error)) {
@@ -673,6 +689,7 @@ int wmain(int argc, wchar_t** argv) {
             load.SetEnabled(false);
             if (!window.ShouldQuit()) {
                 lab.ConfigureInitialProjection(opt.cs2FovDeg, opt.aspectPreset);
+                lab.ConfigureInitialTargetFaction(opt.targetFaction);
                 lab.ConfigureInitialTargetLock(opt.lockTarget, opt.targetSpeed);
                 if (opt.flickTarget) {
                     lab.ConfigureInitialFlick(opt.flickTarget, opt.flickDurationSec, opt.flickAccelWeight,
@@ -688,6 +705,7 @@ int wmain(int argc, wchar_t** argv) {
     if (opt.runSeconds > 0.0 && !window.ShouldQuit()) {
         scene.SetLightingPreset(opt.lighting);
         scene.SetProjection(opt.cs2FovDeg, opt.aspectPreset);
+        scene.SetTargetFaction(opt.targetFaction);
         if (!RunTimed(ctx, window, frames, load, *backend, opt, log, captureSummary)) passed = false;
     }
 

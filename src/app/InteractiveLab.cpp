@@ -105,6 +105,7 @@ bool InteractiveLab::Initialize(std::string* outError) {
     state_.osltt.viewportHeight = static_cast<int>(ctx_.GetHeight());
     state_.projection.cs2FovDeg = scene_.GetCs2FovDeg();
     state_.projection.aspect = scene_.GetAspectRatioPreset();
+    state_.projection.targetFaction = scene_.GetTargetFaction();
     state_.projection.viewportWidth = static_cast<int>(ctx_.GetWidth());
     state_.projection.viewportHeight = static_cast<int>(ctx_.GetHeight());
     state_.latency.sync = ctx_.GetSyncMode();
@@ -135,6 +136,11 @@ void InteractiveLab::ConfigureInitialProjection(double cs2FovDeg, core::AspectRa
     state_.projection.cs2FovDeg = fov;
     state_.projection.aspect = aspect;
     scene_.SetProjection(fov, aspect);
+}
+
+void InteractiveLab::ConfigureInitialTargetFaction(core::TargetFaction faction) {
+    state_.projection.targetFaction = faction;
+    scene_.SetTargetFaction(faction);
 }
 
 void InteractiveLab::ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale) {
@@ -171,6 +177,7 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     motion_.SetDeterministicSceneTime(true);
 
     ConfigureInitialProjection(setup.cs2FovDeg, setup.aspect);
+    ConfigureInitialTargetFaction(setup.targetFaction);
     screenshotCrosshairOnly_ = setup.crosshairOnly;
     state_.uiCameraMode = setup.uiCameraMode.value_or(ui::UiCameraMode::FreeAim);
     state_.score.freeAim = state_.uiCameraMode == ui::UiCameraMode::FreeAim;
@@ -520,6 +527,7 @@ void InteractiveLab::Pace() {
 
 void InteractiveLab::UpdateStimulus(double timeSec) {
     const auto* preset = motion_.ActivePreset();
+    scene_.SetTargetFaction(preset ? motion_.BlindTargetFaction() : state_.projection.targetFaction);
     if (preset) {
         scene_.SetProjection(motion_.LastBlindMeta().cs2FovDeg, motion_.BlindAspectPreset());
     } else {

@@ -42,6 +42,7 @@ public:
     }
     FlickPhase GetFlickPhase() const { return flickPhase_; }
     core::AspectRatioPreset BlindAspectPreset() const { return blindAspectPreset_; }
+    core::TargetFaction BlindTargetFaction() const { return blindTargetFaction_; }
 
 private:
     void ApplyScore(ui::ScoreTabState& state, const ui::ConsoleActions& actions, double nowSec);
@@ -98,6 +99,7 @@ private:
     core::BlindCameraMode blindCameraMode_ = core::BlindCameraMode::ScoreSweep;
     core::FlickDemoParams blindFlickParams_;
     core::AspectRatioPreset blindAspectPreset_ = core::AspectRatioPreset::Ratio16_9;
+    core::TargetFaction blindTargetFaction_ = core::TargetFaction::CT;
     core::BlindSessionExportMeta lastBlindMeta_;
     FlickPhase flickPhase_ = FlickPhase::Idle;
     double flickStartSec_ = 0.0;

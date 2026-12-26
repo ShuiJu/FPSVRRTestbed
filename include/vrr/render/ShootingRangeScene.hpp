@@ -33,6 +33,9 @@ public:
     uint32_t GetMsaaSampleCount() const { return msaaSampleCount_; }
     LightingPreset GetLightingPreset() const { return lightingPreset_; }
     void SetLightingPreset(LightingPreset p) { lightingPreset_ = p; }
+    void SetTargetFaction(core::TargetFaction faction) { targetFaction_ = faction; }
+    core::TargetFaction GetTargetFaction() const { return targetFaction_; }
+    bool HasLoadedAgentAssets() const;
     void SetProjection(double cs2FovDeg, core::AspectRatioPreset aspect) {
         cs2FovDeg_ = core::Clamp(cs2FovDeg, core::kCs2MinFovDeg, core::kCs2MaxFovDeg);
         aspectPreset_ = aspect;
@@ -55,17 +58,27 @@ private:
         float anim[4];
     };
     struct MsaaResources;
+    struct AgentMesh {
+        Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer;
+        Microsoft::WRL::ComPtr<ID3D12Resource> indexBuffer;
+        Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+        D3D12_VERTEX_BUFFER_VIEW vbv{};
+        D3D12_INDEX_BUFFER_VIEW ibv{};
+        uint32_t indexCount = 0;
+        float headCenterY = 0.0f;
+        bool textured = false;
+        bool assetLoaded = false;
+    };
 
     bool CreateRootSignatureAndPso(Dx12Context& ctx, std::string* outError);
     bool CreateMsaaTargets(Dx12Context& ctx, std::string* outError);
     bool CreateGeometry(Dx12Context& ctx, std::string* outError);
+    bool CreateAgents(Dx12Context& ctx, std::string* outError);
 
     void AddQuad(const float p0[3], const float p1[3], const float p2[3], const float p3[3],
-                 const float n[3], float mat, float animX = 0.0f, float animSpeed = 0.0f,
-                 float animPhase = 0.0f);
+                 const float n[3], float mat);
     void AddBox(const float lo[3], const float hi[3], float mat, bool skipBack = true);
-    void AddTargetQuad(float cx, float cy, float cz, float w, float h, float animX, float animSpeed,
-                       float animPhase);
+    static void AddAgentVertex(Vertex& vertex, const float pos[3], const float normal[3], const float uv[2], float mat);
     void BuildCorridor();
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
@@ -73,10 +86,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer_;
     D3D12_VERTEX_BUFFER_VIEW vbv_{};
     uint32_t vertexCount_ = 0;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
+    AgentMesh agents_[core::kTargetFactionCount];
 
     MsaaResources* msaa_ = nullptr;
     uint32_t msaaSampleCount_ = 4;
     LightingPreset lightingPreset_ = LightingPreset::BrightNeutral;
+    core::TargetFaction targetFaction_ = core::TargetFaction::CT;
     double cs2FovDeg_ = core::kCs2DefaultFovDeg;
     core::AspectRatioPreset aspectPreset_ = core::AspectRatioPreset::Ratio16_9;
     std::vector<Vertex> vertices_;

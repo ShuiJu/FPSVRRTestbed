@@ -418,16 +418,18 @@ VRR_TEST(blind_controller, single_flick_export_round_trips_metadata) {
     meta.cs2FovDeg = 110.5;
     meta.aspectRatio = "4:3,\"拉伸\"\n备注";
 
-    const auto checkExport = [&](bool finite) {
-        const auto rows = ReadCsv(FormatBlindSessionCsv(trials, summary, meta));
+    const auto checkExport = [&](bool finite, const std::vector<TrialSpec>& exportTrials) {
+        const auto rows = ReadCsv(FormatBlindSessionCsv(exportTrials, summary, meta));
         VRR_CHECK(rows.size() == 2);
         if (rows.size() != 2) return;
         VRR_CHECK(rows[0].size() == rows[1].size());
         if (rows[0].size() != rows[1].size()) return;
         std::map<std::string, std::string> columns;
         for (size_t i = 0; i < rows[0].size(); ++i) columns.emplace(rows[0][i], rows[1][i]);
-        const auto parsed = nlohmann::json::parse(FormatBlindSessionJson(trials, summary, meta));
+        const auto parsed = nlohmann::json::parse(FormatBlindSessionJson(exportTrials, summary, meta));
         const auto& json = parsed.at("meta");
+        VRR_CHECK(rows[0].back() == "target_faction");
+        VRR_CHECK(columns["target_faction"] == meta.targetFaction && json.at("target_faction") == meta.targetFaction);
         VRR_CHECK(columns["camera_mode"] == "single_flick" && json.at("camera_mode") == "single_flick");
         VRR_CHECK(columns["flick_target"] == meta.flickTargetLabel && json.at("flick_target") == meta.flickTargetLabel);
         VRR_CHECK(columns["aspect_ratio"] == meta.aspectRatio && json.at("aspect_ratio") == meta.aspectRatio);
@@ -451,12 +453,16 @@ VRR_TEST(blind_controller, single_flick_export_round_trips_metadata) {
         checkNumber("flick_decel_weight", meta.flickDecelWeight);
         checkNumber("cs2_fov_deg", meta.cs2FovDeg);
     };
-    checkExport(true);
+    VRR_CHECK(meta.targetFaction == "ct");
+    checkExport(true, {}); // Default faction in the metadata-only CSV row.
+    meta.targetFaction = "t";
+    checkExport(true, trials);
+    meta.targetFaction = "t,\"quoted\"\r\nvalue";
     meta.flickDurationSec = std::numeric_limits<double>::quiet_NaN();
     meta.flickAccelWeight = std::numeric_limits<double>::infinity();
     meta.flickDecelWeight = -std::numeric_limits<double>::infinity();
     meta.cs2FovDeg = std::numeric_limits<double>::quiet_NaN();
-    checkExport(false);
+    checkExport(false, trials);
 }
 
 VRR_TEST(blind_controller, experiment_presets_for_displays) {

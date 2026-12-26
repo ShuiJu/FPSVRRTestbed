@@ -20,6 +20,7 @@ public:
     bool Initialize(std::string* outError);
     void StartInteraction(bool gpuCalibrationReady, double initialGpuMs);
     void ConfigureInitialProjection(double cs2FovDeg, core::AspectRatioPreset aspect);
+    void ConfigureInitialTargetFaction(core::TargetFaction faction);
     void ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale);
     void ConfigureInitialFlick(std::optional<core::MovingTargetId> target, double durationSec, double accelWeight,
                                double decelWeight);
@@ -34,6 +35,7 @@ public:
         double cs2FovDeg = core::kCs2DefaultFovDeg;
         core::AspectRatioPreset aspect = core::AspectRatioPreset::Ratio16_9;
         std::optional<core::MovingTargetId> landedFlickTarget;
+        core::TargetFaction targetFaction = core::TargetFaction::CT;
         bool crosshairOnly = false;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);

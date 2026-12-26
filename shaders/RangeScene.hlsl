@@ -1,10 +1,14 @@
 cbuffer SceneParams : register(b0) {
     row_major float4x4 g_ViewProj;
-    float4 g_CamTime;   // xyz = camera world pos, w = time seconds
-    float4 g_Params;    // x = lighting preset (0 = BrightNeutral, 1 = DarkStress)
-    float4 g_LightDir;  // xyz = normalized direction toward light
-    float4 g_Reserved;
+    float4 g_CamTime;        // xyz = camera world pos, w = time seconds
+    float4 g_Params;         // lighting preset, faction (CT=0, T=1), textured agent, material override
+    float4 g_LightDir;       // xyz = normalized direction toward light
+    float4 g_InstanceOffset; // xyz = world foot offset, w = uniform scale
+    float4 g_InstanceAnim;   // x = amplitudeX, y = angularSpeed, z = phase
 };
+Texture2D g_CtTex : register(t0);
+Texture2D g_TTex : register(t1);
+SamplerState g_Sampler : register(s0);
 
 struct VSInput {
     float3 pos    : POSITION;
@@ -23,16 +27,17 @@ struct VSOutput {
 };
 
 VSOutput VSMain(VSInput vin) {
-    float3 p = vin.pos;
-    if (vin.anim.x != 0.0) {
-        p.x += vin.anim.x * sin(vin.anim.y * g_CamTime.w + vin.anim.z);
+    float3 p = vin.pos * g_InstanceOffset.w + g_InstanceOffset.xyz;
+    float4 anim = (g_InstanceAnim.x != 0.0) ? g_InstanceAnim : vin.anim;
+    if (anim.x != 0.0) {
+        p.x += anim.x * sin(anim.y * g_CamTime.w + anim.z);
     }
     VSOutput o;
     o.pos = mul(float4(p, 1.0), g_ViewProj);
     o.world = p;
     o.normal = vin.normal;
     o.uv = vin.uv;
-    o.mat = vin.mat;
+    o.mat = (g_Params.w > 0.5) ? g_Params.w : vin.mat;
     return o;
 }
 
@@ -141,11 +146,26 @@ float4 PSMain(VSOutput i) : SV_Target {
     } else if (mat == 8) {
         // Door frame / trim.
         base = float3(0.84, 0.47, 0.10);
+    } else if (mat == 9 || mat == 10) {
+        if (g_Params.z > 0.5) {
+            base = mat == 9 ? g_CtTex.Sample(g_Sampler, i.uv).rgb : g_TTex.Sample(g_Sampler, i.uv).rgb;
+        } else {
+            // Fallback UV.y stores height from sole to helmet.
+            float y = i.uv.y;
+            if (mat == 9) {
+                base = y < 0.09 ? float3(0.12, 0.14, 0.16) : y < 0.56 ? float3(0.22, 0.28, 0.37) :
+                       y < 0.83 ? float3(0.16, 0.20, 0.26) : float3(0.26, 0.30, 0.34);
+            } else {
+                base = y < 0.09 ? float3(0.21, 0.19, 0.15) : y < 0.56 ? float3(0.37, 0.41, 0.28) :
+                       y < 0.83 ? float3(0.50, 0.43, 0.31) : float3(0.61, 0.52, 0.38);
+            }
+        }
     }
 
     float dim = 1.0;
     if (g_Params.x > 0.5) {
-        if (mat == 4) dim = 0.50;
+        if (mat == 9 || mat == 10) dim = 0.58;
+        else if (mat == 4) dim = 0.50;
         else if (mat == 3) dim = 0.38;
         else if (mat == 8) dim = 0.30;
         else dim = 0.20;
@@ -153,7 +173,12 @@ float4 PSMain(VSOutput i) : SV_Target {
     base *= dim;
 
     float3 n = normalize(i.normal);
-    float ndl = saturate(dot(n, normalize(g_LightDir.xyz)));
+    float lightDot = dot(n, normalize(g_LightDir.xyz));
+    if (mat == 9 || mat == 10) {
+        float wrap = saturate(lightDot * 0.55 + 0.45);
+        return float4(saturate(base * (0.48 + 0.52 * wrap)), 1.0);
+    }
+    float ndl = saturate(lightDot);
     float3 amb = float3(0.60, 0.60, 0.60);
     float3 lit = base * (amb + 0.40 * ndl);
     return float4(saturate(lit), 1.0);

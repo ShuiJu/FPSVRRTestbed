@@ -458,6 +458,13 @@ void DisplayControls(ConsoleState& s) {
     EnumButtons(s.osltt.lighting, lighting, 4.0f);
 
     auto& p = s.projection;
+    ImGui::PushID("targetFaction");
+    ImGui::TextUnformatted("干员靶型（CS2 默认）");
+    ButtonRow factions(7.0f, core::kTargetFactionCount);
+    for (const auto& faction : core::kTargetFactions) {
+        if (factions.Button(faction.shortLabel, p.targetFaction == faction.id)) p.targetFaction = faction.id;
+    }
+    ImGui::PopID();
     ImGui::TextUnformatted("画面比例（垂直 FOV 锁定）");
     ButtonRow aspects(3.1f, core::kAspectRatioPresetCount);
     for (const auto& ratio : core::kAspectRatios) {
@@ -901,8 +908,9 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         ImGui::TextWrapped("继承：%s · %.2f s · 加/减 %.2f:%.2f", core::GetStaticTargetDesc(flick.target).label,
                            flick.durationSec, flick.accelWeight, flick.decelWeight);
     }
-    ImGui::TextWrapped("画面：CS2 FOV %.1f° · %s", projection.cs2FovDeg,
-                       core::GetAspectRatioDesc(projection.aspect).shortLabel);
+    ImGui::TextWrapped("画面：CS2 FOV %.1f° · %s · %s", projection.cs2FovDeg,
+                       core::GetAspectRatioDesc(projection.aspect).shortLabel,
+                       core::GetTargetFactionDesc(projection.targetFaction).shortLabel);
     ImGui::TextUnformatted("实验预设");
     {
         const char* const names[] = {"Exp-1", "Exp-2", "Exp-3", "Exp-4", "Exp-5"};
@@ -992,8 +1000,9 @@ void ConsoleHeader(const ConsoleState& s) {
     else std::snprintf(fps, sizeof(fps), "%.1f FPS (%s)", s.wave.options.targetAvgFps,
                        kFluctuationLabels[static_cast<int>(s.wave.fluctuationMode)]);
     constexpr const char* cameras[] = {"自由视角", "锁移动靶", "一次定位", "乐谱回放"};
-    ImGui::TextDisabled("%s · %s · %s · FOV %.0f° · %s", fps, kSyncShort[static_cast<int>(s.latency.sync)],
+    ImGui::TextDisabled("%s · %s · %s · FOV %.0f° · %s · %s", fps, kSyncShort[static_cast<int>(s.latency.sync)],
                         core::GetAspectRatioDesc(s.projection.aspect).shortLabel, s.projection.cs2FovDeg,
+                        s.projection.targetFaction == core::TargetFaction::T ? "T" : "CT",
                         cameras[static_cast<int>(s.uiCameraMode)]);
     ImGui::Spacing();
 }

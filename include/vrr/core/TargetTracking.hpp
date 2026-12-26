@@ -8,6 +8,27 @@
 
 namespace vrr::core {
 
+enum class TargetFaction : int { CT = 0, T = 1 };
+inline constexpr int kTargetFactionCount = 2;
+
+struct TargetFactionDesc {
+    TargetFaction id;
+    const char* label;
+    const char* shortLabel;
+    const char* cliName;
+};
+
+inline constexpr TargetFactionDesc kTargetFactions[kTargetFactionCount] = {
+    {TargetFaction::CT, "CT（SAS 默认）", "CT (SAS)", "ct"},
+    {TargetFaction::T, "T（Phoenix 默认）", "T (Phoenix)", "t"},
+};
+
+inline const TargetFactionDesc& GetTargetFactionDesc(TargetFaction id) {
+    int idx = static_cast<int>(id);
+    if (idx < 0 || idx >= kTargetFactionCount) idx = 0;
+    return kTargetFactions[idx];
+}
+
 inline constexpr double kCameraEyeY = 1.65;
 inline constexpr double kDefaultHfovDeg = 106.260205;
 inline constexpr double kPi = 3.14159265358979323846;

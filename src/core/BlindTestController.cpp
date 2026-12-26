@@ -507,7 +507,8 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
            "rating_a,rating_b,protocol,seed,display_hz,preset_name,waveform_source,raw_replay,camera_mode,target_label,"
            "target_speed_scale,flick_target,flick_duration_sec,flick_accel_weight,flick_decel_weight,cs2_fov_deg,"
            "aspect_ratio,stimulus_duration_sec,total_trials,real_trials,catch_trials,catch_ratio,successes,"
-           "accuracy,one_sided_p,two_sided_p,significant_two_sided_05,d_prime,order_bias_b_ratio,order_bias_warning\n";
+           "accuracy,one_sided_p,two_sided_p,significant_two_sided_05,d_prime,order_bias_b_ratio,order_bias_warning,"
+           "target_faction\n";
 
     const std::string protocolCol = CsvEscape(CsvProtocol(meta.protocol));
     const std::string seedCol = std::to_string(meta.seed);
@@ -531,7 +532,8 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
                                     CsvDouble(summary.binomial.accuracy) + "," + CsvDouble(summary.binomial.oneSidedP) +
                                     "," + CsvDouble(summary.binomial.twoSidedP) + "," +
                                     CsvBool(summary.binomial.significantTwoSided05) + "," + CsvDouble(summary.dPrime) +
-                                    "," + CsvDouble(summary.orderBiasBRatio) + "," + CsvBool(summary.orderBiasWarning);
+                                    "," + CsvDouble(summary.orderBiasBRatio) + "," + CsvBool(summary.orderBiasWarning) +
+                                    "," + CsvEscape(meta.targetFaction);
 
     for (const auto& t : trials) {
         out << t.trialIndex << "," << CsvBool(t.isCatchTrial) << "," << CsvBool(t.vrrIsA) << ","
@@ -543,7 +545,8 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
             << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << "\n";
     }
     if (trials.empty()) {
-        out << ",,,,,,,,,,,," << protocolCol << "," << seedCol << "," << displayCol << "," << presetCol << ","
+        // Leave the eleven trial fields empty before the session metadata.
+        out << std::string(11, ',') << protocolCol << "," << seedCol << "," << displayCol << "," << presetCol << ","
             << waveformCol << "," << rawReplayCol << "," << cameraCol << "," << targetLabelCol << "," << targetSpeedCol
             << "," << flickTargetCol << "," << flickDurationCol << "," << flickAccelCol << "," << flickDecelCol << ","
             << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << "\n";
@@ -575,6 +578,7 @@ std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
         {"flick_decel_weight", JsonFiniteDouble(meta.flickDecelWeight)},
         {"cs2_fov_deg", JsonFiniteDouble(meta.cs2FovDeg)},
         {"aspect_ratio", meta.aspectRatio},
+        {"target_faction", meta.targetFaction},
     };
     root["summary"] = {
         {"totalTrials", summary.totalTrials},

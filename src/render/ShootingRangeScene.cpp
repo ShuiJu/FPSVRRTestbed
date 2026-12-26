@@ -1,8 +1,15 @@
 #include "vrr/render/ShootingRangeScene.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <utility>
+#include <wincodec.h>
 
 #include "RangeScenePS.h"
 #include "vrr/core/TargetTracking.hpp"
@@ -19,6 +26,239 @@ std::string HrToString(HRESULT hr) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(hr));
     return buf;
+}
+
+constexpr UINT kSceneRootConstants = 36;
+constexpr auto kAgentTextureFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+constexpr float kAgentMaterials[] = {9.0f, 10.0f};
+constexpr const wchar_t* kAgentAssetNames[] = {L"ct_sas", L"t_phoenix"};
+static_assert(std::size(kAgentMaterials) == core::kTargetFactionCount);
+static_assert(std::size(kAgentAssetNames) == core::kTargetFactionCount);
+
+struct AgentMeshHeader {
+    char magic[8];
+    uint32_t vertexCount;
+    uint32_t indexCount;
+    float headCenterY;
+    float totalHeight;
+    float boundsMin[3];
+    float boundsMax[3];
+};
+
+struct AgentMeshVertex {
+    float pos[3];
+    float normal[3];
+    float uv[2];
+};
+
+static_assert(std::endian::native == std::endian::little);
+static_assert(sizeof(AgentMeshHeader) == 48); // Six bounds floats follow the 24-byte prefix in both baked assets.
+static_assert(sizeof(AgentMeshVertex) == 32);
+
+struct AgentGeometry {
+    std::vector<AgentMeshVertex> vertices;
+    std::vector<uint32_t> indices;
+    float headCenterY = 0.0f;
+};
+
+std::filesystem::path ExecutableDirectory() {
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (length == 0) return {};
+        if (length < path.size()) {
+            path.resize(length);
+            return std::filesystem::path(path).parent_path();
+        }
+        path.resize(path.size() * 2);
+    }
+}
+
+std::filesystem::path FindAgentAsset(std::filesystem::path dir, const std::filesystem::path& filename) {
+    const auto relative = std::filesystem::path(L"assets/agents") / filename;
+    auto exists = [](const std::filesystem::path& path) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(path, ec);
+    };
+    for (int level = 0; level <= 3 && !dir.empty(); ++level) {
+        const auto candidate = dir / relative;
+        if (exists(candidate)) return candidate;
+        auto parent = dir.parent_path();
+        if (parent == dir) break;
+        dir = std::move(parent);
+    }
+    if (exists(relative)) return relative;
+#ifdef VRR_ASSETS_DIR
+    const auto compiled = std::filesystem::path(u8"" VRR_ASSETS_DIR) / "agents" / filename;
+    if (exists(compiled)) return compiled;
+#endif
+    return {};
+}
+
+bool LoadAgentMesh(const std::filesystem::path& path, AgentGeometry& geometry) {
+    if (path.empty()) return false;
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto fileSize = static_cast<std::streamoff>(file.tellg());
+    AgentMeshHeader header{};
+    if (fileSize < static_cast<std::streamoff>(sizeof(header)) ||
+        !file.seekg(0).read(reinterpret_cast<char*>(&header), sizeof(header))) return false;
+    if (std::memcmp(header.magic, "VRRMESH1", sizeof(header.magic)) != 0 ||
+        header.vertexCount == 0 || header.vertexCount > 250000 ||
+        header.indexCount == 0 || header.indexCount > 750000 || header.indexCount % 3 != 0 ||
+        !std::isfinite(header.headCenterY) || header.headCenterY <= 0.5f || header.headCenterY >= 5.0f) return false;
+
+    const auto vertexBytes = static_cast<std::streamsize>(header.vertexCount * sizeof(AgentMeshVertex));
+    const auto indexBytes = static_cast<std::streamsize>(header.indexCount * sizeof(uint32_t));
+    if (fileSize != static_cast<std::streamoff>(sizeof(header)) + vertexBytes + indexBytes) return false;
+    geometry.vertices.resize(header.vertexCount);
+    geometry.indices.resize(header.indexCount);
+    if (!file.read(reinterpret_cast<char*>(geometry.vertices.data()), vertexBytes) ||
+        !file.read(reinterpret_cast<char*>(geometry.indices.data()), indexBytes)) return false;
+
+    const auto finite = [](float value) { return std::isfinite(value); };
+    for (const auto& v : geometry.vertices) {
+        if (!std::ranges::all_of(v.pos, finite) || !std::ranges::all_of(v.normal, finite) ||
+            !std::ranges::all_of(v.uv, finite)) return false;
+    }
+    if (std::ranges::any_of(geometry.indices, [&](uint32_t index) { return index >= header.vertexCount; })) {
+        return false;
+    }
+    geometry.headCenterY = header.headCenterY;
+    return true;
+}
+
+AgentGeometry BuildProceduralHumanoid() {
+    constexpr float totalHeight = 1.80f;
+    AgentGeometry mesh;
+    mesh.headCenterY = 1.60f;
+    auto box = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+        const float corners[8][3] = {{x0, y0, z0}, {x1, y0, z0}, {x1, y1, z0}, {x0, y1, z0},
+                                     {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}};
+        constexpr int faces[6][4] = {{1, 0, 3, 2}, {4, 5, 6, 7}, {0, 4, 7, 3}, {5, 1, 2, 6},
+                                     {3, 7, 6, 2}, {4, 0, 1, 5}};
+        constexpr float normals[6][3] = {{0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0},
+                                          {0, 1, 0}, {0, -1, 0}};
+        constexpr uint32_t triangles[] = {0, 1, 2, 0, 2, 3};
+        for (size_t face = 0; face < std::size(faces); ++face) {
+            const auto first = static_cast<uint32_t>(mesh.vertices.size());
+            const auto& n = normals[face];
+            for (int i = 0; i < 4; ++i) {
+                const auto& p = corners[faces[face][i]];
+                mesh.vertices.push_back({{p[0], p[1], p[2]}, {n[0], n[1], n[2]},
+                                         {i == 1 || i == 2 ? 1.0f : 0.0f, p[1] / totalHeight}});
+            }
+            for (uint32_t index : triangles) mesh.indices.push_back(first + index);
+        }
+    };
+    auto paired = [&](float inner, float outer, float y0, float y1, float z0, float z1) {
+        box(inner, y0, z0, outer, y1, z1);
+        box(-outer, y0, z0, -inner, y1, z1);
+    };
+    paired(0.035f, 0.185f, 0.0f, 0.17f, -0.15f, 0.09f);  // Boots
+    paired(0.05f, 0.175f, 0.15f, 0.51f, -0.07f, 0.085f);  // Shins
+    paired(0.025f, 0.19f, 0.49f, 0.93f, -0.095f, 0.105f); // Thighs
+    box(-0.19f, 0.83f, -0.10f, 0.19f, 1.02f, 0.115f);     // Pelvis
+    box(-0.215f, 0.98f, -0.12f, 0.215f, 1.43f, 0.13f);    // Torso
+    box(-0.18f, 1.03f, -0.155f, 0.18f, 1.38f, -0.11f);   // Vest
+    paired(0.195f, 0.29f, 1.29f, 1.43f, -0.085f, 0.095f); // Shoulders
+    paired(0.22f, 0.32f, 1.10f, 1.34f, -0.09f, 0.075f);   // Upper arms
+    paired(0.23f, 0.315f, 0.88f, 1.12f, -0.13f, 0.015f); // Forearms and gloves
+    box(-0.055f, 1.42f, -0.045f, 0.055f, 1.53f, 0.055f); // Neck
+    box(-0.09f, 1.49f, -0.09f, 0.09f, 1.75f, 0.095f);    // Head
+    box(-0.11f, 1.67f, -0.102f, 0.11f, totalHeight, 0.11f); // Helmet
+    return mesh;
+}
+
+class ComApartment {
+public:
+    ComApartment() = default;
+    ComApartment(const ComApartment&) = delete;
+    ComApartment& operator=(const ComApartment&) = delete;
+    ~ComApartment() { if (SUCCEEDED(result_)) CoUninitialize(); }
+    bool IsAvailable() const { return SUCCEEDED(result_) || result_ == RPC_E_CHANGED_MODE; }
+
+private:
+    const HRESULT result_ = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+};
+
+ComPtr<IWICFormatConverter> DecodeAgentPng(IWICImagingFactory* factory, const std::filesystem::path& path) {
+    if (!factory || path.empty()) return {};
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), &GUID_VendorMicrosoft, GENERIC_READ,
+                                                   WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame)) ||
+        FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                                     nullptr, 0.0, WICBitmapPaletteTypeCustom))) return {};
+    return converter;
+}
+
+HRESULT CreateBuffer(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
+                     ComPtr<ID3D12Resource>& buffer) {
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = heap;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    return device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&buffer));
+}
+
+struct TextureUpload {
+    ComPtr<ID3D12Resource> texture;
+    ComPtr<ID3D12Resource> staging;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+};
+
+HRESULT PrepareAgentTexture(ID3D12Device* device, IWICBitmapSource* source, TextureUpload& output) {
+    UINT width = 1;
+    UINT height = 1;
+    if (source) {
+        const HRESULT hr = source->GetSize(&width, &height);
+        if (FAILED(hr)) return hr;
+        if (width == 0 || height == 0 || width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) return E_INVALIDARG;
+    }
+
+    TextureUpload upload;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = width;
+    rd.Height = height;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = kAgentTextureFormat;
+    rd.SampleDesc.Count = 1;
+    HRESULT hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 nullptr, IID_PPV_ARGS(&upload.texture));
+    if (FAILED(hr)) return hr;
+    // The copyable footprint supplies the required 256-byte-aligned row pitch.
+    device->GetCopyableFootprints(&rd, 0, 1, 0, &upload.footprint, nullptr, nullptr, nullptr);
+    const UINT stride = upload.footprint.Footprint.RowPitch;
+    const UINT bytes = stride * height; // WIC needs the full stride, including the last row's padding.
+    hr = CreateBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload.staging);
+    if (FAILED(hr)) return hr;
+    void* mapped = nullptr;
+    const D3D12_RANGE empty{0, 0};
+    hr = upload.staging->Map(0, &empty, &mapped);
+    if (FAILED(hr)) return hr;
+    if (source) {
+        hr = source->CopyPixels(nullptr, stride, bytes, static_cast<BYTE*>(mapped));
+    } else {
+        std::memset(mapped, 0xff, 4); // Opaque white SRV for procedural geometry.
+    }
+    upload.staging->Unmap(0, nullptr);
+    if (FAILED(hr)) return hr;
+    output = std::move(upload);
+    return S_OK;
 }
 
 } // namespace
@@ -42,16 +282,30 @@ ShootingRangeScene::~ShootingRangeScene() {
 bool ShootingRangeScene::CreateRootSignatureAndPso(Dx12Context& ctx, std::string* outError) {
     ID3D12Device* device = ctx.GetDevice();
 
-    D3D12_ROOT_PARAMETER param{};
-    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    param.Constants.ShaderRegister = 0;
-    param.Constants.RegisterSpace = 0;
-    param.Constants.Num32BitValues = 32; // mat4 (16) + 4 * float4 (16)
-    param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_DESCRIPTOR_RANGE textures{};
+    textures.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    textures.NumDescriptors = core::kTargetFactionCount;
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.Num32BitValues = kSceneRootConstants;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {1, &textures};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_ANISOTROPIC;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxAnisotropy = 8;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_ROOT_SIGNATURE_DESC rsd{};
-    rsd.NumParameters = 1;
-    rsd.pParameters = &param;
+    rsd.NumParameters = _countof(params);
+    rsd.pParameters = params;
+    rsd.NumStaticSamplers = 1;
+    rsd.pStaticSamplers = &sampler;
     rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
     ComPtr<ID3DBlob> serialized, errors;
@@ -193,7 +447,7 @@ bool ShootingRangeScene::CreateMsaaTargets(Dx12Context& ctx, std::string* outErr
 }
 
 void ShootingRangeScene::AddQuad(const float p0[3], const float p1[3], const float p2[3], const float p3[3],
-                                 const float n[3], float mat, float animX, float animSpeed, float animPhase) {
+                                 const float n[3], float mat) {
     auto make = [&](const float p[3], float u, float v) {
         Vertex vx{};
         vx.pos[0] = p[0];
@@ -205,10 +459,6 @@ void ShootingRangeScene::AddQuad(const float p0[3], const float p1[3], const flo
         vx.uv[0] = u;
         vx.uv[1] = v;
         vx.mat = mat;
-        vx.anim[0] = animX;
-        vx.anim[1] = animSpeed;
-        vx.anim[2] = animPhase;
-        vx.anim[3] = 0.0f;
         return vx;
     };
     // p0 = bottom-left, p1 = bottom-right, p2 = top-right, p3 = top-left
@@ -250,16 +500,9 @@ void ShootingRangeScene::AddBox(const float lo[3], const float hi[3], float mat,
     AddQuad(b0, b1, b2, b3, nBottom, mat);
 }
 
-void ShootingRangeScene::AddTargetQuad(float cx, float cy, float cz, float w, float h, float animX,
-                                       float animSpeed, float animPhase) {
-    const float n[3] = {0, 0, -1};
-    const float x0 = cx - w * 0.5f, x1 = cx + w * 0.5f;
-    const float y0 = cy - h * 0.5f, y1 = cy + h * 0.5f;
-    const float p0[3] = {x0, y0, cz};
-    const float p1[3] = {x1, y0, cz};
-    const float p2[3] = {x1, y1, cz};
-    const float p3[3] = {x0, y1, cz};
-    AddQuad(p0, p1, p2, p3, n, 4.0f, animX, animSpeed, animPhase);
+void ShootingRangeScene::AddAgentVertex(Vertex& vertex, const float pos[3], const float normal[3],
+                                        const float uv[2], float mat) {
+    vertex = {{pos[0], pos[1], pos[2]}, {normal[0], normal[1], normal[2]}, {uv[0], uv[1]}, mat, {}};
 }
 
 void ShootingRangeScene::BuildCorridor() {
@@ -345,14 +588,6 @@ void ShootingRangeScene::BuildCorridor() {
         const float hiR[3] = {5.85f, 3.8f, zf + 0.20f};
         AddBox(loR, hiR, 3.0f, true);
     }
-
-    // Targets at 5 m, 15 m, 40 m: static + horizontally moving.
-    for (const auto& t : vrr::core::kStaticTargets) {
-        AddTargetQuad(t.x, t.y, t.z, t.size, t.size, 0.0f, 0.0f, 0.0f);
-    }
-    for (const auto& t : vrr::core::kMovingTargets) {
-        AddTargetQuad(t.baseX, t.centerY, t.centerZ, t.size, t.size, t.amplitudeX, t.angularSpeed, t.phase);
-    }
 }
 
 bool ShootingRangeScene::CreateGeometry(Dx12Context& ctx, std::string* outError) {
@@ -393,12 +628,124 @@ bool ShootingRangeScene::CreateGeometry(Dx12Context& ctx, std::string* outError)
     return true;
 }
 
+bool ShootingRangeScene::CreateAgents(Dx12Context& ctx, std::string* outError) {
+    auto* device = ctx.GetDevice();
+    auto fail = [&](const char* step, HRESULT hr) {
+        if (outError) *outError = std::string(step) + " failed: " + HrToString(hr);
+        return false;
+    };
+    D3D12_DESCRIPTOR_HEAP_DESC heap{};
+    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap.NumDescriptors = core::kTargetFactionCount;
+    heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    HRESULT hr = device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srvHeap_));
+    if (FAILED(hr)) return fail("Create agent SRV heap", hr);
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
+    if (FAILED(hr)) return fail("Create agent upload allocator", hr);
+    hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list));
+    if (FAILED(hr)) return fail("Create agent upload command list", hr);
+
+    ComApartment apartment;
+    ComPtr<IWICImagingFactory> factory;
+    if (apartment.IsAvailable()) {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    }
+    const auto exeDir = ExecutableDirectory();
+    ComPtr<ID3D12Resource> geometryStaging[core::kTargetFactionCount];
+    TextureUpload textures[core::kTargetFactionCount];
+    auto descriptor = srvHeap_->GetCPUDescriptorHandleForHeapStart();
+    const UINT descriptorStride = device->GetDescriptorHandleIncrementSize(heap.Type);
+    for (int i = 0; i < core::kTargetFactionCount; ++i) {
+        auto& mesh = agents_[i];
+        auto& texture = textures[i];
+        const std::wstring stem = kAgentAssetNames[i];
+        AgentGeometry geometry;
+        if (LoadAgentMesh(FindAgentAsset(exeDir, stem + L".vrrmesh"), geometry)) {
+            const auto png = DecodeAgentPng(factory.Get(), FindAgentAsset(exeDir, stem + L".png"));
+            mesh.assetLoaded = png && SUCCEEDED(PrepareAgentTexture(device, png.Get(), texture));
+        }
+        mesh.textured = mesh.assetLoaded;
+        if (!mesh.assetLoaded) {
+            geometry = BuildProceduralHumanoid();
+            hr = PrepareAgentTexture(device, nullptr, texture);
+            if (FAILED(hr)) return fail("Prepare fallback agent texture", hr);
+        }
+
+        const auto vertexBytes = static_cast<UINT>(geometry.vertices.size() * sizeof(Vertex));
+        const auto indexBytes = static_cast<UINT>(geometry.indices.size() * sizeof(uint32_t));
+        hr = CreateBuffer(device, vertexBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, mesh.vertexBuffer);
+        if (FAILED(hr)) return fail("Create agent vertex buffer", hr);
+        hr = CreateBuffer(device, indexBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, mesh.indexBuffer);
+        if (FAILED(hr)) return fail("Create agent index buffer", hr);
+        auto& staging = geometryStaging[i];
+        hr = CreateBuffer(device, vertexBytes + indexBytes, D3D12_HEAP_TYPE_UPLOAD,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, staging);
+        if (FAILED(hr)) return fail("Create agent geometry staging buffer", hr);
+        void* mapped = nullptr;
+        const D3D12_RANGE empty{0, 0};
+        hr = staging->Map(0, &empty, &mapped);
+        if (FAILED(hr)) return fail("Map agent geometry staging buffer", hr);
+        auto* vertices = static_cast<Vertex*>(mapped);
+        for (const auto& vertex : geometry.vertices) {
+            AddAgentVertex(*vertices++, vertex.pos, vertex.normal, vertex.uv, kAgentMaterials[i]);
+        }
+        std::memcpy(static_cast<BYTE*>(mapped) + vertexBytes, geometry.indices.data(), indexBytes);
+        staging->Unmap(0, nullptr);
+
+        list->CopyBufferRegion(mesh.vertexBuffer.Get(), 0, staging.Get(), 0, vertexBytes);
+        list->CopyBufferRegion(mesh.indexBuffer.Get(), 0, staging.Get(), vertexBytes, indexBytes);
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = texture.texture.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = texture.staging.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = texture.footprint;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        const D3D12_RESOURCE_BARRIER barriers[] = {
+            d3dutil::Transition(mesh.vertexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                               D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER),
+            d3dutil::Transition(mesh.indexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER),
+            d3dutil::Transition(texture.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        };
+        list->ResourceBarrier(_countof(barriers), barriers);
+
+        mesh.vbv = {mesh.vertexBuffer->GetGPUVirtualAddress(), vertexBytes, sizeof(Vertex)};
+        mesh.ibv = {mesh.indexBuffer->GetGPUVirtualAddress(), indexBytes, DXGI_FORMAT_R32_UINT};
+        mesh.indexCount = static_cast<uint32_t>(geometry.indices.size());
+        mesh.headCenterY = geometry.headCenterY;
+        mesh.texture = std::move(texture.texture);
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = kAgentTextureFormat;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(mesh.texture.Get(), &srv, descriptor);
+        descriptor.ptr += descriptorStride;
+    }
+    hr = list->Close();
+    if (FAILED(hr)) return fail("Close agent upload command list", hr);
+    ID3D12CommandList* lists[] = {list.Get()};
+    ctx.GetCommandQueue()->ExecuteCommandLists(_countof(lists), lists);
+    ctx.WaitForGpuIdle();
+    return true;
+}
+
+bool ShootingRangeScene::HasLoadedAgentAssets() const {
+    return initialized_ && std::ranges::all_of(agents_, [](const AgentMesh& mesh) { return mesh.assetLoaded; });
+}
+
 bool ShootingRangeScene::Initialize(Dx12Context& ctx, std::string* outError) {
     Shutdown();
     lastError_.clear();
     if (!CreateRootSignatureAndPso(ctx, outError)) return false;
     if (!CreateMsaaTargets(ctx, outError)) return false;
     if (!CreateGeometry(ctx, outError)) return false;
+    if (!CreateAgents(ctx, outError)) return false;
     initialized_ = true;
     return true;
 }
@@ -407,6 +754,8 @@ void ShootingRangeScene::Shutdown() {
     delete msaa_;
     msaa_ = nullptr;
     vertexBuffer_.Reset();
+    srvHeap_.Reset();
+    for (auto& agent : agents_) agent = {};
     pso_.Reset();
     rootSignature_.Reset();
     vertexCount_ = 0;
@@ -422,30 +771,25 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
 
     const float clearCol[4] = {0.50f * 0.60f, 0.50f * 0.60f, 0.50f * 0.60f, 1.0f};
 
-    // Layout in constant buffer: mat4 (16 floats), then 4 float4 blocks.
+    struct Float4 { float x, y, z, w; };
     struct SceneCB {
         float m[16];
-        float camTime[4];
-        float params[4];
-        float lightDir[4];
-        float reserved[4];
+        Float4 camTime;
+        Float4 params;
+        Float4 lightDir;
+        Float4 instanceOffset;
+        Float4 instanceAnim;
     } cb{};
+    static_assert(sizeof(SceneCB) == kSceneRootConstants * sizeof(float));
 
     const vrr::core::Mat4 vp = vrr::core::BuildViewProj(cam.yawDeg, cam.pitchDeg, cam.moveOffsetX, cam.moveOffsetZ,
                                                        cs2FovDeg_, aspectPreset_);
     std::memcpy(cb.m, vp.m, sizeof(cb.m));
-    cb.camTime[0] = static_cast<float>(cam.moveOffsetX);
-    cb.camTime[1] = static_cast<float>(vrr::core::kCameraEyeY);
-    cb.camTime[2] = static_cast<float>(cam.moveOffsetZ);
-    cb.camTime[3] = static_cast<float>(timeSec);
-    cb.params[0] = lightingPreset_ == LightingPreset::DarkStress ? 1.0f : 0.0f;
-    cb.params[1] = 0.0f;
-    cb.params[2] = 0.0f;
-    cb.params[3] = 0.0f;
-    cb.lightDir[0] = 0.35f;
-    cb.lightDir[1] = 0.85f;
-    cb.lightDir[2] = -0.40f;
-    cb.lightDir[3] = 0.0f;
+    cb.camTime = {static_cast<float>(cam.moveOffsetX), static_cast<float>(core::kCameraEyeY),
+                  static_cast<float>(cam.moveOffsetZ), static_cast<float>(timeSec)};
+    cb.params.x = lightingPreset_ == LightingPreset::DarkStress ? 1.0f : 0.0f;
+    cb.lightDir = {0.35f, 0.85f, -0.40f, 0.0f};
+    cb.instanceOffset.w = 1.0f;
 
     D3D12_VIEWPORT vpDx{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
     D3D12_RECT scRect{0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
@@ -460,11 +804,32 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
     cmd->SetGraphicsRootSignature(rootSignature_.Get());
-    cmd->SetGraphicsRoot32BitConstants(0, 32, &cb, 0);
+    ID3D12DescriptorHeap* heaps[] = {srvHeap_.Get()};
+    cmd->SetDescriptorHeaps(_countof(heaps), heaps);
+    cmd->SetGraphicsRootDescriptorTable(1, srvHeap_->GetGPUDescriptorHandleForHeapStart());
+    cmd->SetGraphicsRoot32BitConstants(0, kSceneRootConstants, &cb, 0);
     cmd->SetPipelineState(pso_.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->IASetVertexBuffers(0, 1, &vbv_);
     cmd->DrawInstanced(vertexCount_, 1, 0, 0);
+
+    const int factionIndex = targetFaction_ == core::TargetFaction::T ? 1 : 0;
+    const auto& mesh = agents_[factionIndex];
+    cmd->IASetVertexBuffers(0, 1, &mesh.vbv);
+    cmd->IASetIndexBuffer(&mesh.ibv);
+    cb.params.y = static_cast<float>(factionIndex);
+    cb.params.z = mesh.textured ? 1.0f : 0.0f;
+    cb.params.w = kAgentMaterials[factionIndex];
+    const auto drawAgent = [&](float x, float headY, float z) {
+        cb.instanceOffset = {x, 0.0f, z, headY / mesh.headCenterY};
+        cmd->SetGraphicsRoot32BitConstants(0, kSceneRootConstants, &cb, 0);
+        cmd->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
+    };
+    for (const auto& t : core::kStaticTargets) drawAgent(t.x, t.y, t.z);
+    for (const auto& t : core::kMovingTargets) {
+        cb.instanceAnim = {t.amplitudeX, t.angularSpeed, t.phase, 0.0f};
+        drawAgent(t.baseX, t.centerY, t.centerZ);
+    }
 
     // Resolve MSAA into the back buffer.
     D3D12_RESOURCE_BARRIER barriers[3];

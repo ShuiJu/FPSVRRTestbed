@@ -35,7 +35,7 @@ ctest --test-dir build -C Release --output-on-failure
 | CLI 参数 | 用途 |
 |---|---|
 | `--self-test` | 在无焦点隐藏窗口校准 GPU 负载、验证帧标记并报告实测数据，自动退出。 |
-| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 11 张 DX12 后缓冲 PNG：六张 `m4_*.png`，以及场景页、乐谱页 `m5_console_score_tab.png`、移动靶锁定、固定靶落点 `m5_flick_landed.png` 和 4:3 拉伸 `m5_aspect_4_3.png`，自动退出。 |
+| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 12 张 DX12 后缓冲 PNG：六张 `m4_*.png`，以及场景页、乐谱页、移动靶锁定、固定靶落点、4:3 拉伸和 T 阵营展示 `m5_target_t_phoenix.png`，自动退出。 |
 | `--run-seconds <秒>` | 限时渲染、不绘制控制台，默认显示窗口。 |
 | `--headless` | 以无焦点隐藏窗口执行 CLI 任务；须与限时、自测或截图参数同用。隐藏窗口不用于验证实际显示翻转或光学时延。 |
 | `--sync-mode <vrr\|vsync_off\|vsync_on\|fastsync>` | 选择初始同步模式，默认 `vrr`。 |
@@ -48,6 +48,7 @@ ctest --test-dir build -C Release --output-on-failure
 | `--hitch-interval <sec>` | 卡顿注入间隔，首次在运行后一个间隔处触发。 |
 | `--lock-target <near\|mid>` | 交互或限时模式启动时锁定近距（5 m）或中距（15 m）移动靶中心点；不能与 `--flick-target` 同用。 |
 | `--target-speed <倍率>` | 移动靶动画速度倍率，限幅到 `0.25–4.0`，默认 `1.0`。 |
+| `--target-faction <ct\|t>` | 选择初始 3D 干员靶型：`ct`（SAS，默认）或 `t`（Phoenix）。 |
 | `--fov <度>` | CS2 的 4:3 基准水平视野，默认 `90`，限幅到 `60–120`。 |
 | `--aspect <16:9\|16:10\|3:2\|4:3\|5:4>` | 游戏画面比例，默认 `16:9`；切换时保持垂直 FOV，画面横向铺满窗口。 |
 | `--flick-target <near\|mid>` | 交互或限时模式启动时向近距（5 m）或中距（15 m）固定靶执行一次定位。 |
@@ -72,6 +73,8 @@ ctest --test-dir build -C Release --output-on-failure
 - **延迟**：查看 CPU 定时、Reflex / Anti-Lag 2 遥测、PC 延迟曲线和 Reflex 自动限帧参考。
 - **测量**：运行 OSLTT 光电测试或 PresentMon 5 秒采集，设置负载、卡顿注入及进阶波形参数。
 - **乐谱**：选择、回放、录制和导入／导出 `.vrrscore`；**盲测**：配置 2AFC / ABX 对比并导出结果。
+
+在「控制台 → 同步与画面 → 干员靶型（CS2 默认）」可切换 **CT (SAS)** / **T (Phoenix)**，同时替换固定靶和移动靶。模型和贴图随可执行文件打包在 `assets/agents/`；加载失败时，该阵营改用程序生成的 3D 人形靶。盲测在开始时锁定靶型，并在 CSV/JSON 中记录 `target_faction`。
 
 ### 移动靶视角锁定
 

@@ -74,6 +74,7 @@ struct BlindSessionExportMeta {
     double flickDecelWeight = 1.0;
     double cs2FovDeg = 90.0;
     std::string aspectRatio = "16:9";
+    std::string targetFaction = "ct";
 };
 
 struct ExperimentPreset {

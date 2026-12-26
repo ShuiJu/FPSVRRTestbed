@@ -262,6 +262,7 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
         blindFlickParams_ = SanitizeFlickParams(
             {state.flick.target, state.flick.durationSec, state.flick.accelWeight, state.flick.decelWeight});
         blindAspectPreset_ = core::GetAspectRatioDesc(state.projection.aspect).id;
+        blindTargetFaction_ = state.projection.targetFaction;
         blind.result.reset();
         blind.regression.reset();
         blind.status = "盲测进行中。";
@@ -288,6 +289,7 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
             ? core::Clamp(state.projection.cs2FovDeg, core::kCs2MinFovDeg, core::kCs2MaxFovDeg)
             : core::kCs2DefaultFovDeg;
         lastBlindMeta_.aspectRatio = core::GetAspectRatioDesc(blindAspectPreset_).cliName;
+        lastBlindMeta_.targetFaction = core::GetTargetFactionDesc(blindTargetFaction_).cliName;
         lastSceneTimeSec_ = SceneTime(nowSec);
         SyncBlindState(blind);
         return;

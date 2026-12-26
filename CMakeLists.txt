@@ -155,6 +155,7 @@ if(VRR_BUILD_APP AND WIN32)
     target_compile_definitions(vrr_render PUBLIC
         $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE>
     )
+    target_compile_definitions(vrr_render PRIVATE VRR_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
     add_dependencies(vrr_render
         vrr_shaders
     )
@@ -194,9 +195,13 @@ if(VRR_BUILD_APP AND WIN32)
         cs2_20261225_nv_240.csv
     )
     list(TRANSFORM VRR_SAMPLE_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/samples/")
+    set(VRR_AGENT_FILES ct_sas.vrrmesh ct_sas.png t_phoenix.vrrmesh t_phoenix.png)
+    list(TRANSFORM VRR_AGENT_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/assets/agents/")
     add_custom_command(TARGET FPSVRRTestbed POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:FPSVRRTestbed>/samples"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${VRR_SAMPLE_FILES} "$<TARGET_FILE_DIR:FPSVRRTestbed>/samples"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:FPSVRRTestbed>/assets/agents"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${VRR_AGENT_FILES} "$<TARGET_FILE_DIR:FPSVRRTestbed>/assets/agents"
         VERBATIM
     )
     target_compile_options(FPSVRRTestbed PRIVATE
