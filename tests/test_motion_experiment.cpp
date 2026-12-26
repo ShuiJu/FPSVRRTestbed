@@ -1,5 +1,7 @@
 #include "TestHarness.hpp"
 #include "vrr/app/MotionExperiment.hpp"
+#include "vrr/app/SessionController.hpp"
+#include "vrr/core/PracticePlan.hpp"
 #include "vrr/core/TargetTracking.hpp"
 
 #include <algorithm>
@@ -1013,7 +1015,7 @@ VRR_TEST(motion_experiment, legacy_binding_rejects_invalid_input_without_replaci
 }
 
 VRR_TEST(motion_experiment, quality_loss_finishes_recording_without_manual_stop) {
-    for (auto quality : {FocusLost,Overflow}) {
+    for (auto quality : {vrr::core::FocusLost,Overflow}) {
         MotionExperiment experiment(540.0);
         MotionState state;
         experiment.Apply(state,{.recordScore = true},0);
@@ -1088,5 +1090,49 @@ VRR_TEST(motion_experiment, focus_stop_preserves_only_started_recordings) {
         const auto* draft = experiment.BoundScore();
         VRR_CHECK((draft != nullptr) == receivedBoundary);
         if (draft) VRR_CHECK((draft->meta.quality & vrr::core::FocusLost) != 0);
+    }
+}
+
+VRR_TEST(motion_experiment, aim_trainer_preset_is_undoable_and_never_starts_a_task) {
+    SessionState idle;
+    idle.draftDirty = true;
+    const auto applied = Reduce(idle,ApplyPreset{Preset::PeekRT});
+    VRR_CHECK(applied.accepted && applied.effect == Effect::ApplyConfig && applied.state.draftDirty);
+    VRR_CHECK(applied.state.activity == Activity::Idle && applied.state.config.practiceMode == PracticeMode::PeekAcquisition);
+    const auto begun = Reduce(applied.state,StartSession{Activity::Practice,false,PracticeMode::PeekSimple});
+    VRR_CHECK(begun.accepted && begun.state.plan.config.practiceMode == PracticeMode::PeekSimple);
+    VRR_CHECK(!Reduce(begun.state,StartSession{Activity::Formal}).accepted);
+    VRR_CHECK(!Reduce(begun.state,ApplyPreset{Preset::Reactive}).accepted);
+    const auto paused = Reduce(begun.state,vrr::app::FocusLost{});
+    VRR_CHECK(paused.state.paused && paused.effect == Effect::Pause);
+    const auto undone = Reduce(applied.state,UndoPreset{});
+    VRR_CHECK(undone.state.page == idle.page && undone.state.config.practiceMode == idle.config.practiceMode && undone.state.draftDirty);
+}
+
+VRR_TEST(motion_experiment, score_v2_cover_uses_expanded_keys_and_no_playback_feedback) {
+    MotionExperiment experiment(540.0);
+    MotionState state;
+    const auto plan = BuildPractice({PathKind::CoverPeek,10,1,false,false},27);
+    const auto end = *plan.stop;
+    ScoreDocument score;
+    score.scene.track = plan.track.spec;
+    score.scene.layout = 2;
+    score.plan.walls = {*plan.wall};
+    for (const auto& k : plan.track.keys) score.keys.push_back({k,1});
+    score.durationTicks = end;
+    score.packets = {{end,0,0,0,1,1}};
+    score.hits = {{end,0,score.scene.targetId,1}};
+    score.cuts.push_back({end,0,1,end});
+    std::vector<uint8_t> bytes;
+    std::string error;
+    ScoreDocument loaded;
+    VRR_CHECK(EncodeScoreV2(score,bytes,error) && DecodeScoreV2(bytes,loaded,error));
+    VRR_CHECK(loaded.hits.size() == 1 && loaded.plan.walls.size() == 1 && loaded.keys.size() == plan.track.keys.size());
+    experiment.PreviewScore(state.score,std::move(loaded),end);
+    const auto sample = experiment.BoundPracticeSample();
+    VRR_CHECK(sample && sample->wall && sample->wall->bounds == plan.wall->bounds);
+    if (sample) {
+        VRR_CHECK_NEAR(sample->practiceTarget.head.x,Evaluate(plan.track,end).head.x,1e-12);
+        VRR_CHECK(sample->practiceTarget.hitMix == 0);
     }
 }

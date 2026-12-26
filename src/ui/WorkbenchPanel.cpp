@@ -52,7 +52,12 @@ void WorkbenchPanel(const WorkbenchView& view, CommandSink& cmd) {
     Notice("使用已选 v2 乐谱对齐真实、完美、拟人三轨；无绑定谱时不可比较。");
     if (ImGui::Button("Queue35")) cmd.emplace_back(ApplyPreset{Preset::Queue35});
     Notice("需要 GPU 校准。3.5 ms 为负载目标；浅/深队列与 SDK 档位应分进程测量，不在页内热切。");
-    if (ImGui::Button("DarkSweep")) cmd.emplace_back(ApplyPreset{Preset::DarkSweep});
+    ButtonRow presets(7,static_cast<int>(std::size(kPracticePresets))+1);
+    for (const auto& preset : kPracticePresets) {
+        if (presets.Button(preset.name)) cmd.emplace_back(ApplyPreset{preset.id});
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("v%u / %s / %s / %s",preset.version,preset.hardware,preset.metric,preset.restriction);
+    }
+    if (presets.Button("DarkSweep")) cmd.emplace_back(ApplyPreset{Preset::DarkSweep});
     Notice("仅当光电传感器已就绪时选择。主指标为显示变化；不与盲测混用。");
     if (ImGui::Button("高级抽屉")) cmd.emplace_back(Navigate{Page::Wave});
     ImGui::SameLine();

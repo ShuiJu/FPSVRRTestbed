@@ -12,7 +12,7 @@ struct SessionState {
     struct PresetSnapshot { LabConfig config; Page page; };
     std::optional<PresetSnapshot> previousPreset;
     SubjectView subject;
-    uint64_t sessionId = 0;
+    uint64_t sessionId = 0, practicePresetRevision = 0;
     Activity activity = Activity::Idle;
     Page page = Page::Home;
     bool visible = true;

@@ -1,6 +1,7 @@
 #include "TestHarness.hpp"
 #include "vrr/app/ReportPaths.hpp"
 #include "vrr/core/ScoreV2.hpp"
+#include "vrr/core/AtomicOutputFile.hpp"
 #include "vrr/core/TelemetryAnalyzer.hpp"
 #include <fstream>
 #include <windows.h>
@@ -91,4 +92,34 @@ VRR_TEST(report_paths, staged_score_publish_beyond_max_path) {
     if (fs::exists(NativeReportPath(root),ec)) fs::remove_all(NativeReportPath(root),ec);
     fs::remove_all(NativeReportPath(sandbox / std::wstring(120,L'a')),ec);
     fs::remove(sandbox,ec);
+}
+
+VRR_TEST(report_paths, atomic_report_publish_preserves_previous_file_on_failure) {
+    const auto sandbox = fs::temp_directory_path() / (L"vrr-atomic-" + std::to_wstring(GetCurrentProcessId()));
+    std::string error;
+    VRR_CHECK(EnsureReportDirectory(sandbox,error));
+    const auto dest = sandbox/L"结果.csv";
+    const auto read = [&] { std::ifstream in(dest); std::string s; std::getline(in,s); return s; };
+    { std::ofstream out(dest); out << "previous"; }
+    {
+        AtomicOutputFile staged(dest);
+        staged.Stream() << "incomplete";
+        VRR_CHECK(read() == "previous");
+    }
+    {
+        AtomicOutputFile staged(dest);
+        staged.Stream() << "complete";
+        const auto lock = CreateFileW(dest.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        VRR_CHECK(lock != INVALID_HANDLE_VALUE);
+        if (lock != INVALID_HANDLE_VALUE) {
+            VRR_CHECK(!staged.Commit(error) && !error.empty());
+            VRR_CHECK(read() == "previous");
+            CloseHandle(lock);
+        }
+        VRR_CHECK(staged.Commit(error));
+    }
+    VRR_CHECK(read() == "complete");
+    std::error_code ec;
+    VRR_CHECK(std::distance(fs::directory_iterator(sandbox,ec),fs::directory_iterator{}) == 1 && !ec);
+    fs::remove_all(sandbox,ec);
 }

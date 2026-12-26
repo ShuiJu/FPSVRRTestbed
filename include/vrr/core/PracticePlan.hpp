@@ -1,0 +1,56 @@
+#pragma once
+
+#include "vrr/core/Trajectory.hpp"
+#include <optional>
+
+namespace vrr::core {
+
+inline constexpr double kPeekA = 28, kPeekB = 45, kPracticeV = 5.46;
+inline constexpr double kPeekCritical = kPracticeV * kPracticeV * (1/kPeekA + 1/kPeekB) / 2;
+inline constexpr std::array<double, 3> kPracticeDepths{5, 10, 14};
+inline constexpr TimeNs kPeekFollowup = 1'500'000'000;
+
+struct TaskSpec {
+    PathKind kind = PathKind::ReactiveADAD;
+    double depth = 0; // 0 draws one of the three strata
+    int side = 0; // 0 draws a side; +/-1 explicitly fixes it
+    bool simpleRt = false; // separate fixed-side block, not acquisition RT
+    bool allowCatch = true;
+    double adadSeconds = 8;
+};
+enum class PracticeEventKind : uint32_t { Turn, Start, Stop, Retract };
+struct PracticeEvent {
+    TimeNs time; // velocity zero for a reversal
+    uint32_t id;
+    PracticeEventKind kind;
+    TimeNs command = 0;
+    std::optional<TimeNs> twentyPct;
+    double incomingSign = 0;
+    bool forced = false, paused = false;
+};
+struct PracticePlan {
+    TaskSpec task;
+    CompiledTrack track;
+    std::optional<WallBox> wall;
+    Eye eye{0, kCameraEyeY, 0};
+    std::vector<PracticeEvent> events;
+    std::optional<TimeNs> firstSilhouette, firstHead10, firstCenter, lowSpeed, stop;
+    bool catchTrial = false;
+    int side = 0;
+    size_t commands = 0, forcedCommands = 0;
+};
+struct PeekProfile { double peak, accel, cruise, brake; };
+PeekProfile CompilePeekProfile(double length);
+WallBox CoverWall(double depth);
+PracticePlan BuildPractice(TaskSpec, uint64_t seed);
+SceneSample SamplePractice(const PracticePlan&, TimeNs elapsed);
+SceneSample PracticeScene(PathKind, std::optional<WallBox>, TargetState);
+
+struct AimRay { Eye eye; TargetPoint3D direction; };
+AimRay AimFromAngles(Eye, double yaw, double pitch);
+struct Exposure { double fraction = 0; bool center = false; };
+enum class ShotResult : uint32_t { Miss, Hit, Occluded };
+Exposure SampleExposure(const WallBox&, const TargetState&, Eye);
+ShotResult EvaluateShot(const SceneSample&, const AimRay&);
+
+} // namespace vrr::core

@@ -24,9 +24,13 @@ add_library(vrr_core STATIC
     src/core/InputScore.cpp
     src/core/InputTimeline.cpp
     src/core/ScoreV2.cpp
+    src/core/AtomicOutputFile.cpp
     src/core/TelemetryAnalyzer.cpp
     src/core/BlindTestController.cpp
     src/core/Trajectory.cpp
+    src/core/PracticePlan.cpp
+    src/core/PracticeMetrics.cpp
+    src/core/CausalTracker.cpp
     src/core/HumanLock.cpp
 )
 
@@ -82,6 +86,9 @@ if(VRR_BUILD_TESTS)
         tests/test_low_latency.cpp
         tests/test_human_lock.cpp
         tests/test_trajectory.cpp
+        tests/test_practice_plan.cpp
+        tests/test_practice_metrics.cpp
+        tests/test_causal_tracker.cpp
     )
     target_link_libraries(vrr_tests PRIVATE vrr_latency)
     target_compile_options(vrr_tests PRIVATE
@@ -107,6 +114,9 @@ if(VRR_BUILD_TESTS)
         low_latency
         human_lock
         trajectory
+        practice_plan
+        practice_metrics
+        causal_tracker
     )
     if(VRR_BUILD_APP AND WIN32)
         add_executable(vrr_console_contract tests/test_console_contract.cpp)

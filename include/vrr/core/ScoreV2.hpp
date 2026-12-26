@@ -2,6 +2,7 @@
 
 #include "vrr/core/InputTimeline.hpp"
 #include "vrr/core/HumanLock.hpp"
+#include "vrr/core/CausalTracker.hpp"
 #include <filesystem>
 
 namespace vrr::core {
@@ -24,7 +25,7 @@ struct ScoreScene {
 struct ScoreKey { Segment segment; uint32_t kind; };
 enum class ScoreTracker { None, Perfect, HumanLockV1, CausalTrackerV1 };
 enum class ScoreLighting { BrightNeutral, DarkStress };
-struct ScoreWall { std::array<double, 6> bounds; uint32_t material; };
+using ScoreWall = WallBox;
 struct ScoreEvent { TimeNs t; uint32_t id, type; };
 struct ScorePlan {
     ScoreTracker tracker = ScoreTracker::None;
@@ -65,6 +66,7 @@ struct ReplaySample {
     TimeNs elapsed = 0;
     uint64_t lastSeq = kEmptySequence;
     TargetState target;
+    std::optional<SceneSample> practice;
     bool evaluable = false;
 };
 // A cursor belongs to one immutable document; Reset before changing documents.
@@ -81,6 +83,7 @@ private:
     TimeNs eventTime_ = 0;
     CompiledTrack track_;
     std::optional<LockPlan> lock_;
+    std::optional<CausalCurve> causal_;
     bool evaluable_ = false;
 };
 bool CanReplay(const ScoreDocument&);

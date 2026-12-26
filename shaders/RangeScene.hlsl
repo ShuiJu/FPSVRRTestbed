@@ -4,7 +4,7 @@ cbuffer SceneParams : register(b0) {
     float4 g_Params;         // lighting preset, faction (CT=0, T=1), textured agent, material override
     float4 g_LightDir;       // xyz = normalized direction toward light
     float4 g_InstanceOffset; // xyz = world foot offset, w = uniform scale
-    float4 g_InstanceState; // x = practice hitMix, yzw reserved
+    float4 g_InstanceState; // x = practice hitMix, yzw = optional box extents
 };
 Texture2D g_CtTex : register(t0);
 Texture2D g_TTex : register(t1);
@@ -26,7 +26,8 @@ struct VSOutput {
 };
 
 VSOutput VSMain(VSInput vin) {
-    float3 p = vin.pos * g_InstanceOffset.w + g_InstanceOffset.xyz;
+    float3 scale = g_InstanceState.y > 0 ? g_InstanceState.yzw : g_InstanceOffset.www;
+    float3 p = vin.pos * scale + g_InstanceOffset.xyz;
     VSOutput o;
     o.pos = mul(float4(p, 1.0), g_ViewProj);
     o.world = p;
@@ -38,6 +39,8 @@ VSOutput VSMain(VSInput vin) {
 
 float4 PSMain(VSOutput i) : SV_Target {
     int mat = (int)(i.mat + 0.5);
+    if (mat == 11) return float4(96.0/255.0, 96.0/255.0, 96.0/255.0, 1.0);
+    if (mat == 12) return float4(lerp(float3(0.94, 0.39, 0.10), float3(1, 1, 1), g_InstanceState.x), 1.0);
     float3 wp = i.world;
     float3 base = float3(0.5, 0.5, 0.5);
 
@@ -186,7 +189,8 @@ float4 ReflectSceneLayout(float4 p : POSITION) : SV_Position {
 
 // Hidden readback fixtures only. Same vertex/depth/raster path as the color pair.
 float4 PSFixtureId(VSOutput i) : SV_Target {
-    if (i.mat == 12) return float4(1, 0, 0, 1); // Far40m
-    if (i.mat == 11) return float4(1, 1, 1, 1); // near/mid agents
+    int mat = (int)(i.mat + 0.5);
+    if (mat == 12) return float4(1, 0, 0, 1); // red ID: far agent or practice head sphere
+    if (mat == 11 && g_InstanceState.y == 0) return float4(1, 1, 1, 1); // white ID: near/mid agent, not the practice wall
     return float4(0, 0, 0, 1); // corridor still writes depth
 }

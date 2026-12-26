@@ -1,4 +1,5 @@
 #pragma once
+#include "vrr/core/PracticeMetrics.hpp"
 
 #include "vrr/app/InputRouter.hpp"
 #include "vrr/core/QueuePolicy.hpp"
@@ -42,6 +43,10 @@ struct PlotPoint {
 struct PracticeView {
     double remaining = 0, onHeadPct = 0, peakError = 0, error = 0, signedYawError = 0;
     bool warmup = false, sampled = false;
+    app::PracticeMode mode = app::PracticeMode::Reactive;
+    double depth = 0;
+    bool hitFeedback = false;
+    std::optional<double> lastRtMs, lastRecoveryMs, lastOnHeadPct;
 };
 struct ReviewSummary {
     size_t total = 0;
@@ -64,6 +69,10 @@ struct WorkbenchView {
     bool hasBlindResult = false, hasDisplayResult = false;
     bool legacyLayout = false;
     ReviewSummary review;
+    std::span<const core::EpisodeMetrics> practiceResults{};
+    int practiceReportMode = 0;
+    uint64_t practicePresetRevision = 0, latestPracticeSession = 0;
+    app::PracticeMode latestPracticeMode = app::PracticeMode::Reactive;
 };
 using CommandSink = std::vector<app::LabCommand>;
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "vrr/core/FrameTrace.hpp"
 
 #include "vrr/app/MotionExperiment.hpp"
 #include "vrr/app/SessionController.hpp"
@@ -53,6 +54,7 @@ public:
         std::optional<Page> workbenchPage;
         bool cancelPreview = false;
         QueueEvidenceFixture queueFixture = QueueEvidenceFixture::None;
+        int practiceFixture = 0;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
@@ -61,6 +63,8 @@ public:
     int64_t SampleInput(uint64_t& lastSeq);
     bool IsCancellationMask() const { return cancelMask_; }
     void PrepareFrame(double timeSec);
+    std::optional<core::SceneSample> PracticeSample() const;
+    void ObservePracticeFrame(const core::FrameTrace&);
     void RenderConsole();
     bool IsBlack() const;
     bool AllowsOpticalOverlay() const;
@@ -120,6 +124,35 @@ private:
     bool BuildScoreReview(const core::ScoreDocument&);
     void FreezeReview(size_t total);
     void UpdatePractice(double timeSec);
+    void ArmPractice();
+    void CollectPractice(double timeSec);
+    void FinishPracticeIfReady();
+    struct PracticeCapture {
+        core::PracticePlan plan;
+        core::ScoreDocument score;
+        core::CausalCurve automatic;
+        core::InputPose initial, pose;
+        std::vector<core::PracticeFrame> frames;
+        std::optional<int64_t> origin;
+        size_t lastObservedCut = 0;
+        std::optional<core::TimeNs> flashAt, lastFire;
+        core::TimeNs elapsed = 0, hudAt = 0;
+        uint64_t generation = 0, session = 0, lastSeq = core::kEmptySequence, dropped = 0;
+        bool showFeedback = false, finishing = false, benchmark = false, killed = false;
+    };
+    struct PracticeResult {
+        uint64_t session;
+        bool benchmark;
+        core::EpisodeMetrics metric;
+        core::ScoreDocument score;
+        std::filesystem::path folder;
+        std::string error;
+        std::vector<core::PracticeFrame> frames;
+        std::vector<core::PracticeEvent> events;
+        std::optional<core::TimeNs> lowSpeed;
+    };
+    static PracticeResult ScorePractice(PracticeCapture, const std::filesystem::path&);
+    static bool WritePracticeResult(PracticeResult&);
     ui::WorkbenchView MakeWorkbenchView() const;
     LabConfig ReadConfig() const;
     void UpdateStimulus(double timeSec);
@@ -165,15 +198,18 @@ private:
     };
     std::optional<PresetBackup> presetBackup_;
     std::string feedback_, presetDiff_, reportPath_;
-    core::LockPlan practiceHuman_;
+    std::optional<PracticeCapture> practice_;
+    std::future<PracticeResult> practiceJob_;
+    std::optional<PracticeResult> latestPractice_;
+    std::vector<core::EpisodeMetrics> practiceResults_, causalResults_, benchmarkResults_;
+    std::optional<core::SceneSample> fixtureSample_, finalPracticeSample_;
     ui::PracticeView practiceView_;
     ui::ReviewSummary reviewSummary_;
     std::string reviewReportName_;
     std::vector<ui::PlotPoint> practiceSamples_;
     bool reviewingScore_ = false;
-    double practiceElapsed_ = 0, practiceLast_ = 0, practiceSampleAt_ = 0, practiceHudAt_ = 0;
-    size_t practiceHits_ = 0, practiceCount_ = 0, practiceOffset_ = 0;
-    double practicePeak_ = 0;
+    bool hitFeedback_ = true, screenshotPracticeHud_ = false;
+    int reviewPracticeMode_ = 0;
     bool screenshotShell_ = false;
     MotionExperiment motion_;
     std::filesystem::path reportRoot_;

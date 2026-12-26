@@ -518,7 +518,8 @@ private:
                 scenePlan_.eyeX = cam.moveOffsetX;
                 scenePlan_.eyeZ = cam.moveOffsetZ;
                 scenePlan_.meshHeadCenterY = scene_.GetMeshHeadCenterY();
-                sample = core::SampleScene(scenePlan_, core::ToTimeNs(sceneTime), {}, locked ? &*locked : nullptr);
+                const auto practice = lab ? lab->PracticeSample() : std::nullopt;
+                sample = practice ? *practice : core::SampleScene(scenePlan_, core::ToTimeNs(sceneTime), {}, locked ? &*locked : nullptr);
             }
             trace.simulationEnd = Dx12Context::QpcNow();
             if (markFrame) backend_.MarkSimulationEnd(frameId_);
@@ -576,6 +577,7 @@ private:
         work.readback = std::move(readback);
         const auto result = ctx_.ExecutePresentTransaction(kind, work);
         load_.CommitLoad(loadTicket, result.trace);
+        if (lab && !preview) lab->ObservePracticeFrame(result.trace);
         if (ctx_.HasFailed()) throw std::runtime_error("Present failed or occluded; see dxgiHr in the trace");
         return result;
     }
@@ -1107,6 +1109,42 @@ bool CaptureM65Fixtures(Dx12Context& ctx, Win32Window& window, ShootingRangeScen
     return ok;
 }
 
+// Offline fixture: the ID shader preserves the color path's geometry and depth,
+// but uses 1x rasterization so every red pixel is a full coverage sample.
+bool CapturePracticeMasks(Dx12Context& ctx, Win32Window& window, const std::filesystem::path& output) {
+    const auto dir = output/"m66_masks";
+    std::error_code ec;
+    std::filesystem::create_directories(dir,ec);
+    if (ec) return false;
+    ShootingRangeScene scene;
+    std::string error;
+    if (!scene.Initialize(ctx,&error,1)) { std::fprintf(stderr,"Practice ID scene: %s\n",error.c_str()); return false; }
+    std::ofstream manifest(dir/"manifest.csv");
+    manifest << "depth_m,side,frame,content_ns,silhouette_ns,head10_ns,center_ns,png\n";
+    constexpr core::TimeNs dt = 4'166'667; // 240 content frames/s, not a display measurement
+    for (const auto depth : core::kPracticeDepths) for (const int side : {-1,1}) {
+        const auto plan = core::BuildPractice({core::PathKind::CoverPeek,depth,side,false,false},6601);
+        const auto expected = (*plan.firstSilhouette+dt-1)/dt;
+        for (auto index = expected-2; index <= expected+3; ++index) {
+            if (!window.ProcessMessages() || ctx.HasFailed()) return false;
+            const auto time = index*dt;
+            const auto sample = core::SamplePractice(plan,time);
+            const auto name = std::to_string(static_cast<int>(depth))+"m_"+(side < 0 ? "L_" : "R_")+std::to_string(index)+".png";
+            bool saved = false;
+            FrameWork work;
+            work.record = [&](core::FrameTrace&) { scene.Render(ctx,{},core::Seconds(time),sample,{},ShootingRangeScene::Fixture::IdNone); };
+            work.readback = [&] { saved = FrameReadbackExporter::ExportBackBufferToPng(ctx,PathUtf8(dir/name),&error); };
+            if (FAILED(ctx.ExecutePresentTransaction(core::FrameKind::Readback,work).hr) || !saved) {
+                std::fprintf(stderr,"Practice ID readback: %s\n",error.c_str()); return false;
+            }
+            manifest << depth << ',' << side << ',' << index << ',' << time << ',' << *plan.firstSilhouette << ','
+                << *plan.firstHead10 << ',' << *plan.firstCenter << ',' << name << '\n';
+        }
+    }
+    ctx.WaitForGpuIdle();
+    return static_cast<bool>(manifest);
+}
+
 bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, ShootingRangeScene& scene,
                         InteractiveLab& lab, const Options& opt, FILE* log) {
     std::error_code ec;
@@ -1167,6 +1205,11 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         {"m63_home.png", LightingPreset::BrightNeutral, {.workbenchPage = vrr::app::Page::Home}},
         {"m63_review.png", LightingPreset::BrightNeutral, {.workbenchPage = vrr::app::Page::Review}},
         {"m63_cancel.png", LightingPreset::BrightNeutral, {.workbenchPage = vrr::app::Page::Home, .cancelPreview = true}},
+        {"m66_hidden.png", LightingPreset::DarkStress, {.practiceFixture = 1}},
+        {"m66_exposed.png", LightingPreset::BrightNeutral, {.practiceFixture = 2}},
+        {"m66_stop.png", LightingPreset::BrightNeutral, {.practiceFixture = 3}},
+        {"m66_adad.png", LightingPreset::BrightNeutral, {.crosshairOnly = true, .practiceFixture = 4}},
+        {"m66_practice.png", LightingPreset::BrightNeutral, {.crosshairOnly = true, .practiceFixture = 5}},
     };
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {
@@ -1210,7 +1253,7 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         }
     }
     ctx.WaitForGpuIdle();
-    return allOk && (!opt.captureM65Fixtures || CaptureM65Fixtures(ctx, window, scene, opt.screenshotDir, log));
+    return allOk && CapturePracticeMasks(ctx,window,opt.screenshotDir) && (!opt.captureM65Fixtures || CaptureM65Fixtures(ctx, window, scene, opt.screenshotDir, log));
 }
 
 struct CaptureEvidence {

@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
@@ -68,6 +69,19 @@ struct ButtonRow {
     int total, columns;
     int index = 0;
 };
+
+// Reset a persisted UI choice on a new app revision, not on equal enum values.
+inline void SyncSelection(ImGuiID selection, uint64_t revision, int value) {
+    auto& store = *ImGui::GetStateStorage();
+    ImGui::PushID(static_cast<int>(selection));
+    const auto loKey = ImGui::GetID("revision_lo"), hiKey = ImGui::GetID("revision_hi");
+    ImGui::PopID();
+    const auto lo = static_cast<int>(static_cast<uint32_t>(revision));
+    const auto hi = static_cast<int>(revision >> 32);
+    if (store.GetInt(loKey,-1) != lo || store.GetInt(hiKey,-1) != hi) {
+        store.SetInt(loKey,lo); store.SetInt(hiKey,hi); store.SetInt(selection,value);
+    }
+}
 
 template <class Enum, size_t N>
 bool EnumButtons(Enum& value, const char* const (&labels)[N], float minWidth, int disabledIndex = -1) {

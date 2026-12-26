@@ -43,6 +43,7 @@ public:
     void SetReportRoot(std::filesystem::path root) { reportRoot_ = std::move(root); }
     void PreviewScore(ScoreTabState&, core::ScoreDocument, core::TimeNs);
     const core::ScoreDocument* BoundScore() const { return bound_ ? &*bound_ : nullptr; }
+    std::optional<core::SceneSample> BoundPracticeSample() const { return boundPlaying_ ? boundSample_.practice : std::nullopt; }
     const core::ScoreScene* BoundScene() const { return boundPlaying_ ? &bound_->scene : nullptr; }
     std::optional<core::ScoreLighting> BoundLighting() const {
         return boundPlaying_ ? std::optional(bound_->plan.lighting) : std::nullopt;

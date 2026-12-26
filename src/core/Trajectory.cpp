@@ -88,6 +88,7 @@ CompiledTrack Compile(const TrajectorySpec& s, std::span<const Segment> keys, Ti
 
 TargetState Evaluate(const CompiledTrack& track, TimeNs elapsed) noexcept {
     const auto& s = track.spec;
+    // The animation axis belongs to the compiled plan, including KEYS loaded from scores.
     const double t = Seconds(s.anim0) + s.speed * Seconds(elapsed);
     auto state = EvaluateSpec(s, track.keys, t);
     const auto turn = std::upper_bound(track.turns.begin(), track.turns.end(), elapsed,

@@ -128,18 +128,20 @@ VRR_TEST(score_v2, measured_prefix_same_tick_and_bound_animation) {
     VRR_CHECK(EncodeScoreV2(d,bytes,error));
 }
 
-VRR_TEST(score_v2, segmented_and_causal_metadata_only) {
+VRR_TEST(score_v2, segmented_and_causal_replay) {
     ScoreDocument d;
     d.scene.track = LegacySine(MovingTargetId::Near5m);
     d.scene.track.kind = PathKind::CoverPeek;
     d.scene.layout = 2;
+    d.scene.track.z = 5;
     d.keys = {{{0,100000000,0,0,0,1},0}};
     const double z = .75*d.scene.track.z;
     d.plan.walls = {{{-.9,0,z-.05,.9,2.4,z+.05},11}};
     std::vector<uint8_t> bytes; std::string error;
     ScoreDocument decoded;
     VRR_CHECK(EncodeScoreV2(d,bytes,error) && DecodeScoreV2(bytes,decoded,error));
-    VRR_CHECK(!CanReplay(decoded) && !ReplayAt(decoded,0,ReplayClock::EventTime).evaluable);
+    const auto scene = ReplayAt(decoded,0,ReplayClock::EventTime);
+    VRR_CHECK(CanReplay(decoded) && scene.evaluable && scene.practice && scene.practice->wall);
     ++d.plan.walls[0].material;
     VRR_CHECK(!EncodeScoreV2(d,bytes,error));
     d.scene.track.kind = PathKind::ReactiveADAD;
@@ -147,8 +149,11 @@ VRR_TEST(score_v2, segmented_and_causal_metadata_only) {
     d.plan.walls.clear();
     d.plan.tracker = ScoreTracker::CausalTrackerV1;
     d.plan.params = {1,2,3,4,5,6,7};
+    VRR_CHECK(!EncodeScoreV2(d,bytes,error)); // V1 controller constants are frozen.
+    d.plan.params.assign(kCausalTrackerV1.begin(),kCausalTrackerV1.end());
     VRR_CHECK(EncodeScoreV2(d,bytes,error) && DecodeScoreV2(bytes,decoded,error));
-    VRR_CHECK(!CanReplay(decoded));
+    const auto passive = ReplayAt(decoded,0,ReplayClock::OriginalCuts);
+    VRR_CHECK(CanReplay(decoded) && passive.practice && !passive.practice->wall);
 }
 
 VRR_TEST(score_v2, human_plan_reuses_saved_profile_and_eye_height) {

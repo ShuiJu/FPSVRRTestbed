@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 
 #include "vrr/core/RepeatSchedule.hpp"
 
@@ -10,7 +11,14 @@ namespace vrr::app {
 enum class Activity { Idle, Formal, Practice, Benchmark, Capture, Recording, Playback };
 enum class PublicPhase { Idle, Mask, Countdown, Play, AwaitResponse, Invalid };
 enum class Page { Home, Wave, Latency, Measurement, Score, Blind, Practice, Review };
-enum class Preset { Cadence300, ScoreCompare, Queue35, DarkSweep };
+enum class Preset { Cadence300, ScoreCompare, Queue35, DarkSweep, PeekRT, Reactive };
+enum class PracticeMode { Reactive, PeekAcquisition, PeekSimple, CausalDemo };
+struct PracticePreset { Preset id; unsigned version; const char* name; PracticeMode mode;
+    const char* hardware; const char* metric; const char* restriction; };
+inline constexpr PracticePreset kPracticePresets[] = {
+    {Preset::PeekRT, 1, "PeekRT", PracticeMode::PeekAcquisition, "前台逐包输入", "分深度 RT / 首发", "仅代理时钟；不合并固定侧与随机侧"},
+    {Preset::Reactive, 1, "Reactive", PracticeMode::Reactive, "前台逐包输入", "On-Head / RMS / 恢复", "真人不叠加自动跟枪"},
+};
 // Read-only evidence fixture; never a request to change a live chain.
 enum class QueueEvidenceFixture { None, SimulatedDeep };
 struct KeepAliveEvidence {
@@ -36,12 +44,14 @@ struct LabConfig {
     bool perfect = false;
     bool human = false;
     bool requestVrr = false;
+    PracticeMode practiceMode = PracticeMode::Reactive;
 };
 struct SessionPlan { uint64_t version = 0; Activity activity = Activity::Idle; LabConfig config; };
 struct ApplyPreset { Preset preset; bool confirmed = false; };
 struct UndoPreset {};
 struct EditSetting { LabConfig config; };
-struct StartSession { Activity activity; bool flick = false; };
+struct StartSession { Activity activity; bool flick = false;
+    std::optional<PracticeMode> practiceMode{}; bool hitFeedback = true; };
 struct CancelSession {};
 struct FocusLost {};
 struct ResumeSession {};

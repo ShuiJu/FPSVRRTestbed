@@ -1,4 +1,6 @@
+#include "vrr/core/PracticePlan.hpp"
 #include "vrr/core/ScoreV2.hpp"
+#include "vrr/core/AtomicOutputFile.hpp"
 #include "vrr/core/HumanLock.hpp"
 
 #include <algorithm>
@@ -215,6 +217,8 @@ void Validate(const ScoreDocument& d) {
     Check(tracker < 4 && static_cast<size_t>(p.lighting) < 2 && (tracker != 2 || kind == 1) &&
           (tracker != 3 || kind == 3) && p.params.size() == (tracker == 2 ? 23u : tracker == 3 ? 7u : 0u), "invalid PLAN combination");
     for (auto v : p.params) Check(v > 0 && std::isfinite(v), "invalid PLAN parameter");
+    if (tracker == 3) Check(std::equal(p.params.begin(),p.params.end(),kCausalTrackerV1.begin()), "invalid CausalTrackerV1 parameters");
+    Check(kind < 2 ? s.layout < 2 : s.layout == kind && (tracker == 0 || tracker == 3), "path/layout or tracker mismatch");
     if (tracker == 2) {
         for (size_t i : {5u, 8u, 13u}) Check(p.params[i] <= p.params[i+1] && p.params[i+1] <= p.params[i+2] && p.params[i] < p.params[i+2], "invalid PLAN triangle");
         for (size_t i : {11u, 16u, 18u}) Check(p.params[i] < p.params[i+1], "invalid PLAN range");
@@ -295,7 +299,7 @@ bool EncodeScoreV2(const ScoreDocument& d, Bytes& out, std::string& error) {
         Validate(d);
         Bytes file, payload, scene, keys;
         Text(file,kMagic); Put<uint32_t>(file,2); Put<uint32_t>(file,64); Put<uint32_t>(file,0);
-        Put<uint32_t>(file,5u + !d.keys.empty() + !d.hits.empty());
+        Put<uint32_t>(file,5u + !d.keys.empty() + (!d.hits.empty() || !d.keys.empty()));
         Put(file,d.qpcHz); Put(file,d.originQpc); Put(file,d.durationTicks);
         Put(file,static_cast<uint64_t>(d.packets.size())); Put<uint64_t>(file,0);
         auto m = d.meta;
@@ -325,7 +329,7 @@ bool EncodeScoreV2(const ScoreDocument& d, Bytes& out, std::string& error) {
         Chunk(file,4,payload); payload.clear(); payload.reserve(d.cuts.size()*32);
         for (const auto& c : d.cuts) { Put(payload,c.cutTick); Put(payload,c.lastSeq); Put(payload,c.contentId); Put(payload,c.sceneElapsedNs); }
         Chunk(file,5,payload);
-        if (!d.hits.empty()) {
+        if (!d.hits.empty() || !d.keys.empty()) {
             payload.clear();
             for (const auto& h : d.hits) { Put(payload,h.tick); Put(payload,h.seq); Put(payload,h.targetId); Put(payload,h.result); }
             Chunk(file,6,payload);
@@ -425,10 +429,9 @@ bool SaveScoreV2(const std::filesystem::path& path, const ScoreDocument& d, std:
     std::string message;
     Bytes b;
     if (EncodeScoreV2(d,b,message)) {
-        std::ofstream out(path,std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(b.data()),static_cast<std::streamsize>(b.size())); out.close();
-        if (out) { if (error) error->clear(); return true; }
-        message = "cannot write score";
+        AtomicOutputFile out(path);
+        out.Stream().write(reinterpret_cast<const char*>(b.data()),static_cast<std::streamsize>(b.size()));
+        if (out.Commit(message)) { if (error) error->clear(); return true; }
     }
     if (error) *error = std::move(message);
     return false;
@@ -436,11 +439,20 @@ bool SaveScoreV2(const std::filesystem::path& path, const ScoreDocument& d, std:
 
 bool CanReplay(const ScoreDocument& d) {
     if (d.version == 1) return !d.legacy.samples.empty();
-    return !d.cuts.empty() && (d.scene.track.kind == PathKind::Static || d.scene.track.kind == PathKind::LegacySine) &&
-           d.scene.layout <= 1 && d.plan.tracker != ScoreTracker::CausalTrackerV1 &&
-           (d.plan.tracker != ScoreTracker::HumanLockV1 ||
-            (std::max(d.cuts.back().sceneElapsedNs,TickToNs(d.durationTicks,d.qpcHz)) <= ToTimeNs(600) &&
-             d.plan.params.size() == HumanProfile{}.values.size()));
+    if (d.cuts.empty()) return false;
+    const auto kind = d.scene.track.kind;
+    const auto tracker = d.plan.tracker;
+    const auto bounded = std::max(d.cuts.back().sceneElapsedNs,TickToNs(d.durationTicks,d.qpcHz)) <= ToTimeNs(600);
+    if (kind == PathKind::CoverPeek || kind == PathKind::ReactiveADAD) {
+        return !d.keys.empty() && d.scene.layout == static_cast<uint32_t>(kind) &&
+            d.plan.walls.size() == (kind == PathKind::CoverPeek ? 1u : 0u) &&
+            (tracker == ScoreTracker::None || (kind == PathKind::ReactiveADAD && bounded &&
+                tracker == ScoreTracker::CausalTrackerV1 && d.packets.empty() &&
+                std::equal(d.plan.params.begin(),d.plan.params.end(),kCausalTrackerV1.begin(),kCausalTrackerV1.end())));
+    }
+    return d.scene.layout <= 1 && tracker != ScoreTracker::CausalTrackerV1 &&
+           (tracker != ScoreTracker::HumanLockV1 || (kind == PathKind::LegacySine && bounded &&
+               d.plan.params.size() == HumanProfile{}.values.size()));
 }
 void ScoreReplay::ResetPose(const ScoreDocument& d) {
     const auto& s = d.scene;
@@ -449,15 +461,20 @@ void ScoreReplay::ResetPose(const ScoreDocument& d) {
 }
 void ScoreReplay::Reset(const ScoreDocument& d) {
     ResetPose(d);
-    track_ = {}; lock_.reset(); evaluable_ = CanReplay(d);
+    track_ = {}; lock_.reset(); causal_.reset(); evaluable_ = CanReplay(d);
     if (!evaluable_ || d.version == 1) return;
     try {
         auto spec = d.scene.track;
         if (d.scene.targetId < 3) spec.id = static_cast<MovingTargetId>(d.scene.targetId);
         // Turning events are only needed for the passive HumanLock evaluator.
-        track_ = Compile(spec,{},0);
+        std::vector<Segment> keys;
+        keys.reserve(d.keys.size());
+        for (const auto& k : d.keys) keys.push_back(k.segment);
+        track_ = Compile(spec,keys,0);
         track_.duration = std::max(d.cuts.back().sceneElapsedNs,TickToNs(d.durationTicks,d.qpcHz));
-        if (d.plan.tracker != ScoreTracker::None) {
+        if (d.plan.tracker == ScoreTracker::CausalTrackerV1) {
+            causal_ = BakeCausalTracker(track_,{d.scene.eyeX,d.scene.eyeY,d.scene.eyeZ},d.plan.motionSeed,track_.duration);
+        } else if (d.plan.tracker != ScoreTracker::None) {
             HumanParams p; p.eyeX = d.scene.eyeX; p.eyeY = d.scene.eyeY; p.eyeZ = d.scene.eyeZ;
             if (d.plan.tracker == ScoreTracker::HumanLockV1) {
                 std::copy(d.plan.params.begin(),d.plan.params.end(),p.profile.values.begin());
@@ -470,17 +487,24 @@ ReplaySample ScoreReplay::ApplyPrefix(const ScoreDocument& d, uint64_t count, Ti
     ReplaySample s; s.elapsed = sceneTime; s.evaluable = evaluable_;
     if (!evaluable_) return s;
     if (count < next_ || integrationEnd < eventTime_) ResetPose(d);
+    const bool practice = !d.keys.empty();
     for (; next_ < count; ++next_) {
         const auto& p = d.packets[static_cast<size_t>(next_)];
         if (!(p.flags & Applied)) continue;
         const auto t = TickToNs(p.tick,d.qpcHz);
-        IntegrateMovement(pose_,Seconds(t-eventTime_));
+        if (!practice) IntegrateMovement(pose_,Seconds(t-eventTime_));
         ApplyPacket(pose_,p,d.meta.sensitivity,d.meta.mYaw,d.meta.mPitch); eventTime_ = t;
     }
-    s.camera = pose_; IntegrateMovement(s.camera,Seconds(integrationEnd-eventTime_));
+    s.camera = pose_;
+    if (!practice) IntegrateMovement(s.camera,Seconds(integrationEnd-eventTime_));
     s.lastSeq = count ? count-1 : kEmptySequence;
     s.target = Evaluate(track_,sceneTime); s.target.radius = d.scene.radius; s.target.enabled = d.scene.targetId != UINT32_MAX;
-    if (lock_) {
+    if (practice) s.practice = PracticeScene(d.scene.track.kind,
+        d.plan.walls.empty() ? std::nullopt : std::optional{d.plan.walls.front()},s.target);
+    if (causal_) {
+        const auto camera = QueryCausalTracker(*causal_,sceneTime);
+        s.camera.yaw = camera.yaw; s.camera.pitch = camera.pitch;
+    } else if (lock_) {
         const auto sample = QueryLock(*lock_,sceneTime);
         s.camera.yaw = sample.yawDeg; s.camera.pitch = sample.pitchDeg;
     }
@@ -491,7 +515,7 @@ ReplaySample ScoreReplay::AtCut(const ScoreDocument& d, size_t index) {
     index = std::min(index,d.cuts.size()-1);
     const auto& cut = d.cuts[index];
     auto sample = ApplyPrefix(d,PrefixLength(cut.lastSeq),TickToNs(cut.cutTick,d.qpcHz),cut.sceneElapsedNs);
-    if (index == 0 && sample.evaluable && !lock_) {
+    if (index == 0 && sample.evaluable && !lock_ && !causal_) {
         sample.camera.yaw = d.scene.yaw0; sample.camera.pitch = d.scene.pitch0;
     }
     return sample;

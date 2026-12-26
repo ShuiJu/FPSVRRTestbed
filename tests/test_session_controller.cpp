@@ -123,3 +123,15 @@ VRR_TEST(session_controller, ScoreCompareLeavesPresetUndoIntact) {
     VRR_CHECK(review.effect == Effect::ReviewScore && undone.effect == Effect::ApplyConfig &&
         undone.state.page == Page::Wave && !undone.state.previousPreset && !undone.state.config.human);
 }
+
+VRR_TEST(session_controller, SamePracticePresetStillAdvancesUiRevision) {
+    const auto first = Reduce({},ApplyPreset{Preset::PeekRT});
+    const auto second = Reduce(first.state,ApplyPreset{Preset::PeekRT});
+    VRR_CHECK(first.state.config.practiceMode == PracticeMode::PeekAcquisition);
+    VRR_CHECK(second.state.config.practiceMode == first.state.config.practiceMode);
+    VRR_CHECK(second.state.practicePresetRevision > first.state.practicePresetRevision);
+    const auto reactive = Reduce(second.state,ApplyPreset{Preset::Reactive});
+    const auto undone = Reduce(reactive.state,UndoPreset{});
+    VRR_CHECK(undone.state.config.practiceMode == PracticeMode::PeekAcquisition);
+    VRR_CHECK(undone.state.practicePresetRevision > reactive.state.practicePresetRevision);
+}

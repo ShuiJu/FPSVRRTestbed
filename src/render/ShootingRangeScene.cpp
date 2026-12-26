@@ -581,6 +581,7 @@ void ShootingRangeScene::BuildCorridor() {
     const float bw0[3] = {-6, 0, 50}, bw1[3] = {6, 0, 50}, bw2[3] = {6, 7, 50}, bw3[3] = {-6, 7, 50};
     AddQuad(bw0, bw1, bw2, bw3, bwN, 6.0f);
 
+    doorBegin_ = static_cast<uint32_t>(vertices_.size());
     // Cross wall and door panels (0.10 m gap); identical to the CPU visibility boxes.
     const float wN[3] = {0, 0, -1};
     for (const auto& wall : core::kCorridorOccluders) {
@@ -601,6 +602,7 @@ void ShootingRangeScene::BuildCorridor() {
         AddBox(loR, hiR, 8.0f, true);
     }
 
+    doorEnd_ = static_cast<uint32_t>(vertices_.size());
     // Ceiling beams every 5 m.
     for (int k = 1; k <= 9; ++k) {
         const float z = static_cast<float>(k * 5);
@@ -619,6 +621,25 @@ void ShootingRangeScene::BuildCorridor() {
         const float hiR[3] = {5.85f, 3.8f, zf + 0.20f};
         AddBox(loR, hiR, 3.0f, true);
     }
+    wallBegin_ = static_cast<uint32_t>(vertices_.size());
+    const float lo[3]{0,0,0}, hi[3]{1,1,1};
+    AddBox(lo,hi,11.0f,true);
+    sphereBegin_ = static_cast<uint32_t>(vertices_.size());
+    constexpr int rings = 32, slices = 64;
+    const auto vertex = [&](int row, int col) {
+        const double a = core::kPi*row/rings, b = 2*core::kPi*col/slices;
+        const float xyz[]{static_cast<float>(std::sin(a)*std::cos(b)), static_cast<float>(std::cos(a)),
+                          static_cast<float>(std::sin(a)*std::sin(b))};
+        const float uv[]{0,0};
+        Vertex v{};
+        AddAgentVertex(v,xyz,xyz,uv,12.0f);
+        vertices_.push_back(v);
+    };
+    for (int r = 0; r < rings; ++r) for (int c = 0; c < slices; ++c) {
+        vertex(r,c); vertex(r+1,c); vertex(r+1,c+1);
+        vertex(r,c); vertex(r+1,c+1); vertex(r,c+1);
+    }
+    sphereEnd_ = static_cast<uint32_t>(vertices_.size());
 }
 
 bool ShootingRangeScene::CreateAgents(Dx12Context& ctx, std::string* outError) {
@@ -855,7 +876,25 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     cmd->SetPipelineState(idPass ? idWorldPso_.Get() : pso_.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->IASetVertexBuffers(0, 1, &vbv_);
-    cmd->DrawInstanced(vertexCount_, 1, 0, 0);
+    if (sample.wall) {
+        cmd->DrawInstanced(doorBegin_,1,0,0);
+        cmd->DrawInstanced(wallBegin_-doorEnd_,1,doorEnd_,0);
+        const auto& bounds = sample.wall->bounds;
+        cb.params.w = 0;
+        cb.instanceOffset = {static_cast<float>(bounds[0]),static_cast<float>(bounds[1]),static_cast<float>(bounds[2]),1};
+        cb.instanceState = {0,static_cast<float>(bounds[3]-bounds[0]), static_cast<float>(bounds[4]-bounds[1]), static_cast<float>(bounds[5]-bounds[2])};
+        cmd->SetGraphicsRoot32BitConstants(0,kSceneRootConstants,&cb,0);
+        cmd->DrawInstanced(sphereBegin_-wallBegin_,1,wallBegin_,0);
+    } else cmd->DrawInstanced(wallBegin_,1,0,0);
+    if (sample.practice && sample.practiceTarget.enabled) {
+        const auto& t = sample.practiceTarget;
+        cb.params.w = 0;
+        cb.instanceOffset = {static_cast<float>(t.head.x),static_cast<float>(t.head.y),static_cast<float>(t.head.z),
+                            static_cast<float>(t.radius)};
+        cb.instanceState = {static_cast<float>(t.hitMix),0,0,0};
+        cmd->SetGraphicsRoot32BitConstants(0,kSceneRootConstants,&cb,0);
+        cmd->DrawInstanced(sphereEnd_-sphereBegin_,1,sphereBegin_,0);
+    }
 
     if (agentPass) agentPass->begin();
     const int factionIndex = targetFaction_ == core::TargetFaction::T ? 1 : 0;

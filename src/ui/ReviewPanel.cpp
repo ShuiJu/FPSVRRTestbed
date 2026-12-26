@@ -12,12 +12,65 @@ bool Turns(std::span<const PlotPoint> points, size_t i) {
     const auto b = points[i+1].perfectYaw - points[i].perfectYaw;
     return (a < 0 && b > 0) || (a > 0 && b < 0);
 }
+void PracticeReview(const WorkbenchView& view) {
+    using namespace core;
+    if (view.practiceResults.empty()) return;
+    Section(view.practiceReportMode == 2 ? "ADAD 自动被动对照" : view.practiceReportMode == 1 ? "无反馈基准" : "独立练习结果");
+    Notice("未测光：t_visible = NA。RT 是采样/提交代理，几何计分单独计算。深度、固定侧与随机侧不合并。");
+    auto& store = *ImGui::GetStateStorage();
+    const auto key = ImGui::GetID("##result_task");
+    const char* labels[] = {"Reactive ADAD","PeekRT 随机侧","PeekRT 固定侧"};
+    SyncSelection(key,view.latestPracticeSession,static_cast<int>(view.latestPracticeMode));
+    auto task = std::clamp(store.GetInt(key),0,2);
+    if (view.practiceReportMode == 2) task = 0;
+    else if (ImGui::Combo("报告任务",&task,labels,IM_ARRAYSIZE(labels))) store.SetInt(key,task);
+    const auto path = task == 0 ? PathKind::ReactiveADAD : PathKind::CoverPeek;
+    const auto fmt = [](std::optional<double> x, double scale = 1.) {
+        char value[32];
+        if (!x) return std::string("NA");
+        std::snprintf(value,sizeof(value),"%.1f",*x*scale);
+        return std::string(value);
+    };
+    const auto ms = [&](std::optional<TimeNs> ns) { return fmt(ns ? std::optional{1000*Seconds(*ns)} : std::nullopt); };
+    const auto qs = [&](const auto& q) { return ms(q[0])+" / "+ms(q[1])+" / "+ms(q[2]); };
+    for (const auto& r : SummarizePractice(view.practiceResults,path,task == 2)) {
+        ImGui::PushID(static_cast<int>(r.depth));
+        ImGui::Text("%.0f m · 有效有靶 %zu / %zu",r.depth,r.valid,r.total);
+        if (path == PathKind::CoverPeek) {
+            ImGui::Text("首发 %% %s · 截尾 %zu · 空靶误报 %zu / %zu",fmt(r.firstHitRate,100).c_str(),r.censored,r.falseAlarms,r.catches);
+            ImGui::Text("预按：采样 %zu / 提交 %zu / 几何 %zu",r.prepressSample,r.prepressPresent,r.prepress);
+            ImGui::Text("RT sample / present (ms, P50/P90/P95)");
+            ImGui::Text("%s | %s",qs(r.sampleRt).c_str(),qs(r.presentRt).c_str());
+            ImGui::Text("TTK (ms) %s · 排除几何预按 %s",qs(r.hitQuantile).c_str(),qs(r.hitQuantileWithoutPrepress).c_str());
+            if (r.valid) {
+                const auto curve = [&](const auto& c) {
+                    std::string line;
+                    for (auto v : c) { if (!line.empty()) line += " / "; line += fmt(v,100); }
+                    return line;
+                };
+                ImGui::TextWrapped("250–1500 ms 累计命中 %%：%s",curve(r.cumulative).c_str());
+                ImGui::TextWrapped("排除几何预按：%s",curve(r.cumulativeWithoutPrepress).c_str());
+            }
+        } else {
+            const auto forced = r.commands ? std::optional{100.*static_cast<double>(r.forcedCommands)/static_cast<double>(r.commands)} : std::nullopt;
+            ImGui::Text("On-Head %% %s · RMS deg %s · 强制回头 %% %s",fmt(r.onHeadPct).c_str(),fmt(r.rms).c_str(),fmt(forced).c_str());
+        }
+        ImGui::Text("恢复 (ms) %s · 250 ms %zu / %zu",qs(r.recoveryQuantile).c_str(),r.recover250,r.recoveries);
+        ImGui::Text("恢复删失 %zu · 未脱靶 %zu",r.recoveryCensored,r.neverLost);
+        ImGui::Separator();
+        ImGui::PopID();
+    }
+}
+
 }
 
 void ReviewPanel(const WorkbenchView& view, CommandSink& cmd) {
     Section("结果复盘");
+    PracticeReview(view);
     const auto points = view.decimated;
-    if (points.empty()) Notice("暂无轨迹。完成追头练习或选择绑定 v2 乐谱后比较三轨。");
+    if (points.empty()) {
+        if (view.practiceResults.empty()) Notice("暂无轨迹。完成独立练习或选择绑定 v2 乐谱后比较三轨。");
+    }
     else {
         auto& store = *ImGui::GetStateStorage();
         const auto clockId = ImGui::GetID("##reviewClock");

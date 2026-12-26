@@ -75,6 +75,7 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
             s.activity = c.activity;
             ++s.sessionId;
             s.plan = {s.plan.version + 1, c.activity, s.config};
+            if (c.practiceMode) s.plan.config.practiceMode = *c.practiceMode;
             s.subject = {};
             if (c.activity == Activity::Formal) s.subject.phase = PublicPhase::Mask;
             s.aborted = s.hasResult = s.voteSubmitted = false;
@@ -148,11 +149,17 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
                 s.config.controlFps = s.config.outputHz > 0 ? s.config.outputHz / 2 : 0;
                 s.config.perfect = s.config.human = s.config.requestVrr = true;
             } else if (c.preset == Preset::Queue35) s.config.gpuMs = 3.5;
+            for (const auto& entry : kPracticePresets) if (c.preset == entry.id) {
+                s.config.practiceMode = entry.mode;
+                ++s.practicePresetRevision;
+                s.page = Page::Practice;
+            }
             t.effect = Effect::ApplyConfig;
         } else if constexpr (std::is_same_v<C, UndoPreset>) {
             if (!available) return reject("任务进行中，不能撤销预设。");
             if (s.pendingPreset) { s.pendingPreset.reset(); return; }
             if (!s.previousPreset) return reject("没有可撤销的预设。");
+            if (s.config.practiceMode != s.previousPreset->config.practiceMode) ++s.practicePresetRevision;
             s.config = s.previousPreset->config;
             s.page = s.previousPreset->page;
             s.previousPreset.reset();

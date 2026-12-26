@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -60,8 +61,12 @@ struct ScenePlan {
     double eyeY = kCameraEyeY;
 };
 struct LockedTarget { MovingTargetId id; TargetState state; };
+struct WallBox { std::array<double, 6> bounds; uint32_t material = 11; };
 struct SceneSample {
     std::array<TargetState, 3> fixed, moving;
+    std::optional<WallBox> wall;
+    bool practice = false;
+    TargetState practiceTarget;
 };
 VisibilityMask VisibleTargets(const ScenePlan&);
 ScenePlan MakeRangeScene(SceneLayout = SceneLayout::Experiment);

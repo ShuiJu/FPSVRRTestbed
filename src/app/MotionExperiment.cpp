@@ -1274,7 +1274,7 @@ MotionCamera MotionExperiment::Camera(double normalTimeSec, std::optional<core::
         return camera;
     }
     if (boundPlaying_) {
-        if (locked && bound_->scene.targetId < 3) *locked = core::LockedTarget{
+        if (locked && !boundSample_.practice && bound_->scene.targetId < 3) *locked = core::LockedTarget{
             static_cast<core::MovingTargetId>(bound_->scene.targetId),boundSample_.target};
         const auto& c = boundSample_.camera;
         return {c.yaw,c.pitch,c.x,c.z,bound_->scene.eyeY};

@@ -1,5 +1,6 @@
 #include "TestHarness.hpp"
 #include "vrr/core/Trajectory.hpp"
+#include "vrr/core/PracticePlan.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -80,4 +81,16 @@ VRR_TEST(trajectory, scene_geometry_and_visible_practice_hit) {
     VRR_CHECK(practice.fixed[0].hitMix == 0);
     const LockedTarget chosen{MovingTargetId::Near5m, practice.moving[0]};
     VRR_CHECK(SampleScene(plan, 0, {}, &chosen).moving[0].head.x == chosen.state.head.x);
+}
+
+VRR_TEST(trajectory, practice_layout_and_shared_target_state) {
+    const auto plan = BuildPractice({PathKind::CoverPeek,14,-1,false,false},3);
+    const auto at = *plan.firstCenter;
+    const auto scene = SamplePractice(plan,at);
+    VRR_CHECK(scene.practice && scene.wall && scene.wall->bounds == plan.wall->bounds);
+    VRR_CHECK(scene.practiceTarget.head.x == Evaluate(plan.track,at).head.x);
+    for (const auto& t : scene.fixed) VRR_CHECK(!t.enabled);
+    for (const auto& t : scene.moving) VRR_CHECK(!t.enabled);
+    const auto restored = SampleScene(MakeLegacyScene(),at);
+    VRR_CHECK(!restored.practice && !restored.wall && restored.fixed[0].enabled && restored.moving[2].enabled);
 }

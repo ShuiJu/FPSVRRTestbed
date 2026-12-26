@@ -97,7 +97,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> agentPso_[2], idAgentPso_[2];
     Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer_;
     D3D12_VERTEX_BUFFER_VIEW vbv_{};
-    uint32_t vertexCount_ = 0;
+    uint32_t vertexCount_ = 0, doorBegin_ = 0, doorEnd_ = 0;
+    uint32_t wallBegin_ = 0, sphereBegin_ = 0, sphereEnd_ = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
     AgentMesh agents_[core::kTargetFactionCount];
 

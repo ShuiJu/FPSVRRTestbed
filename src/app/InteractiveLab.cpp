@@ -1,5 +1,6 @@
 #include "vrr/app/InteractiveLab.hpp"
 #include "vrr/core/BuiltinCaptureSamples.hpp"
+#include "vrr/core/AtomicOutputFile.hpp"
 #include "vrr/app/ReportPaths.hpp"
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <locale>
+#include <random>
 #include <nlohmann/json.hpp>
 #include <utility>
 
@@ -21,6 +23,7 @@ using namespace std::chrono_literals;
 using latency::ShouldBypassExternalFramePacer;
 
 constexpr size_t kSyntheticFrames = 4096;
+constexpr double kPeekSimplePreAimX = 1.27;
 
 std::string PathUtf8(const std::filesystem::path& path) {
     const auto text = path.u8string();
@@ -218,6 +221,26 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     constexpr Page legacyPages[] = {Page::Wave, Page::Latency, Page::Measurement, Page::Score, Page::Blind};
     session_.page = setup.workbenchPage.value_or(RouteScreenshotTab(setup.tab ?
         std::optional{legacyPages[static_cast<int>(*setup.tab)]} : std::nullopt));
+    fixtureSample_.reset();
+    if (setup.practiceFixture) {
+        const bool adad = setup.practiceFixture >= 4;
+        const auto plan = BuildPractice({adad ? PathKind::ReactiveADAD : PathKind::CoverPeek,5,1,false,false},6601);
+        const auto turn = std::find_if(plan.events.begin(),plan.events.end(),[](const auto& e) { return e.kind == PracticeEventKind::Turn; });
+        const auto at = adad ? (turn == plan.events.end() ? ToTimeNs(.5) : turn->time) :
+            setup.practiceFixture == 1 ? *plan.firstSilhouette-ToTimeNs(.020) :
+            setup.practiceFixture == 2 ? *plan.firstCenter+ToTimeNs(.020) : *plan.stop;
+        fixtureSample_ = SamplePractice(plan,at);
+        practiceView_ = {};
+        practiceView_.depth = 5;
+        practiceView_.remaining = Seconds(plan.track.duration-at);
+        practiceView_.sampled = setup.practiceFixture == 5;
+        practiceView_.error = 1.7;
+        practiceView_.signedYawError = -1.7;
+        practiceView_.peakError = 3.2;
+        practiceView_.onHeadPct = 72;
+        practiceView_.hitFeedback = true;
+    }
+    screenshotPracticeHud_ = setup.practiceFixture == 5;
     screenshotShell_ = setup.workbenchPage.has_value();
     visible_ |= screenshotShell_;
     if (setup.tab) console_.SelectTab(*setup.tab);
@@ -583,7 +606,7 @@ bool InteractiveLab::ConfigureBlindWaveform(const ExperimentPreset& preset) {
 }
 
 int64_t InteractiveLab::SampleInput(uint64_t& lastSeq) {
-    if (!raw_) return render::Dx12Context::QpcNow();
+    if (!raw_) return packets_.cut = render::Dx12Context::QpcNow();
     raw_->Sample(packets_);
     if (!packets_.active || packets_.generation != inputGeneration_) lastInputSeq_ = core::kEmptySequence;
     inputGeneration_ = packets_.generation;
@@ -604,7 +627,7 @@ SubjectView ProjectSubject(const MotionExperiment& motion, const BlindTabState& 
 LabConfig InteractiveLab::ReadConfig() const {
     return {ctx_.GetAdapterInfo().refreshHz, state_.wave.options.targetAvgFps, state_.wave.gpuTargetMs,
         session_.config.controlFps, state_.wave.fluctuationMode == FluctuationMode::Perfect,
-        state_.targetLock.human, state_.latency.sync == SyncMode::VRR_VSyncOn};
+        state_.targetLock.human, state_.latency.sync == SyncMode::VRR_VSyncOn, session_.config.practiceMode};
 }
 
 void InteractiveLab::RestoreActivity(double timeSec) {
@@ -630,13 +653,7 @@ void InteractiveLab::StopActivity(Activity activity, double timeSec, bool focusL
         state_.osltt.captureRunning = false;
         state_.osltt.status = "已停止采集。";
     }
-    if (activity == Activity::Practice || activity == Activity::Benchmark) {
-        if (practiceSamples_.size() == practiceSamples_.capacity())
-            std::rotate(practiceSamples_.begin(), practiceSamples_.begin() + static_cast<std::ptrdiff_t>(practiceOffset_),
-                        practiceSamples_.end());
-        FreezeReview(practiceCount_);
-        if (activity == Activity::Practice && practiceCount_) session_.hasResult = true;
-    }
+    if (activity == Activity::Practice || activity == Activity::Benchmark) practice_.reset();
     RestoreActivity(timeSec);
     if (raw_) raw_->SetSession(false);
     packets_.packets.clear();
@@ -652,10 +669,15 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         session_ = Reduce(session_, EditSetting{ReadConfig()}).state;
     if (const auto* start = std::get_if<StartSession>(&cmd); start &&
         (start->activity == Activity::Recording || start->activity == Activity::Practice ||
-         start->activity == Activity::Benchmark || (start->activity == Activity::Formal &&
+         (start->activity == Activity::Benchmark && start->practiceMode != PracticeMode::CausalDemo) || (start->activity == Activity::Formal &&
              state_.blind.cameraMode == BlindCameraMode::HeadTrack)) &&
          (!raw_ || GetForegroundWindow() != window_.GetHwnd())) {
         feedback_ = "此任务需要前台 PacketQpc 输入。";
+        return;
+    }
+    if (const auto* start = std::get_if<StartSession>(&cmd); start && practiceJob_.valid() &&
+        (start->activity == Activity::Practice || start->activity == Activity::Benchmark)) {
+        feedback_ = "上一段仍在评分，请稍候。";
         return;
     }
     const auto change = Reduce(session_, cmd);
@@ -706,15 +728,8 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
             state_.targetLock.enabled = false;
             state_.score.freeAim = true;
             motion_.Apply(state_, {}, timeSec);
-            practiceHuman_ = MakeLockPlan(LegacySine(MovingTargetId::Near5m, 1, 0), LockStyle::HumanLockV1,
-                6301, ToTimeNs(123));
-            practiceElapsed_ = practiceSampleAt_ = practiceHudAt_ = 0;
-            practiceLast_ = timeSec;
-            practiceHits_ = practiceCount_ = practiceOffset_ = 0;
-            practicePeak_ = 0;
-            practiceView_ = {};
-            practiceSamples_.clear();
-            reviewingScore_ = false;
+            hitFeedback_ = std::get<StartSession>(cmd).hitFeedback;
+            ArmPractice();
         }
         break;
     }
@@ -726,9 +741,9 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
             "已安全取消，未保存的草稿仍保留。";
         if (std::holds_alternative<CloseRequested>(cmd) && !session_.discardPrompt) Dispatch(CloseRequested{}, timeSec);
         break;
-    case Effect::Pause: feedback_ = "练习已暂停。"; break;
+    case Effect::Pause: practice_.reset(); feedback_ = "失焦：本段作废，继续时重新抽取。"; break;
     case Effect::Resume:
-        if (GetForegroundWindow() == window_.GetHwnd()) { practiceLast_ = timeSec; feedback_.clear(); }
+        if (GetForegroundWindow() == window_.GetHwnd()) { ArmPractice(); feedback_.clear(); }
         else session_ = Reduce(session_, FocusLost{}).state;
         break;
     case Effect::Vote: {
@@ -797,6 +812,11 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
                 presetDiff_ = "Cadence300：300 FPS / Perfect / VRR 请求 / 近靶拟人锁；整比负控 " +
                     std::to_string(static_cast<int>(std::lround(session_.config.controlFps))) + " FPS。";
                 break;
+            case Preset::PeekRT: case Preset::Reactive:
+                for (const auto& entry : kPracticePresets) if (preset->preset == entry.id)
+                    presetDiff_ = std::string(entry.name) + " v" + std::to_string(entry.version) + " · " +
+                        entry.hardware + " · " + entry.metric + " · " + entry.restriction + "。需另按开始。";
+                break;
             case Preset::ScoreCompare: break; // Read-only projection handled by ReviewScore.
             case Preset::Queue35:
                 state_.wave.gpuBound = calibratedGpu_;
@@ -816,8 +836,8 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         if (std::holds_alternative<SessionFinished>(cmd)) {
             RestoreActivity(timeSec);
             session_.visible = true;
-            if (prior == Activity::Benchmark) {
-                FreezeReview(practiceCount_);
+            if (prior == Activity::Benchmark || prior == Activity::Practice) {
+                practice_.reset();
                 session_.page = Page::Review;
             }
             if (prior == Activity::Formal) session_.page = Page::Blind;
@@ -953,58 +973,306 @@ bool InteractiveLab::RouteInput(double timeSec) {
     return priority <= Priority::Focus || priority == Priority::Start;
 }
 
+void InteractiveLab::ArmPractice() {
+    finalPracticeSample_.reset();
+    auto& run = practice_.emplace();
+    const auto mode = session_.plan.config.practiceMode;
+    const bool automatic = mode == PracticeMode::CausalDemo;
+    const bool simple = mode == PracticeMode::PeekSimple;
+    const bool cover = simple || mode == PracticeMode::PeekAcquisition;
+    std::random_device entropy;
+    const auto seed = (static_cast<uint64_t>(entropy()) << 32) | entropy();
+    run.plan = BuildPractice({cover ? PathKind::CoverPeek : PathKind::ReactiveADAD,0,simple ? 1 : 0,simple},seed);
+    run.session = session_.sessionId;
+    run.benchmark = session_.activity == Activity::Benchmark;
+    run.showFeedback = !automatic && !run.benchmark && hitFeedback_;
+    auto& d = run.score;
+    d.qpcHz = automatic ? ctx_.GetQpcFrequency() : raw_->Frequency();
+    d.meta.dpi = static_cast<uint32_t>(state_.score.dpi);
+    d.meta.sensitivity = state_.score.sensitivity;
+    d.meta.name = automatic ? "Reactive / passive" : simple ? "PeekRT / simple" : cover ? "PeekRT / acquisition" : "Reactive";
+    d.scene.track = run.plan.track.spec;
+    d.scene.targetId = run.plan.catchTrial ? UINT32_MAX : static_cast<uint32_t>(d.scene.track.id);
+    d.scene.layout = static_cast<uint32_t>(d.scene.track.kind);
+    d.scene.eyeX = run.plan.eye.x; d.scene.eyeY = run.plan.eye.y; d.scene.eyeZ = run.plan.eye.z;
+    d.scene.faction = static_cast<uint32_t>(state_.projection.targetFaction);
+    d.scene.width = ctx_.GetWidth(); d.scene.height = ctx_.GetHeight();
+    d.scene.fov4x3 = state_.projection.cs2FovDeg; d.scene.aspect = static_cast<uint32_t>(state_.projection.aspect);
+    d.plan.lighting = state_.osltt.lighting == render::LightingPreset::DarkStress ? ScoreLighting::DarkStress : ScoreLighting::BrightNeutral;
+    d.plan.motionSeed = SplitMix64(SplitMix64(seed));
+    if (run.plan.wall) d.plan.walls.push_back(*run.plan.wall);
+    for (const auto& k : run.plan.track.keys) d.keys.push_back({k,k.a == 0 ? (k.v0 == 0 ? 0u : 2u) : k.a*k.v0 < 0 ? 3u : 1u});
+    if (automatic) {
+        d.meta.quality = 0;
+        d.plan.tracker = ScoreTracker::CausalTrackerV1;
+        d.plan.params.assign(kCausalTrackerV1.begin(),kCausalTrackerV1.end());
+        run.automatic = BakeCausalTracker(run.plan.track,run.plan.eye,d.plan.motionSeed,run.plan.track.duration);
+        const auto start = QueryCausalTracker(run.automatic,0);
+        run.pose.yaw = start.yaw; run.pose.pitch = start.pitch;
+    } else {
+        run.generation = raw_->SetSession(true,true);
+        if (simple) {
+            // Fixed left/right choice is disclosed, never the start time or whether it is a catch.
+            const auto view = ComputeCameraLookAtPoint(0,0,{kPeekSimplePreAimX,1.6,run.plan.task.depth},run.plan.eye.y);
+            run.pose.yaw = view.yawDeg; run.pose.pitch = view.pitchDeg;
+        }
+    }
+    practiceView_ = {};
+    practiceView_.depth = run.plan.task.depth;
+    practiceView_.mode = mode;
+    practiceView_.warmup = true;
+    practiceView_.remaining = 3;
+    practiceView_.hitFeedback = run.showFeedback;
+    if (!run.benchmark && !automatic) {
+        for (auto it = practiceResults_.rbegin(); it != practiceResults_.rend(); ++it) {
+            if (it->kind != run.plan.task.kind || it->depth != run.plan.task.depth || it->simpleRt != simple || !it->valid) continue;
+            practiceView_.lastOnHeadPct = it->onHeadPct;
+            if (it->rtFromSample) practiceView_.lastRtMs = Seconds(*it->rtFromSample)*1000;
+            for (auto e = it->recovery.rbegin(); e != it->recovery.rend(); ++e) if (e->duration) {
+                practiceView_.lastRecoveryMs = Seconds(*e->duration)*1000; break;
+            }
+            break;
+        }
+    }
+}
+
+std::optional<SceneSample> InteractiveLab::PracticeSample() const {
+    if (fixtureSample_) return fixtureSample_;
+    if (!practice_ || session_.paused) return motion_.BoundPracticeSample();
+    if (practice_->finishing && finalPracticeSample_) return finalPracticeSample_;
+    const auto& run = *practice_;
+    auto sample = SamplePractice(run.plan,run.elapsed);
+    if (practiceView_.warmup) sample.practiceTarget.enabled = false;
+    if (run.showFeedback && run.flashAt)
+        sample.practiceTarget.hitMix = std::clamp(1-Seconds(run.elapsed-*run.flashAt)/.08,0.,1.);
+    return sample;
+}
+
 void InteractiveLab::UpdatePractice(double timeSec) {
-    if (session_.paused) return;
-    practiceElapsed_ += std::max(0.0, timeSec - practiceLast_);
-    practiceLast_ = timeSec;
-    const bool warmup = practiceElapsed_ < 3;
-    const double remaining = warmup ? 3 - practiceElapsed_ : 23 - practiceElapsed_;
-    if (!warmup && session_.activity == Activity::Benchmark && remaining <= 0) {
-        Dispatch(SessionFinished{session_.sessionId}, timeSec);
+    if (!practice_ || session_.paused) return;
+    auto& run = *practice_;
+    if (run.finishing) return;
+    auto& d = run.score;
+    const bool automatic = !run.automatic.nodes.empty();
+    const auto cut = packets_.cut;
+    if (!automatic && (!packets_.active || run.generation != packets_.generation || packets_.quality != PerPacket)) {
+        // Ignore the receiver's asynchronous arming transition but never tolerate loss after the episode began.
+        if (run.origin || (packets_.active && run.generation == packets_.generation) || !run.generation) {
+            Dispatch(CancelSession{},timeSec);
+            feedback_ = "逐包输入不连续：本段作废，未计分。";
+        }
         return;
     }
-    if (!warmup && practiceElapsed_ >= practiceSampleAt_) {
-        practiceSampleAt_ = practiceElapsed_ + .020;
-        const auto c = motion_.Camera(timeSec);
-        const auto time = practiceElapsed_;
-        const auto target = MovingTargetId::Near5m;
-        const auto sample = EvaluateHeadTrackingSample(c.moveOffsetX, c.moveOffsetZ, c.yawDeg, c.pitchDeg, target, time);
-        const auto ideal = ComputeCameraLookAtPoint(c.moveOffsetX, c.moveOffsetZ, sample.headCenter, c.eyeY);
-        // Repeat the baked baseline over a whole number of target periods. This keeps the
-        // target phase aligned in long free practice without growing or overrunning the bake.
-        const auto& track = practiceHuman_.track;
-        const double period = 2. * kPi / std::abs(track.spec.omega * track.spec.speed);
-        const double loop = std::floor(Seconds(track.duration) / period) * period;
-        const double fittedTime = loop > 0. ? std::fmod(time, loop) : std::min(time, Seconds(track.duration));
-        const auto human = QueryLock(practiceHuman_, ToTimeNs(fittedTime));
-        const auto error = std::remainder(ideal.yawDeg - c.yawDeg, 360.0);
-        practicePeak_ = std::max(practicePeak_, sample.angularErrorDeg);
-        ++practiceCount_;
-        practiceHits_ += sample.onHead;
-        const double elapsedMs = (practiceElapsed_ - 3) * 1000.;
-        const float packetAge = raw_ && packets_.active && !packets_.packets.empty() ? static_cast<float>(
-            1000. * Seconds(TickToNs(packets_.cut - packets_.packets.back().tick, raw_->Frequency()))) : -1.f;
-        const ui::PlotPoint point{static_cast<float>(ideal.yawDeg - error), static_cast<float>(ideal.yawDeg),
-            static_cast<float>(human.yawDeg), static_cast<float>(sample.angularErrorDeg),
-            wave_.liveCount ? wave_.live[(wave_.liveOffset + wave_.live.size() - 1) % wave_.live.size()] : 0,
-            elapsedMs, packetAge, elapsedMs, practiceCount_ - 1, sample.onHead};
-        if (practiceSamples_.size() < practiceSamples_.capacity()) practiceSamples_.push_back(point);
-        else {
-            practiceSamples_[practiceOffset_] = point;
-            practiceOffset_ = (practiceOffset_ + 1) % practiceSamples_.size();
+    if (!run.origin) {
+        run.origin = cut + static_cast<int64_t>(3*d.qpcHz);
+        run.dropped = packets_.dropped;
+        if (!automatic) { run.pose.wasd = packets_.initialWasd; run.pose.buttons = packets_.initialButtons; }
+    }
+    d.originQpc = *run.origin;
+    const auto tick = cut-*run.origin;
+    const auto elapsed = tick < 0 ? -TickToNs(-tick,d.qpcHz) : TickToNs(tick,d.qpcHz);
+    const auto initial = [&] {
+        run.initial = run.pose;
+        d.scene.yaw0 = run.initial.yaw; d.scene.pitch0 = run.initial.pitch;
+        d.scene.flags = run.initial.wasd | (static_cast<uint32_t>(run.initial.buttons) << 4);
+        practiceView_.warmup = false;
+    };
+    for (auto p : packets_.packets) {
+        if (automatic) break;
+        if (run.lastSeq != kEmptySequence && p.seq <= run.lastSeq) continue;
+        run.lastSeq = p.seq;
+        if (p.tick < *run.origin) {
+            if (p.flags & Applied) ApplyPacket(run.pose,p,d.meta.sensitivity,d.meta.mYaw,d.meta.mPitch);
+            continue;
         }
-        if (practiceElapsed_ >= practiceHudAt_) {
-            practiceView_.sampled = true;
-            practiceView_.error = sample.angularErrorDeg;
-            practiceView_.signedYawError = error;
-            practiceView_.peakError = practicePeak_;
-            practiceView_.onHeadPct = 100.0 * static_cast<double>(practiceHits_) / static_cast<double>(practiceCount_);
+        if (practiceView_.warmup) initial();
+        p.tick -= *run.origin;
+        const auto t = TickToNs(p.tick,d.qpcHz);
+        if (t > run.plan.track.duration) break;
+        if (d.packets.size() >= kMaxScoreRecords) { Dispatch(CancelSession{},timeSec); return; }
+        p.seq = d.packets.size();
+        d.packets.push_back(p);
+        if (!(p.flags & Applied)) continue;
+        ApplyPacket(run.pose,p,d.meta.sensitivity,d.meta.mYaw,d.meta.mPitch);
+        if (run.showFeedback && !run.killed && p.kind == PacketKind::Mouse && (p.buttons & 1u) && !(p.flags & Ambiguous) &&
+            (!run.lastFire || t-*run.lastFire >= ToTimeNs(.150))) {
+            run.lastFire = t;
+            if (EvaluateShot(SamplePractice(run.plan,t),AimFromAngles(run.plan.eye,run.pose.yaw,run.pose.pitch)) == ShotResult::Hit) {
+                run.flashAt = t;
+                run.killed = run.plan.task.kind == PathKind::CoverPeek;
+            }
         }
     }
-    if (practiceElapsed_ >= practiceHudAt_) {
-        practiceHudAt_ = practiceElapsed_ + .1;
-        practiceView_.warmup = warmup;
-        practiceView_.remaining = std::max(0., remaining);
+    if (elapsed < 0) {
+        practiceView_.remaining = -Seconds(elapsed);
+        return;
+    }
+    if (practiceView_.warmup) initial();
+    run.elapsed = std::min(elapsed,run.plan.track.duration);
+    run.finishing = elapsed >= run.plan.track.duration;
+    d.cuts.push_back({tick,d.packets.empty() ? kEmptySequence : d.packets.back().seq,d.cuts.size(),run.elapsed});
+    d.durationTicks = tick;
+    if (automatic) {
+        const auto camera = QueryCausalTracker(run.automatic,run.elapsed);
+        run.pose.yaw = camera.yaw; run.pose.pitch = camera.pitch;
+    }
+    if (run.elapsed >= run.hudAt) {
+        run.hudAt = run.elapsed+ToTimeNs(.1);
+        practiceView_.remaining = Seconds(run.plan.track.duration-run.elapsed);
+        if (run.showFeedback) {
+            const auto measurement = MeasureTracking(SamplePractice(run.plan,run.elapsed),
+                AimFromAngles(run.plan.eye,run.pose.yaw,run.pose.pitch),run.pose.yaw,run.pose.pitch);
+            practiceView_.sampled = measurement.hittable;
+            practiceView_.error = measurement.angular;
+            practiceView_.signedYawError = -measurement.yawError;
+            if (measurement.hittable) practiceView_.peakError = std::max(practiceView_.peakError,measurement.angular);
+        }
+    }
+}
+
+void InteractiveLab::ObservePracticeFrame(const FrameTrace& trace) {
+    if (!practice_ || practiceView_.warmup || !practice_->origin) return;
+    auto& run = *practice_;
+    if (trace.kind == FrameKind::Content && run.score.cuts.size() > run.lastObservedCut+1 &&
+        trace.cut-*run.origin == run.score.cuts.back().cutTick) {
+        const bool submitted = trace.hr == 0 && trace.presentIn >= trace.cut;
+        run.frames.push_back({run.elapsed,submitted ? std::optional{TickToNs(trace.presentIn-*run.origin,run.score.qpcHz)} : std::nullopt,
+            run.score.cuts.back().lastSeq,trace.contentId});
+        run.lastObservedCut = run.score.cuts.size()-1;
+    }
+    FinishPracticeIfReady();
+}
+
+void InteractiveLab::FinishPracticeIfReady() {
+    if (!practice_ || !practice_->origin || !practice_->finishing || practiceJob_.valid()) return;
+    finalPracticeSample_ = PracticeSample();
+    auto snapshot = std::move(*practice_);
+    // Keep the final scene and pose, but disarm capture before dispatching the one scoring job.
+    practice_.emplace();
+    practice_->finishing = true;
+    practice_->pose = snapshot.pose;
+    practice_->plan.eye = snapshot.plan.eye;
+    practice_->elapsed = snapshot.elapsed;
+    if (raw_) raw_->SetSession(false);
+    practiceJob_ = std::async(std::launch::async,[snapshot = std::move(snapshot),root = reportRoot_]() mutable {
+        return ScorePractice(std::move(snapshot),root);
+    });
+}
+
+InteractiveLab::PracticeResult InteractiveLab::ScorePractice(PracticeCapture run, const std::filesystem::path& root) {
+    auto& d = run.score;
+    auto metric = ScoreEpisode(run.plan,{d.qpcHz,run.elapsed,run.initial,d.packets,run.frames,
+        d.meta.sensitivity,d.meta.mYaw,d.meta.mPitch,true,run.automatic.nodes.empty() ? nullptr : &run.automatic});
+    for (const auto& e : run.plan.events) if (e.time <= run.elapsed)
+        d.plan.events.push_back({e.time,e.id,static_cast<uint32_t>(e.kind)});
+    for (const auto& click : metric.clicks) if (click.fired)
+        d.hits.push_back({d.packets[static_cast<size_t>(click.seq)].tick,click.seq,d.scene.targetId,static_cast<uint32_t>(click.world)});
+    const auto folder = ResolveReportPath(root,"practice-"+std::to_string(d.originQpc)+"-"+std::to_string(run.plan.track.spec.seed));
+    PracticeResult result{run.session,run.benchmark,std::move(metric),std::move(d),folder.value_or(std::filesystem::path{}),{},
+        std::move(run.frames),std::move(run.plan.events),run.plan.lowSpeed};
+    WritePracticeResult(result);
+    return result;
+}
+
+bool InteractiveLab::WritePracticeResult(PracticeResult& r) {
+    if (r.folder.empty()) { r.error = "无法解析练习报告路径。"; return false; }
+    if (!EnsureReportDirectory(r.folder,r.error)) return false;
+    using nlohmann::json;
+    const auto ns = [](const std::optional<TimeNs>& t) { return t ? json(*t) : json(nullptr); };
+    const auto num = [](const std::optional<double>& v) { return v ? json(*v) : json(nullptr); };
+    const auto& m = r.metric;
+    const auto presetId = m.kind == PathKind::CoverPeek ? Preset::PeekRT : Preset::Reactive;
+    const auto preset = std::find_if(std::begin(kPracticePresets),std::end(kPracticePresets),
+        [=](const PracticePreset& entry) { return entry.id == presetId; });
+    const json presetVersion = preset == std::end(kPracticePresets) ? json(nullptr) : json(preset->version);
+    json meta = {{"schema",1},{"preset_version",presetVersion},{"task",r.score.meta.name},{"depth_m",m.depth},{"side",m.side},
+        {"simple_rt",m.simpleRt},
+        {"benchmark",r.benchmark},{"blinded",false},{"display_evidence","not_measured"},{"input_quality",r.score.meta.quality},
+        {"model","parameterized CS2-style approximation"},{"valid",m.valid},{"complete",m.complete},{"catch",m.catchTrial},
+        {"false_alarm",m.falseAlarm},{"t_silhouette_analytic_ns",ns(m.tSilhouette)},{"t_geo_head10_ns",ns(m.tGeo)},
+        {"t_center_ns",ns(m.tCenter)},{"t_low_speed_ns",ns(r.lowSpeed)},{"t_sample_ns",ns(m.tSample)},
+        {"t_present_proxy_ns",ns(m.tPresent)},{"t_visible_ns",nullptr},{"t_down_ns",ns(m.tDown)},
+        {"RT_from_sample_ns",ns(m.rtFromSample)},{"RT_from_present_ns",ns(m.rtFromPresent)},
+        {"prepress_sample",m.prepressSample},{"prepress_present",m.prepressPresent},{"prepress_geometry",m.prepress},
+        {"first_shot_hit",m.firstShotHit},{"right_censored",m.rightCensored},{"TTK_ns",ns(m.timeToKill)},
+        {"lock_head_ns",ns(m.lockHead)},{"followup_ns",m.followup},{"on_head_pct",num(m.onHeadPct)},{"rms_deg",num(m.rms)},
+        {"submitted_on_head_pct",num(m.submittedOnHeadPct)},{"submitted_rms_deg",num(m.submittedRms)},
+        {"commands",m.commands},{"forced_commands",m.forcedCommands}};
+    meta["recovery"] = json::array();
+    for (const auto& e : m.recovery) meta["recovery"].push_back({{"anchor_ns",e.anchor},{"recovery_ns",ns(e.duration)},
+        {"never_lost",e.neverLost},{"censored",e.censored},{"overshoot_deg",e.overshoot},{"endpoint_overshoot_deg",e.endpointOvershoot}});
+    AtomicOutputFile sessionFile(r.folder/"session.json"), framesFile(r.folder/"frames.csv"),
+        eventsFile(r.folder/"events.csv"), trialsFile(r.folder/"trials.csv"), trackingFile(r.folder/"tracking.csv");
+    auto& session = sessionFile.Stream(); auto& frames = framesFile.Stream(); auto& events = eventsFile.Stream();
+    auto& trials = trialsFile.Stream(); auto& tracking = trackingFile.Stream();
+    for (auto* stream : {&session,&frames,&events,&trials,&tracking}) stream->imbue(std::locale::classic());
+    session << meta.dump(2) << '\n';
+    frames << "content_id,external_content_id,sample_ns,present_proxy_ns,last_seq\n";
+    for (size_t i = 0; i < r.frames.size(); ++i) {
+        const auto& f = r.frames[i];
+        frames << i+1 << ',' << f.contentId << ',' << f.sample << ',';
+        if (f.present) frames << *f.present;
+        frames << ',';
+        if (f.lastSeq != kEmptySequence) frames << f.lastSeq;
+        frames << '\n';
+    }
+    events << "event,event_ns,id,command_ns,target_speed20_ns,forced,paused,world_result,submitted_proxy,cooldown,fired\n";
+    for (const auto& e : r.events) {
+        events << static_cast<uint32_t>(e.kind) << ',' << e.time << ',' << e.id << ',' << e.command << ',';
+        if (e.twentyPct) events << *e.twentyPct;
+        events << ',' << e.forced << ',' << e.paused << ",,,,\n";
+    }
+    for (const auto& c : m.clicks) {
+        events << "click," << c.at << ',' << c.seq << ",,,,," << static_cast<uint32_t>(c.world) << ',';
+        if (c.submittedFrame) events << static_cast<uint32_t>(*c.submittedFrame);
+        events << ',' << c.cooldown << ',' << c.fired << '\n';
+    }
+    trials << "depth_m,side,simple_rt,valid,catch,prepress_sample,prepress_present,first_shot_hit,right_censored,RT_from_sample_ns,RT_from_present_ns,TTK_ns\n"
+           << m.depth << ',' << m.side << ',' << (m.simpleRt ? "true" : "false") << ',' << m.valid << ','
+           << m.catchTrial << ',' << m.prepressSample << ',' << m.prepressPresent
+           << ',' << m.firstShotHit << ',' << m.rightCensored << ',';
+    for (const auto t : {m.rtFromSample,m.rtFromPresent}) { if (t) trials << *t; trials << ','; }
+    if (m.timeToKill) trials << *m.timeToKill;
+    trials << '\n';
+    tracking << "begin_ns,end_ns,hittable,on_head,error_deg,yaw_error_unwrapped_deg,pitch_error_deg,error_head_radii,target_yaw_deg,target_yaw_rate_deg_per_s\n";
+    tracking << std::setprecision(12);
+    double unwrapped = m.tracking.empty() ? 0. : m.tracking.front().point.yawError;
+    for (const auto& interval : m.tracking) {
+        const auto& p = interval.point;
+        unwrapped += std::remainder(p.yawError-unwrapped,360.);
+        tracking << interval.begin << ',' << interval.end << ',' << p.hittable << ',' << p.onHead << ',' << p.angular
+                 << ',' << unwrapped << ',' << p.pitchError << ',' << p.normalized << ',' << p.targetYaw << ',' << p.targetYawRate << '\n';
+    }
+    const auto files = {&sessionFile,&framesFile,&eventsFile,&trialsFile,&trackingFile};
+    for (auto* file : files) if (!file->Seal(r.error)) return false;
+    if (!SaveScoreV2(r.folder/"episode.vrrscore",r.score,&r.error)) return false;
+    for (auto* file : files) if (!file->Commit(r.error)) return false;
+    return true;
+}
+
+void InteractiveLab::CollectPractice(double timeSec) {
+    if (!practiceJob_.valid() || practiceJob_.wait_for(0s) != std::future_status::ready) return;
+    const bool awaitingResult = practice_ && practice_->finishing && !practice_->origin && !session_.paused &&
+        (session_.activity == Activity::Practice || session_.activity == Activity::Benchmark);
+    try {
+        auto result = practiceJob_.get();
+        if (!awaitingResult || result.session != session_.sessionId) return;
+        const bool automatic = result.score.plan.tracker == ScoreTracker::CausalTrackerV1;
+        reviewPracticeMode_ = automatic ? 2 : result.benchmark ? 1 : 0;
+        auto& history = automatic ? causalResults_ : result.benchmark ? benchmarkResults_ : practiceResults_;
+        auto tracking = std::exchange(result.metric.tracking,{});
+        auto clicks = std::exchange(result.metric.clicks,{});
+        history.push_back(result.metric);
+        result.metric.tracking = std::move(tracking);
+        result.metric.clicks = std::move(clicks);
+        latestPractice_ = std::move(result);
+        practiceSamples_.clear(); reviewingScore_ = false; FreezeReview(0);
+        feedback_ = latestPractice_->error.empty() ? "已保存：" + ReportPathUtf8(latestPractice_->folder) : latestPractice_->error;
+        Dispatch(SessionFinished{session_.sessionId},timeSec);
+    } catch (const std::exception& e) {
+        if (!awaitingResult) return;
+        feedback_ = e.what();
+        Dispatch(SessionFinished{session_.sessionId,false},timeSec);
     }
 }
 
@@ -1014,14 +1282,22 @@ ui::WorkbenchView InteractiveLab::MakeWorkbenchView() const {
     double sum = 0;
     for (size_t i = 0; i < count; ++i) sum += wave_.live[i];
     const bool reviewing = session_.page == Page::Review && session_.activity == Activity::Idle;
+    auto practiceView = practiceView_;
+    if (session_.activity == Activity::Idle && !screenshotPracticeHud_) practiceView.mode = session_.config.practiceMode;
+    const auto latestMode = latestPractice_ && latestPractice_->metric.kind == PathKind::CoverPeek ?
+        (latestPractice_->metric.simpleRt ? PracticeMode::PeekSimple : PracticeMode::PeekAcquisition) : PracticeMode::Reactive;
     return {{session_.activity, session_.page, session_.paused, session_.aborted, session_.discardPrompt,
         session_.previousPreset.has_value(), session_.draftDirty, session_.pendingPreset, feedback_},
         {ctx_.GetWidth(), ctx_.GetHeight(), ctx_.GetAdapterInfo().refreshHz, state_.wave.options.targetAvgFps,
             sum > 0 ? 1000. * static_cast<double>(count) / sum : 0., state_.osltt.captureAvailable},
         {raw_ ? "PacketQpc · 仅前台" : "未注册逐包输入", raw_.has_value()}, reportPath_, presetDiff_, subject,
-        state_.blind.hud.segmentIndex, practiceView_, reviewing ? std::span<const ui::PlotPoint>(practiceSamples_) :
+        state_.blind.hud.segmentIndex, practiceView, reviewing ? std::span<const ui::PlotPoint>(practiceSamples_) :
             std::span<const ui::PlotPoint>{}, state_.blind.result.has_value(), state_.osltt.captureAvailable,
-        !interactive_ && !screenshotShell_, reviewSummary_};
+        !interactive_ && !screenshotShell_, reviewSummary_, reviewing ?
+            (reviewPracticeMode_ == 1 ? std::span<const EpisodeMetrics>(benchmarkResults_) :
+             reviewPracticeMode_ == 2 ? std::span<const EpisodeMetrics>(causalResults_) : std::span<const EpisodeMetrics>(practiceResults_)) :
+            std::span<const EpisodeMetrics>{}, reviewPracticeMode_,session_.practicePresetRevision,
+        latestPractice_ ? latestPractice_->session : 0,latestMode};
 }
 
 bool InteractiveLab::BuildScoreReview(const core::ScoreDocument& score) {
@@ -1052,10 +1328,6 @@ void InteractiveLab::FreezeReview(size_t total) {
     errors.reserve(practiceSamples_.size());
     for (const auto& p : practiceSamples_) errors.push_back(p.error);
     if (errors.empty()) return;
-    if (!reviewingScore_ && practiceCount_) {
-        practiceView_.onHeadPct = 100. * static_cast<double>(practiceHits_) / static_cast<double>(practiceCount_);
-        practiceView_.peakError = practicePeak_;
-    }
     std::sort(errors.begin(), errors.end());
     reviewSummary_.maxError = errors.back();
     constexpr double levels[] = {.50, .90, .95};
@@ -1072,6 +1344,8 @@ void InteractiveLab::FreezeReview(size_t total) {
 }
 
 void InteractiveLab::ExportReview() {
+    if (latestPractice_ && !latestPractice_->error.empty() && WritePracticeResult(*latestPractice_))
+        feedback_ = "已保存：" + ReportPathUtf8(latestPractice_->folder);
     if (state_.blind.result) { ExportBlindSession(true); ExportBlindSession(false); feedback_ = state_.blind.status; }
     if (state_.osltt.captureAvailable) { ExportCapture(true); ExportCapture(false); feedback_ = state_.osltt.status; }
     if (practiceSamples_.empty()) return;
@@ -1130,7 +1404,8 @@ void InteractiveLab::PrepareFrame(double timeSec) {
             scene_.SetProjection(motion_.LastBlindMeta().cs2FovDeg, motion_.BlindAspectPreset());
         }
         UpdateBoundScene();
-        if (motion_.ShowsBlindHud()) console_.Build(state_, ui::ConsoleUiMode::BlindHudOnly, MakeWorkbenchView());
+        if (screenshotPracticeHud_) console_.Build(state_, ui::ConsoleUiMode::PracticeHudOnly, MakeWorkbenchView());
+        else if (motion_.ShowsBlindHud()) console_.Build(state_, ui::ConsoleUiMode::BlindHudOnly, MakeWorkbenchView());
         else if (visible_) {
             if (console_.ActiveTab() == ui::ConsoleTab::Latency) state_.latency.telemetry = backend_.PollTelemetry();
             console_.Build(state_, ui::ConsoleUiMode::Normal, MakeWorkbenchView());
@@ -1139,6 +1414,7 @@ void InteractiveLab::PrepareFrame(double timeSec) {
     }
     bool blocked = RouteInput(timeSec);
     CollectCapture();
+    CollectPractice(timeSec);
     if (window_.ShouldQuit()) { console_.SkipFrame(); return; }
     const bool foreground = GetForegroundWindow() == window_.GetHwnd();
     if (!foreground && (session_.activity == Activity::Formal || session_.activity == Activity::Benchmark ||
@@ -1146,11 +1422,13 @@ void InteractiveLab::PrepareFrame(double timeSec) {
         Dispatch(FocusLost{}, timeSec);
         blocked = true;
     }
+    // If the previous frame never called ObservePracticeFrame, finish without inventing a submit.
+    FinishPracticeIfReady();
     if (!session_.paused) motion_.Advance(state_, timeSec);
     bool controlled = foreground && !session_.paused &&
         ((!visible_ && session_.activity != Activity::Formal && session_.activity != Activity::Playback) ||
             motion_.AllowsBlindHeadTrackInput());
-    if (raw_ && !blocked && controlled) {
+    if (raw_ && !blocked && controlled && !practice_) {
         motion_.ReadPackets(state_, packets_, raw_->Frequency(), controlled);
         if (packets_.active && session_.activity == Activity::Idle && session_.page == Page::Measurement)
             requestFlash_ |= SummarizePackets(packets_).leftButtonClicked;
@@ -1170,7 +1448,7 @@ void InteractiveLab::PrepareFrame(double timeSec) {
             session_.page = Page::Score;
         }
         break;
-    case Activity::Practice: case Activity::Benchmark: UpdatePractice(timeSec); break;
+    case Activity::Practice: case Activity::Benchmark: if (!blocked) UpdatePractice(timeSec); break;
     default: break;
     }
     if (timeSec >= nextTelemetrySec_ && session_.activity == Activity::Idle &&
@@ -1219,7 +1497,7 @@ void InteractiveLab::PrepareFrame(double timeSec) {
     controlled = activeForeground && !session_.paused && !session_.fileOpen &&
         ((!visible_ && session_.activity != Activity::Formal && session_.activity != Activity::Playback) ||
             motion_.AllowsBlindHeadTrackInput());
-    if (raw_) raw_->SetSession(controlled);
+    if (raw_) raw_->SetSession(controlled && (!practice_ || (!practice_->finishing && practice_->automatic.nodes.empty())));
     window_.SetClientCursorHidden(activeForeground && !session_.paused &&
         (motion_.SuppressesConsole() || (!visible_ && !motion_.AwaitsVote())));
     UpdateStimulus(timeSec);
@@ -1230,6 +1508,8 @@ void InteractiveLab::RenderConsole() { console_.Render(ctx_); }
 bool InteractiveLab::IsBlack() const { return interactive_ && (motion_.MasksScene() || session_.subject.phase == PublicPhase::Invalid); }
 
 bool InteractiveLab::AllowsOpticalOverlay() const {
+    // Cover screenshot fixtures must expose an uncontaminated wall-center ROI.
+    if (fixtureSample_ && fixtureSample_->wall) return false;
     if (session_.subject.phase == PublicPhase::Invalid) return false;
     return motion_.ShowsBlindCrosshair() || session_.activity == Activity::Practice || session_.activity == Activity::Benchmark ||
            (motion_.ActivePreset() == nullptr && (!motion_.SuppressesConsole() || motion_.IsFlickActive()));
@@ -1241,12 +1521,14 @@ bool InteractiveLab::AllowsFlashTrigger() const {
 }
 
 double InteractiveLab::SceneTime(double normalTimeSec) const {
-    if (session_.activity == Activity::Practice || session_.activity == Activity::Benchmark) return practiceElapsed_;
+    if (practice_) return Seconds(practice_->elapsed);
     return motion_.SceneTime(normalTimeSec);
 }
 
 render::SceneCameraInput InteractiveLab::Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked,
                                                 std::optional<DemoLockProbe>* probe) const {
+    if (fixtureSample_) return {};
+    if (practice_) return {practice_->pose.yaw,practice_->pose.pitch,0,0,practice_->plan.eye.y};
     const auto c = motion_.Camera(normalTimeSec, locked, probe);
     return {c.yawDeg, c.pitchDeg, c.moveOffsetX, c.moveOffsetZ, c.eyeY};
 }

@@ -71,6 +71,8 @@ struct TargetPoint3D {
     double z = 0.0;
 };
 
+using Eye = TargetPoint3D;
+
 struct TargetLockAngles {
     double yawDeg = 0.0;
     double pitchDeg = 0.0;
