@@ -16,22 +16,6 @@ namespace {
 constexpr char kMagic[8] = {'V', 'R', 'R', 'S', 'C', 'O', 'R', 'E'};
 constexpr uint32_t kVersion = 1;
 
-uint32_t Crc32(const uint8_t* data, size_t len) {
-    static uint32_t table[256];
-    static bool init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        init = true;
-    }
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFFu;
-}
-
 template <typename T>
 void AppendPod(std::vector<uint8_t>& buf, const T& v) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
@@ -95,7 +79,7 @@ bool SaveVrrScore(const std::string& path, const InputScoreData& score) {
         uint8_t pad[3] = {0, 0, 0};
         buf.insert(buf.end(), pad, pad + 3);
     }
-    const uint32_t crc = Crc32(buf.data(), buf.size());
+    const uint32_t crc = ScoreCrc32(buf);
     AppendPod(buf, crc);
 
     std::ofstream out;
@@ -111,18 +95,26 @@ bool SaveVrrScore(const std::string& path, const InputScoreData& score) {
 }
 
 bool LoadVrrScore(const std::string& path, InputScoreData& outScore, std::string* outError) {
+    try {
+        return LoadVrrScorePath(std::filesystem::path(std::u8string(path.begin(), path.end())), outScore, outError);
+    } catch (const std::filesystem::filesystem_error&) {
+        if (outError) *outError = "invalid UTF-8 path";
+        return false;
+    }
+}
+
+bool LoadVrrScorePath(const std::filesystem::path& path, InputScoreData& outScore, std::string* outError) {
     auto fail = [&](const std::string& msg) {
         if (outError) *outError = msg;
         return false;
     };
-    std::ifstream in;
-    try {
-        in.open(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
-    } catch (const std::filesystem::filesystem_error&) {
-        return fail("invalid UTF-8 path");
-    }
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) return fail("cannot open file");
-    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto bytes = in.tellg();
+    if (bytes < 0 || bytes > 256 * 1024 * 1024) return fail("invalid file size");
+    std::vector<uint8_t> buf(static_cast<size_t>(bytes));
+    if (!in.seekg(0).read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size())))
+        return fail("cannot read file");
     if (buf.size() < 8 + 4) return fail("file too small");
     if (std::memcmp(buf.data(), kMagic, 8) != 0) return fail("bad magic");
 
@@ -139,7 +131,7 @@ bool LoadVrrScore(const std::string& path, InputScoreData& outScore, std::string
     if (!ReadPod(buf, off, sc.meta.mYaw)) return fail("truncated mYaw");
     if (!ReadPod(buf, off, sc.meta.pollingHz)) return fail("truncated pollingHz");
     if (!ReadPod(buf, off, nameLen)) return fail("truncated nameLen");
-    if (nameLen > buf.size() - off) return fail("name length out of range");
+    if (nameLen > 4096 || nameLen > buf.size() - off) return fail("name length out of range");
     sc.meta.name.assign(reinterpret_cast<const char*>(buf.data() + off), nameLen);
     off += nameLen;
     if (!ReadPod(buf, off, count)) return fail("truncated sampleCount");
@@ -147,12 +139,12 @@ bool LoadVrrScore(const std::string& path, InputScoreData& outScore, std::string
     const uint64_t remaining = buf.size() - off;
     if (remaining < 4) return fail("truncated crc");
     const size_t payloadEnd = buf.size() - 4;
-    if (count > (payloadEnd - off) / 20) return fail("sample count exceeds file size");
+    if (count > 5000000 || count > (payloadEnd - off) / 20) return fail("sample count exceeds file size");
     if (off + count * 20 != payloadEnd) return fail("size mismatch");
 
     uint32_t expectedCrc = 0;
     std::memcpy(&expectedCrc, buf.data() + payloadEnd, 4);
-    const uint32_t actualCrc = Crc32(buf.data(), payloadEnd);
+    const uint32_t actualCrc = ScoreCrc32(std::span(buf).first(payloadEnd));
     if (expectedCrc != actualCrc) return fail("crc mismatch");
 
     sc.samples.resize(static_cast<size_t>(count));
@@ -165,6 +157,9 @@ bool LoadVrrScore(const std::string& path, InputScoreData& outScore, std::string
         if (i > 0 && s.timestampUs < sc.samples[static_cast<size_t>(i - 1)].timestampUs)
             return fail("sample timestamps are out of order");
     }
+    if (!std::isfinite(sc.meta.sensitivity * sc.meta.mYaw) || sc.meta.sensitivity <= 0 ||
+        sc.meta.mYaw <= 0 || !std::isfinite(sc.meta.pollingHz) || sc.meta.pollingHz < 0 ||
+        (!sc.samples.empty() && sc.samples.back().timestampUs > INT64_MAX / 1000)) return fail("invalid v1 metadata");
     outScore = std::move(sc);
     if (outError) outError->clear();
     return true;

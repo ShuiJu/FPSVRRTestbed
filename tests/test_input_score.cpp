@@ -1,3 +1,4 @@
+#include "vrr/core/ScoreV2.hpp"
 #include "TestHarness.hpp"
 #include "vrr/core/InputScore.hpp"
 
@@ -408,4 +409,19 @@ VRR_TEST(input_score, builtin_scores_valid) {
     }
     VRR_CHECK(sawA);
     VRR_CHECK(sawD);
+}
+
+VRR_TEST(input_score, version_one_read_only_pitch_adapter) {
+    using namespace vrr::core;
+    InputScoreData source;
+    source.meta.sensitivity = .4;
+    source.samples = {{0,0,0,0},{1000,0,10,0}};
+    const std::string path = "vrr_v1_pitch_test.vrrscore";
+    VRR_CHECK(SaveVrrScore(path,source));
+    ScoreDocument doc;
+    std::string error;
+    VRR_CHECK(LoadScoreDocument(std::filesystem::path(path),doc,error) && doc.version == 1);
+    VRR_CHECK_NEAR(ReplayAt(doc,1000000,ReplayClock::EventTime).camera.pitch,-.088,1e-14);
+    std::error_code ec;
+    std::filesystem::remove(path,ec);
 }

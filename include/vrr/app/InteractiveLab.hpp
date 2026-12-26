@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vrr/app/MotionExperiment.hpp"
+#include "vrr/app/Win32Window.hpp"
 #include "vrr/core/LoadModulator.hpp"
 #include "vrr/render/SyntheticGpuLoad.hpp"
 
@@ -14,7 +15,7 @@ class InteractiveLab {
 public:
     InteractiveLab(render::Dx12Context& ctx, Win32Window& window, render::ShootingRangeScene& scene,
                    render::OslttFlashOverlay& overlay, render::SyntheticGpuLoad& load,
-                   latency::ILowLatencyBackend& backend);
+                   latency::ILowLatencyBackend& backend, std::filesystem::path reportRoot);
     ~InteractiveLab();
 
     bool Initialize(std::string* outError);
@@ -46,11 +47,13 @@ public:
         bool blindCountdownPreview = false;
         bool blindHeadTrackPreview = false;
         bool humanLock = false;
+        int scoreFixture = 0;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
     void Pace();
-    void PrepareFrame(double timeSec, const RawInputSnapshot& input);
+    void SampleInput();
+    void PrepareFrame(double timeSec);
     void RenderConsole();
     bool IsBlack() const;
     bool AllowsOpticalOverlay() const;
@@ -105,7 +108,8 @@ private:
     void CollectCapture();
     void ExportCapture(bool json);
     void ExportBlindSession(bool json);
-    static CaptureResult Capture(std::stop_token stop);
+    static CaptureResult Capture(std::stop_token stop, const std::filesystem::path& reportRoot);
+    void UpdateBoundScene();
 
     render::Dx12Context& ctx_;
     Win32Window& window_;
@@ -116,6 +120,10 @@ private:
     ui::DebugConsoleUI console_;
     ui::ConsoleState state_;
     MotionExperiment motion_;
+    std::filesystem::path reportRoot_;
+    std::optional<RawInputSource> raw_;
+    core::PacketBatch packets_;
+    std::string lastScorePath_;
     core::FramePacer pacer_;
     Waveform wave_;
     std::future<CaptureResult> captureResult_;

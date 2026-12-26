@@ -19,6 +19,7 @@ struct SceneCameraInput {
     double pitchDeg = 0.0;
     double moveOffsetX = 0.0; // meters, clamped small
     double moveOffsetZ = 0.0; // meters
+    double eyeY = core::kCameraEyeY;
 };
 
 class ShootingRangeScene {

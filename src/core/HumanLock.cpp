@@ -41,11 +41,11 @@ double Smooth(double u) {
 double SmoothRate(double u) { return 30 * u * u * (1 - u) * (1 - u); }
 
 LockNode Ideal(const HumanParams& p, const TargetState& t) noexcept {
-    const auto angle = ComputeCameraLookAtPoint(p.eyeX, p.eyeZ, t.head);
+    const auto angle = ComputeCameraLookAtPoint(p.eyeX, p.eyeZ, t.head, p.eyeY);
     // The bake requires the fixed eye to be in front of the track (z > 0 here),
     // so atan2 already stays on one continuous yaw branch.
     const double x = t.head.x - p.eyeX, z = t.head.z - p.eyeZ;
-    const double y = t.head.y - kCameraEyeY, r = std::hypot(x, z);
+    const double y = t.head.y - p.eyeY, r = std::hypot(x, z);
     const double vx = t.velocity.x;
     return {{angle.yawDeg, r > 1e-9 ? kDeg * z * vx / (r * r) : 0},
             {angle.pitchDeg, r > 1e-9 && std::abs(angle.pitchDeg) < 85
@@ -104,12 +104,13 @@ LockTurn BakeTurn(const HumanCurve& c, const TurnEvent& event, TimeNs lo, TimeNs
     const double sign = event.incomingSign;
     const double theta = Ideal(c.params, Evaluate(c.track, t)).yaw.x;
     const uint64_t j = static_cast<uint64_t>(event.id) * 32;
-    const double L = c.params.latency.value_or(Tri(.08, .12, .16, stream.U(j)));
-    const double D = Tri(1.5, 1.8, 2.2, stream.U(j + 1));
-    const double B = c.params.brake.value_or(std::lerp(450., 620., stream.U(j + 2)));
-    const double H = c.params.hold.value_or(Tri(.04, .06, .10, stream.U(j + 3)));
-    const double A = std::lerp(340., 510., stream.U(j + 4));
-    const double F = std::lerp(235., 437., stream.U(j + 5));
+    const auto& p = c.params.profile.values;
+    const double L = c.params.latency.value_or(Tri(p[5] / 1000, p[6] / 1000, p[7] / 1000, stream.U(j)));
+    const double D = Tri(p[8], p[9], p[10], stream.U(j + 1));
+    const double B = c.params.brake.value_or(std::lerp(p[11], p[12], stream.U(j + 2)));
+    const double H = c.params.hold.value_or(Tri(p[13] / 1000, p[14] / 1000, p[15] / 1000, stream.U(j + 3)));
+    const double A = std::lerp(p[16], p[17], stream.U(j + 4));
+    const double F = std::lerp(p[18], p[19], stream.U(j + 5));
     const double v0 = 2 * D / (L + std::sqrt(L * L + 2 * D / B));
     const double nominalV = Clamp(A * std::lerp(.10, .14, stream.U(j + 6)), 27, 48);
     LockTurn turn;
@@ -228,6 +229,13 @@ HumanCurve BakeHumanLock(const CompiledTrack& track, const HumanParams& params, 
         !valid(params.latency, .08, .16) || !valid(params.hold, .04, .1) || !valid(params.brake, 450, 620)) {
         throw std::invalid_argument("HumanLockV1 requires a bounded passive LegacySine plan and supported parameters");
     }
+    const auto& p = params.profile.values;
+    // Limits of the numerical bake, not of the PLAN metadata reader.
+    const auto ordered = [&](size_t i) { return p[i] <= p[i+1] && p[i+1] <= p[i+2] && p[i] < p[i+2]; };
+    if (!std::isfinite(params.eyeY) || !std::ranges::all_of(p, [](double v) { return v >= 1e-3 && v <= 1e6; }) ||
+        !ordered(5) || !ordered(8) || !ordered(13) || !(p[11] < p[12] && p[16] < p[17] && p[18] < p[19])) {
+        throw std::invalid_argument("HumanLockV1 profile is outside the numerical bake limits");
+    }
     HumanCurve c{track, params, pairSeed, duration, {}, {}};
     const Stream yaw(pairSeed, 2), nudges(pairSeed, 3), pitch(pairSeed, 4), turns(pairSeed, 5);
     struct Nudge { double start = -2, width = 0, amplitude = 0; };
@@ -239,9 +247,10 @@ HumanCurve BakeHumanLock(const CompiledTrack& track, const HumanParams& params, 
     uint64_t nudgeId = 0;
     auto next = nextNudge(-2, nudgeId++);
     Nudge active, previous;
-    const double yr = std::exp(-kH / .041), yf = std::exp(-kH / .012), er = std::exp(-kH / .18);
-    const double pr = std::exp(-kH / .30), pf = std::exp(-kH / .045);
-    const double ySigma = .16 * std::sqrt(1 - yr * yr), pSigma = .235 * std::sqrt(1 - pr * pr);
+    const double yr = std::exp(-kH / (p[0] / 1000)), yf = std::exp(-kH / (p[2] / 1000));
+    const double er = std::exp(-kH / (p[4] / 1000));
+    const double pr = std::exp(-kH / (p[20] / 1000)), pf = std::exp(-kH / (p[22] / 1000));
+    const double ySigma = p[1] * std::sqrt(1 - yr * yr), pSigma = p[21] * std::sqrt(1 - pr * pr);
     double yu = 0, ylp = 0, e = 0, pu = 0, plp = 0;
     const auto last = (duration + kStep - 1) / kStep;
     c.grid.resize(static_cast<size_t>(last + 1));
@@ -269,7 +278,7 @@ HumanCurve BakeHumanLock(const CompiledTrack& track, const HumanParams& params, 
             c.grid[index] = ideal;
         }
         const auto j = static_cast<uint64_t>(i + kWarmup / kStep);
-        e = er * e + .18 * (1 - er) * ideal.yaw.v * Clamp(ylp, -.35, .35);
+        e = er * e + .18 * (1 - er) * ideal.yaw.v * Clamp(ylp, -p[3], p[3]);
         yu = yr * yu + ySigma * yaw.Normal(j);
         ylp = yf * ylp + (1 - yf) * yu;
         pu = pr * pu + pSigma * pitch.Normal(j);

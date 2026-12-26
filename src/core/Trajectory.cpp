@@ -123,8 +123,7 @@ SceneSample SampleScene(const ScenePlan& plan, TimeNs elapsed, std::span<const H
                 const double u = (wall.z - plan.eyeZ) / (state.head.z - plan.eyeZ);
                 if (u <= 0 || u >= 1) continue;
                 const double x = std::lerp(plan.eyeX, state.head.x, u);
-                // If eyeY becomes configurable, use the same eye height as the camera.
-                const double y = std::lerp(kCameraEyeY, state.head.y, u);
+                const double y = std::lerp(plan.eyeY, state.head.y, u);
                 if (x >= wall.x0 && x <= wall.x1 && y >= wall.y0 && y <= wall.y1) {
                     state.exposed = false;
                     break;

@@ -161,14 +161,18 @@ inline const StaticTargetDesc& GetStaticTargetDesc(MovingTargetId id) {
     return kStaticTargets[index];
 }
 
-inline TargetLockAngles ComputeCameraLookAtPoint(double eyeX, double eyeZ, const TargetPoint3D& tp) {
+inline TargetLockAngles ComputeCameraLookAtPoint(double eyeX, double eyeZ, const TargetPoint3D& tp, double eyeY) {
     const double dx = tp.x - eyeX;
-    const double dy = tp.y - kCameraEyeY;
+    const double dy = tp.y - eyeY;
     const double dz = tp.z - eyeZ;
     const double horiz = std::hypot(dx, dz);
     const double yawDeg = (horiz > 1e-9) ? std::atan2(dx, dz) * (180.0 / kPi) : 0.0;
     const double pitchDeg = Clamp(std::atan2(dy, std::max(horiz, 1e-9)) * (180.0 / kPi), -85.0, 85.0);
     return {yawDeg, pitchDeg, tp};
+}
+
+inline TargetLockAngles ComputeCameraLookAtPoint(double eyeX, double eyeZ, const TargetPoint3D& tp) {
+    return ComputeCameraLookAtPoint(eyeX, eyeZ, tp, kCameraEyeY);
 }
 
 inline TargetLockAngles ComputeCameraLookAtTarget(double eyeX, double eyeZ, MovingTargetId id, double animTimeSec) {
@@ -361,7 +365,7 @@ inline Mat4 MultiplyMat4(const Mat4& a, const Mat4& b) {
 
 // View matrix stores basis vectors r, u, f in COLUMNS so that p * V yields
 // (dot(p - eye, r), dot(p - eye, u), dot(p - eye, f)).
-inline Mat4 BuildViewMatrix(double yawDeg, double pitchDeg, double moveX, double moveZ) {
+inline Mat4 BuildViewMatrix(double yawDeg, double pitchDeg, double moveX, double moveZ, double eyeY) {
     const double yaw = yawDeg * kPi / 180.0;
     const double pitch = pitchDeg * kPi / 180.0;
     const double cy = std::cos(yaw);
@@ -392,7 +396,7 @@ inline Mat4 BuildViewMatrix(double yawDeg, double pitchDeg, double moveX, double
     const double uz = fx * ry - fy * rx;
 
     const double ex = moveX;
-    const double ey = kCameraEyeY;
+    const double ey = eyeY;
     const double ez = moveZ;
 
     Mat4 v{};
@@ -415,9 +419,13 @@ inline Mat4 BuildViewMatrix(double yawDeg, double pitchDeg, double moveX, double
     return v;
 }
 
+inline Mat4 BuildViewMatrix(double yawDeg, double pitchDeg, double moveX, double moveZ) {
+    return BuildViewMatrix(yawDeg, pitchDeg, moveX, moveZ, kCameraEyeY);
+}
+
 inline Mat4 BuildViewProj(double yawDeg, double pitchDeg, double moveX, double moveZ, double cs2FovDeg,
-                          AspectRatioPreset aspectPreset) {
-    const Mat4 v = BuildViewMatrix(yawDeg, pitchDeg, moveX, moveZ);
+                          AspectRatioPreset aspectPreset, double eyeY) {
+    const Mat4 v = BuildViewMatrix(yawDeg, pitchDeg, moveX, moveZ, eyeY);
     const double fov = std::isfinite(cs2FovDeg) ? Clamp(cs2FovDeg, kCs2MinFovDeg, kCs2MaxFovDeg) : kCs2DefaultFovDeg;
     const double tanHalfV = 0.75 * std::tan(fov * 0.5 * kPi / 180.0);
     const double gameAspect = GetAspectRatioDesc(aspectPreset).ratio;
@@ -431,6 +439,11 @@ inline Mat4 BuildViewProj(double yawDeg, double pitchDeg, double moveX, double m
     p.m[14] = static_cast<float>(-zn * zf / (zf - zn));
     p.m[15] = 0.0f;
     return MultiplyMat4(v, p);
+}
+
+inline Mat4 BuildViewProj(double yawDeg, double pitchDeg, double moveX, double moveZ, double cs2FovDeg,
+                          AspectRatioPreset aspectPreset) {
+    return BuildViewProj(yawDeg, pitchDeg, moveX, moveZ, cs2FovDeg, aspectPreset, kCameraEyeY);
 }
 
 // True CS2 90-degree base FOV (vertical FOV 73.739795 deg locked on the 4:3 base).

@@ -810,9 +810,9 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
 
     SceneCB cb{};
     const vrr::core::Mat4 vp = vrr::core::BuildViewProj(cam.yawDeg, cam.pitchDeg, cam.moveOffsetX, cam.moveOffsetZ,
-                                                       cs2FovDeg_, aspectPreset_);
+                                                       cs2FovDeg_, aspectPreset_, cam.eyeY);
     std::memcpy(cb.m, vp.m, sizeof(cb.m));
-    cb.camTime = {static_cast<float>(cam.moveOffsetX), static_cast<float>(core::kCameraEyeY),
+    cb.camTime = {static_cast<float>(cam.moveOffsetX), static_cast<float>(cam.eyeY),
                   static_cast<float>(cam.moveOffsetZ), static_cast<float>(timeSec)};
     cb.params.x = lightingPreset_ == LightingPreset::DarkStress ? 1.0f : 0.0f;
     cb.lightDir = {0.35f, 0.85f, -0.40f, 0.0f};

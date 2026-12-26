@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cmath>
+#include <filesystem>
+#include <span>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -65,9 +68,26 @@ struct CameraPose {
     uint8_t wasdMask = WasdNone;
 };
 
+inline uint32_t ScoreCrc32(std::span<const uint8_t> bytes) {
+    static constexpr auto table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < t.size(); ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t crc = 0xFFFFFFFFu;
+    for (auto byte : bytes) crc = table[(crc ^ byte) & 255u] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
 // .vrrscore binary format (little-endian POD).
 bool SaveVrrScore(const std::string& path, const InputScoreData& score);
 bool LoadVrrScore(const std::string& path, InputScoreData& outScore, std::string* outError = nullptr);
+
+bool LoadVrrScorePath(const std::filesystem::path&, InputScoreData&, std::string* outError = nullptr);
 
 struct CubicSplineSegment {
     double x0 = 0.0;

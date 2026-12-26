@@ -53,6 +53,7 @@ struct ScenePlan {
     double eyeX = 0, eyeZ = 0;
     double meshHeadCenterY = kCameraEyeY;
     std::array<WallFace, 5> walls = kCorridorOccluders;
+    double eyeY = kCameraEyeY;
 };
 struct LockedTarget { MovingTargetId id; TargetState state; };
 struct SceneSample {

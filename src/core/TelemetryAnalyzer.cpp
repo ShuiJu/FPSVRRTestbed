@@ -97,7 +97,7 @@ LatencyMetricsSummary BuildLatencySummary(const FrameCaptureData& capture,
     return s;
 }
 
-bool ExportSummaryCsv(const std::string& path, const LatencyMetricsSummary& summary) {
+bool ExportSummaryCsv(const std::filesystem::path& path, const LatencyMetricsSummary& summary) {
     std::ofstream out(path, std::ios::trunc);
     if (!out) return false;
     out << "metric,value\n";
@@ -115,10 +115,11 @@ bool ExportSummaryCsv(const std::string& path, const LatencyMetricsSummary& summ
     out << "presentAvgFps," << summary.presentStats.avgFps << "\n";
     out << "displayAvgFps," << summary.displayStats.avgFps << "\n";
     out << "independentFlipRatio," << summary.independentFlipRatio << "\n";
+    out.close();
     return static_cast<bool>(out);
 }
 
-bool ExportSummaryJson(const std::string& path, const LatencyMetricsSummary& summary) {
+bool ExportSummaryJson(const std::filesystem::path& path, const LatencyMetricsSummary& summary) {
     nlohmann::json j;
     j["oslttMeanMs"] = summary.oslttMeanMs;
     j["oslttP99Ms"] = summary.oslttP99Ms;
@@ -149,7 +150,24 @@ bool ExportSummaryJson(const std::string& path, const LatencyMetricsSummary& sum
     std::ofstream out(path, std::ios::trunc);
     if (!out) return false;
     out << j.dump(2);
+    out.close();
     return static_cast<bool>(out);
+}
+
+namespace {
+std::filesystem::path ExportUtf8Path(const std::string& text) {
+    if (text.empty() || text.size() > INT_MAX || text.find('\0') != text.npos ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0)) return {};
+    return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+}
+bool ExportSummaryCsv(const std::string& path, const LatencyMetricsSummary& summary) {
+    const auto native = ExportUtf8Path(path);
+    return !native.empty() && ExportSummaryCsv(native,summary);
+}
+bool ExportSummaryJson(const std::string& path, const LatencyMetricsSummary& summary) {
+    const auto native = ExportUtf8Path(path);
+    return !native.empty() && ExportSummaryJson(native,summary);
 }
 
 namespace {

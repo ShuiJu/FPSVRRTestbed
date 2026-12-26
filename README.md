@@ -30,13 +30,13 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\FPSVRRTestbed.exe --headless --run-seconds 3 --lock-target near --human-lock --motion-seed 42
 .\build\Release\FPSVRRTestbed.exe --headless --run-seconds 3 --flick-target near --fov 90 --aspect 4:3
 .\build\Release\FPSVRRTestbed.exe --run-seconds 5 --presentmon-csv .\build\capture.csv --capture-latency-report .\build\latency.json
-.\build\Release\FPSVRRTestbed.exe --headless --run-seconds 5
+.\build\Release\FPSVRRTestbed.exe --headless --run-seconds 5 --report-dir "$PWD\build\reports"
 ```
 
 | CLI 参数 | 用途 |
 |---|---|
 | `--self-test` | 在无焦点隐藏窗口校准 GPU 负载、验证帧标记并报告实测数据，自动退出。 |
-| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 18 张 DX12 后缓冲 PNG：保留原 16 张，新增固定时刻的 `m61_hold.png` 和 `m61_catch.png`，自动退出。 |
+| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 21 张 DX12 后缓冲 PNG：保留原 16 张及 `m61_hold.png` / `m61_catch.png`，另用内存 fixture 生成 `m62_legacy.png`、`m62_bound.png`、`m62_overlay.png`。 |
 | `--hide-console` | 交互启动时隐藏控制台；仍可按 `F1` / `Tab` 切换。 |
 | `--target-fps <fps>` | 设置交互初始目标平均帧率，限制为 30–1000 FPS。 |
 | `--fluctuation <perfect\|async\|reflex>` | 设置交互初始波动模式，默认 `async`。 |
@@ -46,6 +46,7 @@ ctest --test-dir build -C Release --output-on-failure
 | `--sync-mode <vrr\|vsync_off\|tearing\|vsync_on\|fastsync>` | 选择初始同步模式，默认 `vrr`。 |
 | `--low-latency <off\|on\|boost>` | 设置初始低延迟模式，默认 `off`。 |
 | `--gpu-load-ms <ms>` | 指定合成 GPU 负载，GPU 工况绕过外部步调器。 |
+| `--report-dir <绝对目录>` | 报告及乐谱相对路径的根目录；仅接受盘符根绝对路径或完整 UNC 共享路径。拒绝 `reports`、`C:foo`、包含 `..` 的路径和 `\\.\NUL` 等设备路径，建窗前退出 `2`。不影响显式绝对输出或截图目录。 |
 | `--capture-latency-report <JSON>` | 退出前写入适配器、同步模式、帧标记、PCL 和 Reflex 上限估计。 |
 | `--presentmon-csv <CSV>` | 随 `--run-seconds` 采集本进程，失败告警并继续。 |
 | `--trigger-flash-interval-ms <ms>` | 自动触发光斑；每次仍受冷却窗口限制。 |
@@ -72,7 +73,7 @@ ctest --test-dir build -C Release --output-on-failure
 | `Space` | 对当前乐谱执行 1.0 秒倒计时后回放。亦可在「乐谱与录制」页面的靶场空白处左击发起。 |
 | `1` / `2` | 切换明亮／暗部靶场。 |
 | `F` / 左键 | 手动闪光（控制台不接管输入时）。 |
-| `W` / `A` / `S` / `D`、鼠标 | 开启自由瞄准后可移动；隐藏控制台后才响应鼠标转向。录制使用真实缓冲相对计数及微秒 QPC 采样时间。 |
+| `W` / `A` / `S` / `D`、鼠标 | 开启自由瞄准后可移动；隐藏控制台后才响应鼠标转向。录制使用前台 `PacketQpc` 逐包相对计数和 QPC tick。 |
 | `L` | 开关「移动靶视角锁定」：准星与镜头持续对准所选移动靶中心点，忽略鼠标，`WASD` 平移视点观察视差。 |
 | `K` | 触发「固定靶一次定位演示」；演示中再次按下会停止并复位。 |
 | `Esc` | 取消当前数值编辑；未编辑时退出。 |
@@ -85,6 +86,13 @@ ctest --test-dir build -C Release --output-on-failure
 - **乐谱**：选择、回放、录制和导入／导出 `.vrrscore`；**盲测**：配置 2AFC / ABX 对比并导出结果。
 
 在「控制台 → 镜头动作」与「乐谱」页可编辑同一组鼠标灵敏度和 DPI，并查看等效 CS2 eDPI 与 cm/360。录制期间参数锁定。
+
+### 逐包输入、同步乐谱与报告路径
+
+- **PacketQpc**：隐藏控制台后，在应用拥有前台焦点的受控区间，专用线程采集所选鼠标和键盘。每条消息按 QPC tick 与序号保序；在帧开始的 SDK Sleep 之后取一次已发布前缀。主窗口的普通按键只用于 UI 和快捷键。使用乐谱页开始录制，按 `F1` / `Tab` 停止；失焦、换设备、溢出或时钟异常会使该段不可作为正式同步证据。
+- **`.vrrscore` v2**：新录制保存初始相机、靶时钟与倍率、场景设定、输入包、每帧消费边界及命中注记。`EventTime` 按事件时间回放；`OriginalCuts` 按录制时实际消费的包前缀回放。倒计时冻结初始状态，结束冻结末帧，按 `F1` / `Tab` 停止后恢复原场景。v1 仍可只读回放（帧聚合、未绑定、初姿未知），手动配准只能另存降级副本。尚未实现求值器的 `CoverPeek` / `ReactiveADAD` 乐谱只能检查元数据，不会改播正弦。
+- **报告文件**：开发构建默认用构建树的 `reports/`，便携版用 exe 旁的 `reports/`。`--report-dir` 可显式指定包含中文或空格的根目录，乐谱默认相对路径为 `aim.vrrscore`。UI 显示绝对路径，可用原生路径选择器；覆盖需确认，已有导入源和检测到的旧嵌套乐谱不会被覆盖。目标目录不可用时报告错误，不静默改道。
+- **证据边界**：四栏分别是配置率、观测包率、持续运动报告率和有独立证据的硬件轮询率。短样本、拥塞或抑报时观测结果可为未知；没有 USB 分析仪或独立设备计数，就不填硬件率。假输入和无头截图只验证软件时序、计数、格式及渲染；真实 1/4/8 kHz 设备、输入到提交的实机 P99 开销、物理 VRR/扫描和光学时延仍需单独测量。
 
 交互模式选择撕裂时，程序在模拟帧之间以高于显示器最高刷新率的频率重复提交缓存画面，尝试让 VRR 显示器保持最高刷新率并在新画面到来时产生撕裂；实际显示状态仍需通过驱动、显示器或光学测量验证。
 
@@ -105,7 +113,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### 盲测结果导出
 
-盲测完成后，「盲测结果与导出」提供「导出 CSV」和「导出 JSON」。文件写入构建目录 `reports/blind-session.csv` / `reports/blind-session.json`：CSV 为单张扁平表（每轮一行，含元数据与汇总列，RFC-4180 转义）；JSON 分 `meta`、`summary`、`trials`。非有限数值在 CSV 中留空、在 JSON 中写为 `null`。
+盲测完成后，「盲测结果与导出」提供「导出 CSV」和「导出 JSON」。文件写入报告根的 `blind-session.csv` / `blind-session.json`：CSV 为单张扁平表（每轮一行，含元数据与汇总列，RFC-4180 转义）；JSON 分 `meta`、`summary`、`trials`。非有限数值在 CSV 中留空、在 JSON 中写为 `null`。
 
 ## 内置实测样本
 
@@ -127,7 +135,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## PresentMon 和 OSLTT 实测
 
-1. 安装 PresentMon Console 2.4.1（默认查找 `C:\Program Files\Intel\PresentMon\PresentMonConsoleApplication\PresentMon-2.4.1-x64.exe`）。在「测量」启动 5 秒后台采集。若 ETW 权限不足，以具有采集权限的账号运行或由有权限的 PresentMon 独立抓取。原始 CSV、汇总 CSV/JSON 位于构建目录的 `reports/`。
+1. 安装 PresentMon Console 2.4.1（默认查找 `C:\Program Files\Intel\PresentMon\PresentMonConsoleApplication\PresentMon-2.4.1-x64.exe`）。在「测量」启动 5 秒后台采集。若 ETW 权限不足，以具有采集权限的账号运行或由有权限的 PresentMon 独立抓取。原始 CSV、汇总 CSV/JSON 位于报告根目录。
 2. 核对采集的是本进程，同时记录刷新率、同步模式、低延迟配置及负载；检查 `Independent Flip` 比例和显示间隔，不以无 UI 直接推断翻转模式。未采得的统计保持空白，不当成零。
 3. 将 OSLTT 光电探头对准屏幕左缘光斑，用控制台手动测试位置、大小与冷却，再关闭界面并使用接入 OSLTT 的输入设备重复触发。探头测量的点击到光子时延与 Reflex 的模拟开始到 GPU 渲染结束不同，不可互换。
 

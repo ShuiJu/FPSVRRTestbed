@@ -1,5 +1,7 @@
 #include "vrr/app/InteractiveLab.hpp"
 #include "vrr/core/BuiltinCaptureSamples.hpp"
+#include "vrr/app/ReportPaths.hpp"
+#include <commdlg.h>
 
 #include <algorithm>
 #include <chrono>
@@ -73,21 +75,38 @@ WarpOptions PresetOptions(StabilityPreset preset, double avgFps) {
     return options;
 }
 
-uint8_t HeldMovementKeys(const Win32Window& window) {
-    uint8_t mask = WasdNone;
-    if (window.IsKeyDown('W')) mask |= WasdW;
-    if (window.IsKeyDown('A')) mask |= WasdA;
-    if (window.IsKeyDown('S')) mask |= WasdS;
-    if (window.IsKeyDown('D')) mask |= WasdD;
-    return mask;
+ScoreDocument M62Fixture(int kind) {
+    ScoreDocument d;
+    if (kind == 1) {
+        d.version = 1;
+        d.legacy = GenerateBuiltinScore(BuiltinScoreId::Score01_SteadyTrack);
+        return d;
+    }
+    d.meta.name = "M6.2 · deterministic 1000 Hz fixture";
+    d.meta.configuredHz = 1000;
+    d.scene.track = LegacySine(MovingTargetId::Near5m, 2, ToTimeNs(.32));
+    d.scene.faction = static_cast<uint32_t>(TargetFaction::T);
+    d.scene.pitch0 = 1; d.scene.yaw0 = 10;
+    d.plan.lighting = kind == 2 ? ScoreLighting::DarkStress : ScoreLighting::BrightNeutral;
+    for (uint64_t i = 0; i != 2501; ++i) {
+        // Preserve the cut clock while exercising several real interval bins in the overlay.
+        const int64_t jitter = kind == 3 && i % 2 ? static_cast<int64_t>(i % 5) * 50000 : 0;
+        const auto tick = static_cast<int64_t>(i) * 1000000 + jitter;
+        d.packets.push_back({tick, i, i % 200 < 100 ? 1 : -1, 0, 1, 0, 0, PacketKind::Mouse, Applied});
+        if (i % 10 == 0) d.cuts.push_back({tick, i, d.cuts.size(), tick});
+    }
+    d.durationTicks = d.cuts.back().cutTick;
+    return d;
 }
 } // namespace
 
 InteractiveLab::InteractiveLab(render::Dx12Context& ctx, Win32Window& window, render::ShootingRangeScene& scene,
                                render::OslttFlashOverlay& overlay, render::SyntheticGpuLoad& load,
-                               latency::ILowLatencyBackend& backend)
+                               latency::ILowLatencyBackend& backend, std::filesystem::path reportRoot)
     : ctx_(ctx), window_(window), scene_(scene), overlay_(overlay), load_(load), backend_(backend),
-      motion_(ctx.GetAdapterInfo().refreshHz) {}
+      motion_(ctx.GetAdapterInfo().refreshHz), reportRoot_(std::move(reportRoot)) {
+    motion_.SetReportRoot(reportRoot_);
+}
 
 InteractiveLab::~InteractiveLab() {
     window_.SetExternalWndProcHook({});
@@ -97,6 +116,8 @@ InteractiveLab::~InteractiveLab() {
 bool InteractiveLab::Initialize(std::string* outError) {
     if (!console_.Initialize(ctx_, window_.GetHwnd(), outError)) return false;
     window_.SetExternalWndProcHook([this](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (raw_ && ((msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS))
+            raw_->NotifyFocusLost();
         return console_.HandleMessage(hwnd, msg, wParam, lParam);
     });
     state_.score.freeAim = true;
@@ -120,6 +141,12 @@ bool InteractiveLab::Initialize(std::string* outError) {
 
 void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGpuMs) {
     interactive_ = true;
+    raw_.emplace();
+    if (!raw_->Start(window_.GetHwnd())) raw_.reset();
+    state_.score.packetStatus = !raw_ ? "PacketQpc 不可用；正式录制禁用。" : raw_->ElevatedPriority()
+        ? "PacketQpc · ABOVE_NORMAL · 仅前台" : "PacketQpc · NORMAL（提权失败）· 仅前台";
+    state_.score.legacyPath = ReportPathUtf8(DiscoverLegacyScore());
+    state_.score.scoreKind = "v1 · 帧聚合 / 未绑定 / 初姿未知";
     visible_ = true;
     calibratedGpu_ = gpuCalibrationReady;
     motion_.SetDeterministicSceneTime(false);
@@ -193,6 +220,17 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     ConfigureInitialProjection(setup.cs2FovDeg, setup.aspect);
     ConfigureInitialTargetFaction(setup.targetFaction);
     screenshotCrosshairOnly_ = setup.crosshairOnly;
+    state_.score.fixture = setup.scoreFixture;
+    if (setup.tab == ui::ConsoleTab::Score && !setup.scoreFixture) {
+        // Preserve the original screenshot text; screenshots never open this path.
+        constexpr char legacyPath[] = "build/reports/aim.vrrscore";
+        state_.score.path.fill(0);
+        std::copy(std::begin(legacyPath), std::end(legacyPath), state_.score.path.begin());
+    } else if (setup.scoreFixture) {
+        constexpr char fixturePath[] = "aim.vrrscore";
+        state_.score.path.fill(0);
+        std::copy(std::begin(fixturePath), std::end(fixturePath), state_.score.path.begin());
+    }
     state_.uiCameraMode = setup.uiCameraMode.value_or(ui::UiCameraMode::FreeAim);
     state_.score.freeAim = state_.uiCameraMode == ui::UiCameraMode::FreeAim;
     state_.targetLock.enabled = false;
@@ -219,6 +257,10 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
         motion_.Apply(state_, {.playScore = true}, 0.0);
     }
 
+    if (setup.scoreFixture) {
+        motion_.PreviewScore(state_.score, M62Fixture(setup.scoreFixture), ToTimeNs(.81));
+        state_.score.packetStatus = "内存 fixture · 未注册物理设备";
+    }
     if (setup.blindCountdownPreview || setup.blindHeadTrackPreview) {
         state_.blind.comparisonKind = BlindComparisonKind::FrameRate;
         state_.blind.cameraMode = BlindCameraMode::HeadTrack;
@@ -410,8 +452,52 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
         state_.blind.status = "此预设需要已校准的 GPU 负载，无法开始实验。";
         actions.startBlind = false;
     }
+    if (actions.importLegacyScore) {
+        if (!state_.score.legacyPath.empty() && state_.score.legacyPath.size() < state_.score.path.size()) {
+            state_.score.path.fill(0);
+            std::copy(state_.score.legacyPath.begin(), state_.score.legacyPath.end(), state_.score.path.begin());
+            actions.loadScore = true;
+        } else state_.score.status = "旧谱路径过长或不可用。";
+    }
+    if (actions.browseScore) {
+        std::array<wchar_t, 32768> selected{};
+        OPENFILENAMEW dialog{};
+        dialog.lStructSize = sizeof(dialog);
+        dialog.hwndOwner = window_.GetHwnd();
+        dialog.lpstrFilter = L"VRR Score (*.vrrscore)\0*.vrrscore\0All files\0*.*\0";
+        dialog.lpstrFile = selected.data();
+        dialog.nMaxFile = static_cast<DWORD>(selected.size());
+        dialog.lpstrInitialDir = reportRoot_.c_str();
+        dialog.lpstrDefExt = L"vrrscore";
+        dialog.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+        if (interactive_ && GetForegroundWindow() == window_.GetHwnd() && GetSaveFileNameW(&dialog)) {
+            const auto utf8 = ReportPathUtf8(std::filesystem::path(selected.data()));
+            if (utf8.size() < state_.score.path.size()) {
+                state_.score.path.fill(0);
+                std::copy(utf8.begin(), utf8.end(), state_.score.path.begin());
+            } else state_.score.status = "选择路径过长；未修改当前路径。";
+        }
+    }
+    if (lastScorePath_ != state_.score.path.data()) {
+        lastScorePath_ = state_.score.path.data();
+        const auto path = ResolveReportPath(reportRoot_, DecodeReportUtf8(lastScorePath_));
+        state_.score.resolvedPath = path ? ReportPathUtf8(*path) : "无效路径";
+    }
+    if (actions.recordScore && !state_.score.recording && !raw_) {
+        actions.recordScore = false;
+        state_.score.status = "PacketQpc 不可用。";
+    }
     motion_.Apply(state_, actions, timeSec);
-    if (actions.recordScore && state_.score.recording) state_.uiCameraMode = ui::UiCameraMode::FreeAim;
+    if (actions.recordScore && state_.score.recording) {
+        state_.uiCameraMode = ui::UiCameraMode::FreeAim;
+        if (const auto epoch = raw_->SetSession(true, true)) {
+            visible_ = false;
+            motion_.ArmRecording(epoch);
+        } else {
+            state_.score.recording = false;
+            state_.score.status = "无法启动 PacketQpc 会话；未修改当前乐谱。";
+        }
+    }
     if (actions.startBlind && motion_.ActivePreset()) {
         if (ConfigureBlindWaveform(*motion_.ActivePreset())) {
             scene_.SetLightingPreset(render::LightingPreset::BrightNeutral);
@@ -422,7 +508,7 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
             state_.blind.status = "无法生成盲测波形，请检查当前映射目标。";
         }
     }
-    requestFlash_ = actions.flash;
+    requestFlash_ |= actions.flash;
 }
 
 bool InteractiveLab::BuildModulatorForFluctuation(double targetFps, FluctuationMode mode, LoadModulator& outModulator) {
@@ -514,7 +600,11 @@ bool InteractiveLab::ConfigureBlindWaveform(const ExperimentPreset& preset) {
     return true;
 }
 
-void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input) {
+void InteractiveLab::SampleInput() {
+    if (raw_) raw_->Sample(packets_);
+}
+
+void InteractiveLab::PrepareFrame(double timeSec) {
     requestFlash_ = false;
     RecordFrameInterval();
     // Blind screenshot previews are positioned in SelectScreenshot and held across capture frames.
@@ -525,6 +615,7 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
             scene_.SetTargetFaction(motion_.BlindTargetFaction());
             scene_.SetProjection(motion_.LastBlindMeta().cs2FovDeg, motion_.BlindAspectPreset());
         }
+        UpdateBoundScene();
         if (motion_.ShowsBlindHud()) {
             console_.Build(state_, ui::ConsoleUiMode::BlindHudOnly);
         } else if (visible_) {
@@ -538,14 +629,28 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
 
     CollectCapture();
     const bool activeBlind = motion_.ActivePreset() != nullptr;
-    if (!activeBlind && (window_.WasKeyPressed(VK_F1) ||
+    bool endedRecording = false;
+    if (raw_) {
+        const bool wasRecording = state_.score.recording;
+        auto input = SummarizePackets(packets_);
+        const bool controlled = (!visible_ && !motion_.IsScorePlaying() && !motion_.IsFlickActive()) ||
+                                motion_.AllowsBlindHeadTrackInput();
+        motion_.ReadPackets(state_, packets_, raw_->Frequency(), controlled);
+        endedRecording = wasRecording && !state_.score.recording;
+        if (endedRecording) visible_ = true;
+        requestFlash_ = controlled && !endedRecording && packets_.active && input.leftButtonClicked;
+    }
+    if (!endedRecording && !activeBlind && (window_.WasKeyPressed(VK_F1) ||
                          (window_.WasKeyPressed(VK_TAB) && !console_.WantsKeyboard()))) {
-        visible_ = !visible_;
+        if (state_.score.recording) {
+            ApplyActions({.recordScore = true}, timeSec);
+            visible_ = true;
+        } else if (motion_.BoundScene()) {
+            ApplyActions({.stopScore = true}, timeSec);
+            visible_ = true;
+        } else visible_ = !visible_;
     }
-    if (motion_.AllowsBlindHeadTrackInput()) {
-        motion_.ReadBlindInput(state_.score, input);
-        state_.blind.hud.onHead = motion_.IsBlindHeadTrackOnHead();
-    }
+    if (motion_.AllowsBlindHeadTrackInput()) state_.blind.hud.onHead = motion_.IsBlindHeadTrackOnHead();
     if (motion_.AwaitsVote()) {
         ApplyActions(console_.Build(state_, ui::ConsoleUiMode::VoteOnly), timeSec);
     } else if (motion_.ShowsBlindHud()) {
@@ -562,7 +667,7 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
     }
 
     if (!activeBlind && !motion_.ActivePreset()) {
-        if (!console_.WantsKeyboard() && !motion_.IsScorePlaying()) {
+        if (!state_.score.recording && !console_.WantsKeyboard() && !motion_.IsScorePlaying()) {
             if (window_.WasKeyPressed('K')) {
                 state_.uiCameraMode = ui::UiCameraMode::SingleFlick;
                 const bool stop = motion_.IsFlickActive();
@@ -576,22 +681,23 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
                 ApplyActions({.playScore = true}, timeSec);
             }
         }
-        if (!console_.WantsKeyboard()) {
+        if (!state_.score.recording && !console_.WantsKeyboard()) {
             if (window_.WasKeyPressed('1')) state_.osltt.lighting = render::LightingPreset::BrightNeutral;
             if (window_.WasKeyPressed('2')) state_.osltt.lighting = render::LightingPreset::DarkStress;
         }
-        const bool keyboard = !console_.WantsKeyboard();
-        const bool allowMouseLook = !visible_ && !console_.WantsMouse();
-        const bool scoreClick = !console_.WantsMouse() && !state_.score.freeAim && input.leftButtonClicked &&
-                                visible_ && console_.ActiveTab() == ui::ConsoleTab::Score;
-        motion_.ReadInput(state_.score, timeSec, input, keyboard ? HeldMovementKeys(window_) : uint8_t{0},
-                          allowMouseLook, scoreClick || (keyboard && window_.WasKeyPressed(VK_SPACE)));
+        const bool playClick = visible_ && !state_.score.freeAim && !console_.WantsMouse() &&
+                               console_.ActiveTab() == ui::ConsoleTab::Score && window_.WasLeftClickedForUi();
+        if (((!console_.WantsKeyboard() && window_.WasKeyPressed(VK_SPACE)) || playClick) &&
+            !state_.score.recording && !motion_.IsScorePlaying()) ApplyActions({.playScore = true}, timeSec);
         state_.targetLock.enabled = motion_.IsTargetLockActive();
         if (motion_.IsScorePlaying()) state_.uiCameraMode = ui::UiCameraMode::ScorePlayback;
         else if (motion_.IsTargetLockActive()) state_.uiCameraMode = ui::UiCameraMode::TargetLock;
     }
     if (motion_.SuppressesConsole() && !motion_.ShowsBlindHud()) console_.SkipFrame();
     window_.SetClientCursorHidden(motion_.SuppressesConsole() || (!visible_ && !motion_.AwaitsVote()));
+    if (raw_) raw_->SetSession(GetForegroundWindow() == window_.GetHwnd() &&
+        ((!visible_ && !motion_.IsScorePlaying() && !motion_.IsFlickActive() && !motion_.ActivePreset()) ||
+        motion_.AllowsBlindHeadTrackInput()));
     UpdateStimulus(timeSec);
 }
 
@@ -635,6 +741,19 @@ void InteractiveLab::Pace() {
     }
 }
 
+void InteractiveLab::UpdateBoundScene() {
+    if (const auto* bound = motion_.BoundScene()) {
+        auto& projection = state_.boundProjection.emplace(state_.projection);
+        projection.targetFaction = static_cast<TargetFaction>(bound->faction);
+        projection.aspect = static_cast<AspectRatioPreset>(bound->aspect);
+        projection.cs2FovDeg = bound->fov4x3;
+        scene_.SetTargetFaction(projection.targetFaction);
+        scene_.SetProjection(projection.cs2FovDeg,projection.aspect);
+        scene_.SetLightingPreset(motion_.BoundLighting() == ScoreLighting::DarkStress ?
+            render::LightingPreset::DarkStress : render::LightingPreset::BrightNeutral);
+    } else state_.boundProjection.reset();
+}
+
 void InteractiveLab::UpdateStimulus(double timeSec) {
     overlay_.SetCrosshairHighlight(motion_.IsBlindHeadTrackOnHead());
     const auto* preset = motion_.ActivePreset();
@@ -670,6 +789,7 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
         overlay_.Configure(state_.osltt.flash);
     }
 
+    UpdateBoundScene();
     const double refreshMs = FpsToMs(ctx_.GetAdapterInfo().refreshHz);
     const bool rawReplay = !preset && state_.wave.rawReplay;
     const bool compareFps = preset && motion_.BlindComparisonKind() == BlindComparisonKind::FrameRate;
@@ -734,23 +854,19 @@ void InteractiveLab::StartCapture() {
     tab.status = "正在采集 5 秒显示数据…";
     std::promise<CaptureResult> done;
     captureResult_ = done.get_future();
-    captureThread_ = std::jthread([done = std::move(done)](std::stop_token stop) mutable {
-        done.set_value(Capture(stop));
+    captureThread_ = std::jthread([done = std::move(done), root = reportRoot_](std::stop_token stop) mutable {
+        done.set_value(Capture(stop, root));
     });
 }
 
-InteractiveLab::CaptureResult InteractiveLab::Capture(std::stop_token stop) {
+InteractiveLab::CaptureResult InteractiveLab::Capture(std::stop_token stop, const std::filesystem::path& dir) {
     CaptureResult report;
-    const auto dir = std::filesystem::path(VRR_REPORT_DIR);
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        report.error = "无法创建报告目录：" + ec.message();
-        return report;
-    }
+    if (!EnsureReportDirectory(dir, report.error)) return report;
+    const auto path = ResolveReportPath(dir, L"presentmon-5s.csv");
+    if (!path) { report.error = "Invalid PresentMon report path."; return report; }
     PresentMonLaunchConfig cfg;
     cfg.processId = GetCurrentProcessId();
-    cfg.outputCsvPath = PathUtf8(dir / "presentmon-5s.csv");
+    cfg.outputCsvPath = PathUtf8(*path);
     cfg.stopAfterSec = 5.0;
     PresentMonSession session;
     if (!session.Start(cfg, &report.error)) return report;
@@ -804,27 +920,24 @@ void InteractiveLab::ExportBlindSession(bool json) {
     auto& tab = state_.blind;
     if (!tab.result) return;
     const char* file = json ? "blind-session.json" : "blind-session.csv";
-    const auto dir = std::filesystem::path(VRR_REPORT_DIR);
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        tab.status = "无法创建报告目录：" + ec.message();
-        return;
-    }
+    const auto path = ResolveReportPath(reportRoot_, file);
+    if (!path || !EnsureReportDirectory(path->parent_path(), tab.status)) return;
     const auto& trials = motion_.BlindTrials();
     const std::string payload = json ? core::FormatBlindSessionJson(trials, *tab.result, motion_.LastBlindMeta())
                                      : core::FormatBlindSessionCsv(trials, *tab.result, motion_.LastBlindMeta());
-    std::ofstream out(dir / file, std::ios::binary);
+    std::ofstream out(*path, std::ios::binary);
     out << payload;
     out.close();
-    tab.status = out ? std::string("盲测结果已导出至 reports/") + file : "无法写出盲测结果文件。";
+    tab.status = out ? std::string("盲测结果已导出至 ") + PathUtf8(*path) : "无法写出盲测结果文件。";
 }
 
 void InteractiveLab::ExportCapture(bool json) {
     auto& tab = state_.osltt;
     if (!tab.captureAvailable) return;
     const char* file = json ? "presentmon-summary.json" : "presentmon-summary.csv";
-    std::ofstream out(std::filesystem::path(VRR_REPORT_DIR) / file);
+    const auto path = ResolveReportPath(reportRoot_, file);
+    if (!path || !EnsureReportDirectory(path->parent_path(), tab.status)) return;
+    std::ofstream out(*path);
     out.imbue(std::locale::classic());
     const std::pair<const char*, std::optional<double>> metrics[] = {
         {"independent_flip_ratio", tab.independentFlipRatio}, {"display_change_stddev_ms", tab.displayStdDevMs},
@@ -843,7 +956,7 @@ void InteractiveLab::ExportCapture(bool json) {
         }
     }
     out.close();
-    tab.status = out ? std::string("汇总已导出至 reports/") + file : "无法写出汇总文件。";
+    tab.status = out ? std::string("汇总已导出至 ") + PathUtf8(*path) : "无法写出汇总文件。";
 }
 
 } // namespace vrr::app

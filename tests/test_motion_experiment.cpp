@@ -826,53 +826,47 @@ VRR_TEST(motion_experiment, mouse_look_blocked_when_allow_mouse_false) {
 VRR_TEST(motion_experiment, raw_recording_playback_and_input_capture) {
     MotionExperiment experiment(540.0);
     ConsoleState state;
-    ConsoleActions actions;
-    state.score.mode = PlaybackMode::RawDiscrete;
-    state.score.sensitivity = 2.0;
-    const std::string path = "vrr_motion_experiment_动作.vrrscore";
+    const auto root = std::filesystem::current_path();
+    experiment.SetReportRoot(root);
+    state.score.sensitivity = .4;
+    const std::string filename = "vrr_motion_experiment_动作.vrrscore";
     state.score.path.fill('\0');
-    std::copy(path.begin(), path.end(), state.score.path.begin());
-    actions.recordScore = true;
-    experiment.Apply(state, actions, 10.0);
-    VRR_CHECK(state.score.recording);
-    RawInputSnapshot raw;
-    raw.dx = 100;
-    raw.dy = -20;
-    experiment.ReadInput(state.score, 10.02, raw, WasdD, true, false);
-    const auto live = experiment.Camera();
-    VRR_CHECK_NEAR(live.yawDeg, 4.4, 1e-9);
-    experiment.ReadInput(state.score, 10.03, raw, WasdNone, false, false);
-    VRR_CHECK_NEAR(experiment.Camera().yawDeg, live.yawDeg, 1e-9);
-    actions = {};
-    actions.saveScore = true;
-    experiment.Apply(state, actions, 10.04);
-    VRR_CHECK(!state.score.recording);
-    InputScoreData saved;
-    VRR_CHECK(LoadVrrScore(path, saved));
-    if (saved.samples.size() >= 3) {
-        VRR_CHECK(saved.samples[1].timestampUs == 20000);
-        VRR_CHECK(saved.samples[1].dx == 100 && saved.samples[1].dy == -20);
-        VRR_CHECK(saved.samples[1].wasdMask == WasdD && saved.samples[2].dx == 0);
-    } else {
-        VRR_CHECK(saved.samples.size() >= 3);
-    }
-    actions = {};
-    actions.loadScore = true;
-    experiment.Apply(state, actions, 11.0);
-    actions = {};
-    actions.playScore = true;
-    experiment.Apply(state, actions, 12.0);
-    experiment.Advance(state, 12.99);
-    VRR_CHECK(experiment.SuppressesConsole());
-    VRR_CHECK_NEAR(experiment.SceneTime(12.99), 0.0, 1e-12);
-    experiment.Advance(state, 13.025);
-    VRR_CHECK(experiment.SuppressesConsole());
-    VRR_CHECK_NEAR(experiment.SceneTime(13.025), 0.025, 1e-9);
-    VRR_CHECK_NEAR(experiment.Camera().yawDeg, live.yawDeg, 1e-9);
-    experiment.Advance(state, 13.05);
-    VRR_CHECK(!experiment.SuppressesConsole());
+    std::copy(filename.begin(), filename.end(), state.score.path.begin());
+    const auto path = root / std::filesystem::path(std::u8string(filename.begin(),filename.end()));
     std::error_code ec;
-    std::filesystem::remove(std::filesystem::path(std::u8string(path.begin(), path.end())), ec);
+    std::filesystem::remove(path,ec);
+    experiment.Apply(state, {.recordScore = true}, 10.0);
+    experiment.ArmRecording(3);
+    experiment.ReadPackets(state, {.cut = 10000000,.generation = 2,.quality = PerPacket,.active = true}, 1000000, true);
+    VRR_CHECK(state.score.recording);
+    experiment.ReadPackets(state, {.cut = 10000000,.generation = 3,.quality = PerPacket,.active = true}, 1000000, true);
+    experiment.ReadPackets(state, {.cut = 10010000,.generation = 3,.quality = PerPacket,.active = true}, 1000000, true);
+    experiment.ReadPackets(state, {.cut = 10020000,.packets = {
+            {10020000,88,0,0,2,0,WasdD,PacketKind::Keyboard}, {10020000,89,0,10,1,1,WasdD}},
+            .generation = 3,.quality = PerPacket,.active = true}, 1000000, true);
+    experiment.ReadPackets(state, {.cut = 10040000,.generation = 3,.quality = PerPacket,.active = true}, 1000000, true);
+    const auto live = experiment.Camera();
+    VRR_CHECK_NEAR(live.pitchDeg, -.088, 1e-14);
+    VRR_CHECK_NEAR(live.moveOffsetX, .04, 1e-14);
+    experiment.Apply(state, {.saveScore = true}, 10.04);
+    VRR_CHECK(!state.score.recording);
+    ScoreDocument saved; std::string error;
+    if (!LoadScoreDocument(path,saved,error)) { VRR_CHECK(false); return; }
+    VRR_CHECK(saved.packets.size() == 2 && saved.cuts.size() == 4 && saved.hits.size() == 1);
+    VRR_CHECK(saved.cuts[1].lastSeq == kEmptySequence && saved.cuts.back().lastSeq == 1);
+    experiment.Apply(state, {.loadScore = true}, 11.0);
+    experiment.Apply(state, {.playScore = true}, 12.0);
+    experiment.Advance(state,12.99);
+    VRR_CHECK(experiment.Camera().pitchDeg == 0);
+    experiment.Advance(state,13.025);
+    VRR_CHECK(experiment.Camera().pitchDeg == 0); // First Play epoch is exactly zero.
+    experiment.Advance(state,13.080);
+    VRR_CHECK(experiment.IsScorePlaying());
+    VRR_CHECK_NEAR(experiment.Camera().pitchDeg,live.pitchDeg,1e-14);
+    VRR_CHECK_NEAR(experiment.Camera().moveOffsetX,live.moveOffsetX,1e-14);
+    experiment.Apply(state,{.stopScore = true},13.1);
+    VRR_CHECK(!experiment.IsScorePlaying() && state.score.freeAim);
+    std::filesystem::remove(path,ec);
 }
 
 VRR_TEST(motion_experiment, human_timed_fixture_and_incompatible_switch) {
@@ -995,4 +989,40 @@ VRR_TEST(motion_experiment, demo_horizon_and_unscaled_clock_match_timed) {
     live.Advance(state, kDefaultDemoBakeSec);
     VRR_CHECK(live.IsHumanLockActive() && live.Camera().yawDeg == first.yawDeg);
     VRR_CHECK(state.targetLock.status.find("已从头循环") != std::string::npos);
+}
+
+VRR_TEST(motion_experiment, legacy_binding_rejects_invalid_input_without_replacing_selection) {
+    for (int fault = 0; fault < 6; ++fault) {
+        MotionExperiment experiment(540.0);
+        ConsoleState state;
+        state.score.mode = PlaybackMode::RawDiscrete;
+        experiment.Apply(state,{},0);
+        ScoreDocument legacy;
+        legacy.version = 1;
+        legacy.legacy.samples = {{1000,1,0,0},{2000,1,0,0}};
+        if (fault == 0) legacy.legacy.meta.name.assign(4096,'x');
+        if (fault == 1) legacy.legacy.meta.sensitivity = 0;
+        if (fault == 2) legacy.legacy.meta.mYaw = -1;
+        if (fault == 3) legacy.legacy.meta.pollingHz = -1;
+        if (fault == 4) legacy.legacy.samples.back().wasdMask = 16;
+        if (fault == 5) legacy.legacy.samples.back().timestampUs = 999;
+        experiment.PreviewScore(state.score,std::move(legacy),0);
+        experiment.Apply(state,{.bindLegacy = true},0);
+        VRR_CHECK(!state.score.bound && state.score.status.starts_with("配准失败"));
+    }
+}
+
+VRR_TEST(motion_experiment, quality_loss_finishes_recording_without_manual_stop) {
+    for (auto quality : {FocusLost,Overflow}) {
+        MotionExperiment experiment(540.0);
+        ConsoleState state;
+        experiment.Apply(state,{.recordScore = true},0);
+        experiment.ArmRecording(1);
+        experiment.ReadPackets(state,{.cut = 100,.generation = 1,.quality = PerPacket,.active = true},1000,true);
+        VRR_CHECK(state.score.recording);
+        experiment.ReadPackets(state,{.cut = 200,.dropped = quality == Overflow ? 1u : 0u,
+                                      .generation = 1,.quality = PerPacket | quality},1000,true);
+        VRR_CHECK(!state.score.recording && state.score.bound);
+        VRR_CHECK(state.score.rate.dropped == (quality == Overflow ? 1u : 0u));
+    }
 }

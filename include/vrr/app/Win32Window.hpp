@@ -12,17 +12,8 @@
 #include <functional>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace vrr::app {
-
-struct RawInputSnapshot {
-    int32_t dx = 0;
-    int32_t dy = 0;
-    bool leftButtonClicked = false;
-    int leftButtonClickCount = 0;
-    int requestCount = 0; // number of WM_INPUT messages drained
-};
 
 class Win32Window {
 public:
@@ -41,10 +32,9 @@ public:
     int GetHeight() const { return height_; }
 
     bool ProcessMessages();
-    void DrainRawInput(RawInputSnapshot& out);
     bool WasKeyPressed(int vk) const;
-    bool IsKeyDown(int vk) const { return vk >= 0 && vk < 256 && keyDown_[vk]; }
     void ClearKeyEdges();
+    bool WasLeftClickedForUi() const { return leftUiClick_; }
 
     using WndProcHook = std::function<LRESULT(HWND, UINT, WPARAM, LPARAM)>;
     void SetExternalWndProcHook(WndProcHook hook) { externalHook_ = std::move(hook); }
@@ -52,22 +42,19 @@ public:
     void RequestQuit() { quitRequested_ = true; }
     bool ShouldQuit() const { return quitRequested_; }
 
-    bool IsRawInputRegistered() const { return rawInputRegistered_; }
 
 private:
     static LRESULT CALLBACK WndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    void RegisterRawInput();
 
     HWND hwnd_ = nullptr;
     int width_ = 0;
     int height_ = 0;
     bool quitRequested_ = false;
-    bool rawInputRegistered_ = false;
     bool visible_ = false;
     bool cursorHidden_ = false;
     WndProcHook externalHook_;
-    std::vector<uint64_t> rawInputBuffer_;
+    bool leftUiClick_ = false;
     bool keyDown_[256] = {};
     bool keyPressedEdge_[256] = {};
 };

@@ -1,4 +1,5 @@
 #pragma once
+#include "vrr/core/InputTimeline.hpp"
 
 #include "vrr/core/BlindTestController.hpp"
 #include "vrr/core/FluctuationModel.hpp"
@@ -78,7 +79,12 @@ struct ScoreTabState {
     bool recording = false;
     int dpi = 1600;
     double sensitivity = 1.0;
-    std::array<char, 1024> path = {"build/reports/aim.vrrscore"};
+    std::array<char, 1024> path = {"aim.vrrscore"};
+    std::string resolvedPath, legacyPath, packetStatus, scoreKind;
+    bool overwrite = false, bound = false, originalCuts = false, canPlay = true;
+    int fixture = 0;
+    double configuredHz = 0;
+    core::RateEstimate rate;
     std::string status;
 };
 
@@ -169,6 +175,7 @@ struct ConsoleState {
     BlindTabState blind;
     TargetLockState targetLock;
     DisplayProjectionState projection;
+    std::optional<DisplayProjectionState> boundProjection; // presentation override, not an editable setting
     FlickDemoState flick;
 };
 
@@ -194,6 +201,9 @@ struct ConsoleActions {
     bool recordScore = false;
     bool saveScore = false;
     bool loadScore = false;
+    bool browseScore = false;
+    bool importLegacyScore = false;
+    bool bindLegacy = false;
     bool startBlind = false;
     bool voteBlind = false;
     bool abortBlind = false;

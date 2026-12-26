@@ -147,3 +147,9 @@ VRR_TEST(telemetry, presentmon_command_line) {
     VRR_CHECK(prior.ok && prior.data.processName == "prior.exe");
     VRR_CHECK(sess.Stop());
 }
+
+VRR_TEST(telemetry, rejects_invalid_utf8_paths) {
+    const vrr::core::LatencyMetricsSummary summary;
+    VRR_CHECK(!vrr::core::ExportSummaryCsv(std::string("bad-\xc0\xaf.csv"),summary));
+    VRR_CHECK(!vrr::core::ExportSummaryJson(std::string("bad\0path",8),summary));
+}

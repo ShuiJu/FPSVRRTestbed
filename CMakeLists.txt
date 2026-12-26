@@ -19,6 +19,8 @@ add_library(vrr_core STATIC
     src/core/LoadModulator.cpp
     src/core/FramePacer.cpp
     src/core/InputScore.cpp
+    src/core/InputTimeline.cpp
+    src/core/ScoreV2.cpp
     src/core/TelemetryAnalyzer.cpp
     src/core/BlindTestController.cpp
     src/core/Trajectory.cpp
@@ -66,6 +68,8 @@ if(VRR_BUILD_TESTS)
         tests/test_load_modulator.cpp
         tests/test_frame_pacer.cpp
         tests/test_input_score.cpp
+        tests/test_input_timeline.cpp
+        tests/test_score_v2.cpp
         tests/test_telemetry.cpp
         tests/test_blind_controller.cpp
         tests/test_low_latency.cpp
@@ -87,6 +91,8 @@ if(VRR_BUILD_TESTS)
         load_modulator
         frame_pacer
         input_score
+        input_timeline
+        score_v2
         telemetry
         blind_controller
         low_latency
@@ -95,7 +101,10 @@ if(VRR_BUILD_TESTS)
     )
     if(VRR_BUILD_APP AND WIN32)
         target_sources(vrr_tests PRIVATE src/app/MotionExperiment.cpp tests/test_motion_experiment.cpp)
-        list(APPEND VRR_TEST_SUITES motion_experiment)
+        target_sources(vrr_tests PRIVATE src/app/RawInputSource.cpp src/app/ReportPaths.cpp
+            tests/test_raw_input.cpp tests/test_report_paths.cpp)
+        target_link_libraries(vrr_tests PRIVATE user32 ole32)
+        list(APPEND VRR_TEST_SUITES motion_experiment raw_input report_paths)
     endif()
     foreach(suite IN LISTS VRR_TEST_SUITES)
         add_test(NAME ${suite} COMMAND vrr_tests --suite ${suite})
@@ -170,12 +179,14 @@ if(VRR_BUILD_APP AND WIN32)
     )
     add_executable(FPSVRRTestbed
         src/app/Win32Window.cpp
+        src/app/RawInputSource.cpp
+        src/app/ReportPaths.cpp
         src/app/InteractiveLab.cpp
         src/app/MotionExperiment.cpp
         src/app/main.cpp
         src/ui/DebugConsoleUI.cpp
     )
-    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency vrr_imgui)
+    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency vrr_imgui ole32 comdlg32)
     target_compile_definitions(FPSVRRTestbed PRIVATE
         VRR_REPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/reports"
         VRR_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples"

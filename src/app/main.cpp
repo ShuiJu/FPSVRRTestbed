@@ -1,3 +1,4 @@
+#include "vrr/app/ReportPaths.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cerrno>
@@ -48,7 +49,7 @@ struct Options {
     double interactiveSeconds = 0.0;
     std::optional<double> targetFps;
     std::optional<vrr::core::FluctuationMode> fluctuation;
-    std::filesystem::path screenshotDir;
+    std::filesystem::path screenshotDir, reportDir;
     std::filesystem::path latencyReport;
     std::filesystem::path presentMonCsv;
     double runSeconds = 0.0;
@@ -206,6 +207,14 @@ Options ParseArgs(int argc, wchar_t** argv) {
                 std::fprintf(stderr, "--fluctuation expects perfect, async, or reflex (got %.*ls)\n", PrintLength(mode), mode.data());
                 std::exit(2);
             }
+        }
+        else if (arg == L"--report-dir") {
+            const std::wstring_view path = needValue();
+            if (!IsAbsoluteReportDir(path)) {
+                std::fprintf(stderr, "Invalid --report-dir: expected an absolute drive or UNC directory without traversal.\n");
+                std::exit(2);
+            }
+            o.reportDir = path;
         }
         else if (arg == L"--capture-screenshots") o.screenshotDir = needValue();
         else if (arg == L"--capture-latency-report") o.latencyReport = needValue();
@@ -375,15 +384,14 @@ private:
         const auto started = lab ? Clock::now() : Clock::time_point{};
         backend_.BeginFrameSleep(frameId_);
 
-        RawInputSnapshot input;
-        window_.DrainRawInput(input);
+        if (lab) lab->SampleInput();
         backend_.MarkInputSample(frameId_);
 
         const auto now = Clock::now();
         const double nowMs = std::chrono::duration<double, std::milli>(now - start_).count();
         if (lab) {
             if (output != FrameOutput::Readback) timeSec += std::chrono::duration<double>(now - started).count();
-            lab->PrepareFrame(timeSec, input);
+            lab->PrepareFrame(timeSec);
         }
         const double sceneTime = lab ? lab->SceneTime(timeSec) : timeSec * targetSpeed_;
         const bool optical = !lab || lab->AllowsOpticalOverlay();
@@ -391,10 +399,9 @@ private:
         overlay_.BeginFrame(nowMs);
         if (flashAllowed) {
             const bool periodicFlash = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
-            const bool click = input.leftButtonClicked && (!lab || !lab->IsMouseClaimed());
             const bool flashKey = window_.WasKeyPressed('F') && (!lab || !lab->IsKeyboardClaimed());
             if (forceFlash) overlay_.ForceFlashForCapture();
-            else if (periodicFlash || click || flashKey || (lab && lab->WantsFlash())) {
+            else if (periodicFlash || flashKey || (lab && lab->WantsFlash())) {
                 if (overlay_.Trigger(nowMs) && periodicFlash) nextFlashMs_ = nowMs + flashIntervalMs_;
             }
             if (overlay_.WasTriggeredThisFrame()) backend_.MarkTriggerFlash(frameId_);
@@ -402,11 +409,6 @@ private:
 
         backend_.MarkSimulationStart(frameId_);
         if (!lab) {
-            if (!flickParams_ && !lockPlan_) {
-                constexpr double degreesPerCount = 0.05;
-                camera_.yawDeg = std::remainder(camera_.yawDeg + input.dx * degreesPerCount, 360.0);
-                camera_.pitchDeg = std::clamp(camera_.pitchDeg - input.dy * degreesPerCount, -85.0, 85.0);
-            }
             if (window_.WasKeyPressed('1')) scene_.SetLightingPreset(LightingPreset::BrightNeutral);
             if (window_.WasKeyPressed('2')) scene_.SetLightingPreset(LightingPreset::DarkStress);
         }
@@ -433,6 +435,7 @@ private:
                 cam = {lock.yawDeg, lock.pitchDeg, 0.0, 0.0};
                 locked = core::LockedTarget{lockPlan_->track.spec.id, lock.target};
             }
+            scenePlan_.eyeY = cam.eyeY;
             scenePlan_.eyeX = cam.moveOffsetX;
             scenePlan_.eyeZ = cam.moveOffsetZ;
             scenePlan_.meshHeadCenterY = scene_.GetMeshHeadCenterY();
@@ -632,6 +635,9 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
          {.lockTarget = nearTarget, .crosshairOnly = true, .humanLock = true}, false, 1.575, core::LockPhase::Hold},
         {"m61_catch.png", LightingPreset::BrightNeutral,
          {.lockTarget = nearTarget, .crosshairOnly = true, .humanLock = true}, false, 1.755, core::LockPhase::CatchDecel},
+        {"m62_legacy.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Score, .scoreFixture = 1}},
+        {"m62_bound.png", LightingPreset::DarkStress, {.crosshairOnly = true, .scoreFixture = 2}},
+        {"m62_overlay.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Score, .scoreFixture = 3}},
     };
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {
@@ -787,7 +793,35 @@ bool WriteLatencyReport(const Options& opt, const Dx12Context& ctx, ILowLatencyB
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    const auto opt = ParseArgs(argc, argv);
+    auto opt = ParseArgs(argc, argv);
+    const bool explicitReportDir = !opt.reportDir.empty();
+    if (!explicitReportDir) opt.reportDir = DefaultReportRoot(VRR_REPORT_DIR);
+    const auto resolveOutput = [&](std::filesystem::path& output, const char* option) {
+        if (output.empty()) return 0;
+        std::error_code ioError;
+        auto resolved = ResolveReportPath(opt.reportDir, output, &ioError);
+        if (!resolved) {
+            std::fprintf(stderr, "%s: %s report output: %s\n", option,
+                         ioError ? "Unavailable" : "Invalid", PathUtf8(output).c_str());
+            return ioError ? 1 : 2;
+        }
+        output = std::move(*resolved);
+        return 0;
+    };
+    if (int rc = resolveOutput(opt.latencyReport, "--capture-latency-report")) return rc;
+    if (int rc = resolveOutput(opt.presentMonCsv, "--presentmon-csv")) return rc;
+    std::string reportError;
+    if (explicitReportDir && !EnsureReportDirectory(opt.reportDir, reportError)) {
+        std::fprintf(stderr, "%s\n", reportError.c_str());
+        return 1;
+    }
+    for (auto* output : {&opt.latencyReport, &opt.presentMonCsv}) {
+        if (output->empty()) continue;
+        if (!EnsureReportDirectory(output->parent_path(), reportError)) {
+            std::fprintf(stderr, "%s\n", reportError.c_str());
+            return 1;
+        }
+    }
     const bool showWindow = !opt.selfTest && opt.screenshotDir.empty() && !opt.headless;
     const bool interactive = showWindow && opt.runSeconds <= 0.0;
     std::optional<core::LockPlan> timedLock;
@@ -864,7 +898,7 @@ int wmain(int argc, wchar_t** argv) {
     Json captureSummary;
     if (opt.selfTest && !RunSelfTest(ctx, window, frames, scene, load, *backend, opt, cap)) passed = false;
     if (interactive || !opt.screenshotDir.empty()) {
-        InteractiveLab lab(ctx, window, scene, overlay, load, *backend);
+        InteractiveLab lab(ctx, window, scene, overlay, load, *backend, opt.reportDir);
         if (!lab.Initialize(&error)) {
             std::fprintf(stderr, "Console initialization failed: %s\n", error.c_str());
             return 1;

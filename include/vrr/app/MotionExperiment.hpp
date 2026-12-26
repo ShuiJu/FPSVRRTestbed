@@ -1,6 +1,7 @@
 #pragma once
 
-#include "vrr/app/Win32Window.hpp"
+#include "vrr/app/RawInputSource.hpp"
+#include "vrr/core/ScoreV2.hpp"
 #include "vrr/ui/DebugConsoleUI.hpp"
 
 #include <cstddef>
@@ -25,6 +26,14 @@ public:
     void Advance(ui::ConsoleState& state, double nowSec);
     void ReadInput(ui::ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
                    uint8_t wasd, bool allowMouse, bool triggerScore);
+    void ReadPackets(ui::ConsoleState&, const core::PacketBatch&, uint64_t hz, bool controlled);
+    void ArmRecording(uint64_t generation) { recordGeneration_ = generation; }
+    void SetReportRoot(std::filesystem::path root) { reportRoot_ = std::move(root); }
+    void PreviewScore(ui::ScoreTabState&, core::ScoreDocument, core::TimeNs);
+    const core::ScoreScene* BoundScene() const { return boundPlaying_ ? &bound_->scene : nullptr; }
+    std::optional<core::ScoreLighting> BoundLighting() const {
+        return boundPlaying_ ? std::optional(bound_->plan.lighting) : std::nullopt;
+    }
     void ReadBlindInput(const ui::ScoreTabState& score, const RawInputSnapshot& input);
     void SnapBlindHeadTrackCameraToTarget();
     void SetDeterministicSceneTime(bool enabled);
@@ -63,11 +72,12 @@ public:
     core::TargetFaction BlindTargetFaction() const { return blindTargetFaction_; }
 
 private:
-    void ApplyScore(ui::ScoreTabState& state, const ui::ConsoleActions& actions, double nowSec);
+    void ApplyScore(ui::ConsoleState& state, const ui::ConsoleActions& actions, double nowSec);
     void SelectScore(core::InputScoreData score);
     void StartScore(ui::ScoreTabState& state, double nowSec);
     void ResetScorePlayback();
-    void FinishRecording(ui::ScoreTabState& state, double nowSec);
+    void FinishRecording(ui::ScoreTabState& state);
+    void DescribeScore(ui::ScoreTabState&);
     void AdvanceScore(ui::ScoreTabState& state, double nowSec);
     void AdvanceScoreMovement(double fromSec, double toSec);
     void AdvanceBlind(double nowSec);
@@ -86,7 +96,18 @@ private:
     double BlindSegmentDuration() const;
 
     core::InputScoreData selectedScore_;
-    core::InputScoreData recording_;
+    std::optional<core::ScoreDocument> bound_, recording_;
+    core::ScoreReplay boundReplay_;
+    core::ReplaySample boundSample_;
+    core::CompiledTrack recordingTrack_;
+    core::InputPose packetPose_;
+    std::optional<int64_t> packetTick_;
+    uint64_t liveGeneration_ = 0, recordGeneration_ = 0, recordDropped_ = 0;
+    double recordConfigHz_ = 0;
+    bool boundPlaying_ = false, boundPreview_ = false;
+    std::optional<double> boundEpoch_;
+    bool resumeFreeAim_ = false;
+    std::filesystem::path reportRoot_, scoreSource_;
     core::ScorePlayer scorePlayer_;
     core::ScorePlayer stimulusPlayer_;
     core::BlindTestController blind_;
@@ -97,7 +118,6 @@ private:
     std::optional<double> lastLiveInputSec_;
     double displayHz_ = 0.0;
     double scoreTickSec_ = 0.0;
-    double recordStartSec_ = 0.0;
     double blindTickSec_ = 0.0;
     double stimulusTimeSec_ = 0.0;
     uint64_t stimulusEpoch_ = 0;

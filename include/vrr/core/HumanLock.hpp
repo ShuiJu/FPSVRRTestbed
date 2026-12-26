@@ -20,10 +20,16 @@ enum class LockStyle : uint8_t { Perfect, HumanLockV1 };
 enum class LockPhase : uint8_t { Cruise, Approach, Coast, Brake, Hold, CatchAccel, CatchDecel, Blend, Fallback };
 std::string_view LockStyleName(LockStyle style) noexcept;
 std::string_view LockPhaseName(LockPhase phase) noexcept;
+struct HumanProfile {
+    // PLAN schema 1 order; time parameters in this profile are milliseconds.
+    std::array<double, 23> values{41,.16,12,.35,180,80,120,160,1.5,1.8,2.2,450,620,40,60,100,340,510,235,437,300,.235,45};
+};
 struct HumanParams {
     double eyeX = 0, eyeZ = 0;
     // Optional frozen fixture/profile parameters (real seconds and degrees).
     std::optional<double> latency, hold, brake;
+    double eyeY = kCameraEyeY;
+    HumanProfile profile;
 };
 struct AngularNode { double x = 0, v = 0; };
 struct LockNode { AngularNode yaw, pitch; };

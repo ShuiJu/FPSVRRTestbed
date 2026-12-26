@@ -4,6 +4,7 @@
 #include "vrr/core/FrametimeStats.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -37,8 +38,16 @@ LatencyMetricsSummary BuildLatencySummary(const FrameCaptureData& capture,
                                           const std::vector<double>& animationStepMs = {},
                                           const std::vector<double>& oslttSamplesMs = {});
 
+bool ExportSummaryCsv(const std::filesystem::path& path, const LatencyMetricsSummary& summary);
 bool ExportSummaryCsv(const std::string& path, const LatencyMetricsSummary& summary);
+inline bool ExportSummaryCsv(const char* path, const LatencyMetricsSummary& summary) {
+    return path && ExportSummaryCsv(std::string(path), summary);
+}
+bool ExportSummaryJson(const std::filesystem::path& path, const LatencyMetricsSummary& summary);
 bool ExportSummaryJson(const std::string& path, const LatencyMetricsSummary& summary);
+inline bool ExportSummaryJson(const char* path, const LatencyMetricsSummary& summary) {
+    return path && ExportSummaryJson(std::string(path), summary);
+}
 
 struct PresentMonLaunchConfig {
     std::string exePath =
