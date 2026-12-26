@@ -21,13 +21,21 @@ static_assert(std::is_same_v<decltype(&DebugConsoleUI::Render), void (DebugConso
 static_assert(std::is_same_v<decltype(&DebugConsoleUI::ActiveTab), ConsoleTab (DebugConsoleUI::*)() const>);
 static_assert(std::is_same_v<decltype(&DebugConsoleUI::SelectTab), void (DebugConsoleUI::*)(ConsoleTab)>);
 
+static_assert(std::is_same_v<decltype(&DebugConsoleUI::Initialize), bool (DebugConsoleUI::*)(vrr::render::Dx12Context&, HWND, std::string*)>);
+static_assert(std::is_same_v<decltype(&DebugConsoleUI::HandleMessage), LRESULT (DebugConsoleUI::*)(HWND, UINT, WPARAM, LPARAM)>);
+static_assert(std::is_same_v<decltype(&DebugConsoleUI::WantsMouse), bool (DebugConsoleUI::*)() const>);
+static_assert(std::is_same_v<decltype(&DebugConsoleUI::WantsKeyboard), bool (DebugConsoleUI::*)() const>);
+static_assert(std::is_same_v<decltype(&DebugConsoleUI::SkipFrame), void (DebugConsoleUI::*)()>);
+
 constexpr std::array tabs{ConsoleTab::Waveform, ConsoleTab::Latency, ConsoleTab::Scene, ConsoleTab::Score, ConsoleTab::Blind};
 constexpr std::array<std::string_view, tabs.size()> tabIds{"##waveform", "##latency", "##scene", "##score", "##blind"};
+constexpr std::array<std::string_view, tabs.size()> labels{"控制台", "延迟", "测量", "乐谱", "盲测"};
+constexpr std::array<std::string_view, tabs.size()> titles{"日常测试控制台", "同步与低延迟", "光电测量与负载", "轨迹乐谱与录制", "双盲对比测试"};
 static_assert(std::size(detail::kTabs) == tabs.size());
 static_assert([] {
     for (size_t i = 0; i < tabs.size(); ++i) {
         if (detail::kTabs[i].id != tabs[i] || static_cast<size_t>(tabs[i]) != i ||
-            detail::kTabs[i].scrollId != tabIds[i]) return false;
+            detail::kTabs[i].scrollId != tabIds[i] || detail::kTabs[i].label != labels[i] || detail::kTabs[i].title != titles[i]) return false;
     }
     return true;
 }());

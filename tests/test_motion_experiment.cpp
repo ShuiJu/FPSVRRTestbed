@@ -12,14 +12,14 @@
 namespace {
 using namespace vrr::app;
 using namespace vrr::core;
-using namespace vrr::ui;
+
 
 void ExerciseSession(BlindProtocol protocol, int rounds, int catches) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     state.blind.protocol = protocol;
     state.blind.totalRounds = rounds;
-    ConsoleActions actions;
+    MotionActions actions;
     actions.startBlind = true;
     double now = 0.0;
     experiment.Apply(state, actions, now);
@@ -68,7 +68,7 @@ void ExerciseSession(BlindProtocol protocol, int rounds, int catches) {
         VRR_CHECK(state.blind.completedRounds == round);
         state.blind.choice = 1;
         state.blind.ratingA = 4;
-        ConsoleActions vote;
+        MotionActions vote;
         vote.voteBlind = true;
         experiment.Apply(state, vote, now);
     }
@@ -148,8 +148,8 @@ VRR_TEST(motion_experiment, target_lock_math_and_projection) {
 
 VRR_TEST(motion_experiment, target_lock_lifecycle) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
-    ConsoleActions actions;
+    MotionState state;
+    MotionActions actions;
     const double aspect = 16.0 / 9.0;
 
     // Enter free-aim, offset the eye, and start a recording.
@@ -295,13 +295,13 @@ VRR_TEST(motion_experiment, target_lock_lifecycle) {
 
 VRR_TEST(motion_experiment, blind_target_lock_meta_and_synchronized_starts) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     state.blind.protocol = BlindProtocol::ABX;
     state.blind.totalRounds = 24;
     state.blind.cameraMode = BlindCameraMode::TargetLock;
     state.targetLock.target = MovingTargetId::Mid15m;
     state.targetLock.speedScale = 1.5;
-    ConsoleActions actions;
+    MotionActions actions;
     actions.startBlind = true;
     double now = 0.0;
     experiment.Apply(state, actions, now);
@@ -352,7 +352,7 @@ VRR_TEST(motion_experiment, blind_target_lock_meta_and_synchronized_starts) {
         phase(BlindPhase::AwaitResponse, 2.49);
         state.blind.choice = 1;
         state.blind.ratingA = 4;
-        ConsoleActions vote;
+        MotionActions vote;
         vote.voteBlind = true;
         experiment.Apply(state, vote, now);
     }
@@ -465,7 +465,7 @@ VRR_TEST(motion_experiment, cs2_projection_locks_vertical_fov_and_scales_horizon
 
 VRR_TEST(motion_experiment, flick_lifecycle_input_exclusion_and_loop) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     const auto pose = [&](double yaw, double pitch) {
         const auto cam = experiment.Camera();
         VRR_CHECK_NEAR(cam.yawDeg, yaw, 1e-12);
@@ -537,7 +537,7 @@ VRR_TEST(motion_experiment, target_faction_descriptions_and_invalid_ids) {
 
 VRR_TEST(motion_experiment, blind_single_flick_replays_same_timeline_and_snapshots_settings) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     state.blind.protocol = BlindProtocol::ABX;
     state.blind.cameraMode = BlindCameraMode::SingleFlick;
     state.flick.target = MovingTargetId::Mid15m;
@@ -616,7 +616,7 @@ VRR_TEST(motion_experiment, head_tracking_sample_math_and_scoring) {
 
     constexpr double targetSpeed = 1.5;
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     state.blind.cameraMode = BlindCameraMode::HeadTrack;
     state.blind.protocol = BlindProtocol::ABX;
     state.targetLock.target = target;
@@ -724,12 +724,12 @@ VRR_TEST(motion_experiment, head_tracking_sample_math_and_scoring) {
 
 VRR_TEST(motion_experiment, blind_frame_rate_comparison_lifecycle) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     state.blind.comparisonKind = BlindComparisonKind::FrameRate;
     state.blind.protocol = BlindProtocol::ABX;
     state.blind.fpsTest = 360.0;
     state.blind.fpsRef = 360.0;
-    const ConsoleActions start{.startBlind = true};
+    const MotionActions start{.startBlind = true};
     experiment.Apply(state, start, 0.0);
     VRR_CHECK(!experiment.ActivePreset() && state.blind.phase == BlindPhase::Idle);
     VRR_CHECK(state.blind.status == "测试帧率与对照帧率需不同，请调整后再开始。");
@@ -807,7 +807,7 @@ VRR_TEST(motion_experiment, blind_frame_rate_comparison_lifecycle) {
 
 VRR_TEST(motion_experiment, mouse_look_blocked_when_allow_mouse_false) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     state.score.freeAim = true;
     experiment.Apply(state, {}, 0.0);
     const RawInputSnapshot raw{.dx = 100, .dy = -20};
@@ -825,7 +825,7 @@ VRR_TEST(motion_experiment, mouse_look_blocked_when_allow_mouse_false) {
 
 VRR_TEST(motion_experiment, raw_recording_playback_and_input_capture) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     const auto root = std::filesystem::current_path();
     experiment.SetReportRoot(root);
     state.score.sensitivity = .4;
@@ -873,7 +873,7 @@ VRR_TEST(motion_experiment, human_timed_fixture_and_incompatible_switch) {
     constexpr TimeNs hold = 1'575'000'000, catchAt = 1'755'000'000;
     MotionExperiment experiment(540.0);
     experiment.SetDeterministicSceneTime(true);
-    ConsoleState state;
+    MotionState state;
     state.targetLock.enabled = state.targetLock.human = true;
     state.targetLock.motionSeed = 42;
     experiment.Apply(state, {}, 0);
@@ -902,7 +902,7 @@ VRR_TEST(motion_experiment, human_timed_fixture_and_incompatible_switch) {
 
 VRR_TEST(motion_experiment, human_abx_replays_one_plan) {
     MotionExperiment experiment(540.0);
-    ConsoleState state;
+    MotionState state;
     state.targetLock.human = true;
     state.targetLock.motionSeed = 42;
     state.blind.protocol = BlindProtocol::ABX;
@@ -947,7 +947,7 @@ VRR_TEST(motion_experiment, demo_horizon_and_unscaled_clock_match_timed) {
                                         MotionPairSeed(42), DemoBakeDuration(12.814));
         MotionExperiment preview(540.0), live(540.0);
         preview.SetDeterministicSceneTime(true);
-        ConsoleState state;
+        MotionState state;
         state.targetLock.enabled = state.targetLock.human = true;
         state.targetLock.motionSeed = 42;
         state.targetLock.speedScale = speed;
@@ -980,7 +980,7 @@ VRR_TEST(motion_experiment, demo_horizon_and_unscaled_clock_match_timed) {
         compare(preview, Seconds(DemoBakeDuration())); // exact endpoint (no preview wrap)
     }
     MotionExperiment live(540);
-    ConsoleState state;
+    MotionState state;
     state.targetLock.enabled = state.targetLock.human = true;
     live.Apply(state, {}, 0);
     live.Advance(state, 0);
@@ -994,7 +994,7 @@ VRR_TEST(motion_experiment, demo_horizon_and_unscaled_clock_match_timed) {
 VRR_TEST(motion_experiment, legacy_binding_rejects_invalid_input_without_replacing_selection) {
     for (int fault = 0; fault < 6; ++fault) {
         MotionExperiment experiment(540.0);
-        ConsoleState state;
+        MotionState state;
         state.score.mode = PlaybackMode::RawDiscrete;
         experiment.Apply(state,{},0);
         ScoreDocument legacy;
@@ -1015,7 +1015,7 @@ VRR_TEST(motion_experiment, legacy_binding_rejects_invalid_input_without_replaci
 VRR_TEST(motion_experiment, quality_loss_finishes_recording_without_manual_stop) {
     for (auto quality : {FocusLost,Overflow}) {
         MotionExperiment experiment(540.0);
-        ConsoleState state;
+        MotionState state;
         experiment.Apply(state,{.recordScore = true},0);
         experiment.ArmRecording(1);
         experiment.ReadPackets(state,{.cut = 100,.generation = 1,.quality = PerPacket,.active = true},1000,true);
@@ -1024,5 +1024,69 @@ VRR_TEST(motion_experiment, quality_loss_finishes_recording_without_manual_stop)
                                       .generation = 1,.quality = PerPacket | quality},1000,true);
         VRR_CHECK(!state.score.recording && state.score.bound);
         VRR_CHECK(state.score.rate.dropped == (quality == Overflow ? 1u : 0u));
+    }
+}
+
+VRR_TEST(motion_experiment, compare_tracks_share_original_cut_and_preserve_score) {
+    ScoreDocument score;
+    score.scene.track = LegacySine(MovingTargetId::Near5m, 1, ToTimeNs(.1));
+    score.scene.yaw0 = 12;
+    score.cuts = {{0,kEmptySequence,0,0},{500'000'000,kEmptySequence,1,ToTimeNs(.5)},
+                  {1'000'000'000,kEmptySequence,2,ToTimeNs(1)}};
+    score.durationTicks = 1'000'000'000;
+    const auto rows = CompareScoreTracks(score, 2);
+    if (rows.size() != 2) { VRR_CHECK(false); return; }
+    VRR_CHECK(rows.front().elapsed == 0 && rows.back().elapsed == ToTimeNs(1));
+    VRR_CHECK(std::abs(rows.back().realYaw - 12) < 1e-8 && rows.back().packetAgeMs < 0);
+    VRR_CHECK(rows.back().intervalMs == 500 && rows.front().intervalMs < 0);
+    VRR_CHECK(std::abs(rows.front().perfectYaw - rows.back().perfectYaw) > .01);
+    VRR_CHECK(std::isfinite(rows.back().humanYaw) && score.cuts.size() == 3 && score.scene.yaw0 == 12);
+    score.version = 1;
+    VRR_CHECK(CompareScoreTracks(score, 2).empty());
+}
+
+VRR_TEST(motion_experiment, compare_tracks_accept_mid_sweep_origins_and_refuse_invalid_fit) {
+    ScoreDocument score;
+    score.scene.track = LegacySine(MovingTargetId::Near5m, 2, ToTimeNs(.32));
+    score.cuts = {{0,kEmptySequence,0,0},{500'000'000,kEmptySequence,7,ToTimeNs(.51)},
+                  {2'500'000'000,kEmptySequence,9,ToTimeNs(2.5)}};
+    score.durationTicks = 2'500'000'000;
+    const auto tracks = CompareScoreTracks(score, 16);
+    VRR_CHECK(tracks.size() == 3);
+    if (tracks.size() == 3) {
+        VRR_CHECK(tracks[1].elapsed == ToTimeNs(.51) && tracks[1].presentation == ToTimeNs(.50));
+        VRR_CHECK(tracks[1].contentId == 7 && std::isfinite(tracks[1].humanYaw));
+    }
+    score.scene.eyeZ = score.scene.track.z;
+    VRR_CHECK(CompareScoreTracks(score, 16).empty());
+}
+
+VRR_TEST(motion_experiment, legacy_fixture_never_starts_playback) {
+    MotionExperiment experiment(540.0);
+    MotionState state;
+    state.score.fixture = 1;
+    ScoreDocument legacy;
+    legacy.version = 1;
+    legacy.legacy = vrr::core::GenerateBuiltinScore(vrr::core::BuiltinScoreId::Score01_SteadyTrack);
+    experiment.PreviewScore(state.score, std::move(legacy), 0);
+    for (double now : {0., 1.1, 2.5}) {
+        experiment.Advance(state, now);
+        VRR_CHECK(!experiment.IsScorePlaying() && state.score.status == "静态预览，未启动回放。");
+    }
+}
+
+VRR_TEST(motion_experiment, focus_stop_preserves_only_started_recordings) {
+    for (const bool receivedBoundary : {false, true}) {
+        MotionExperiment experiment(540.0);
+        MotionState state;
+        experiment.Apply(state, {.recordScore = true}, 0);
+        experiment.ArmRecording(1);
+        if (receivedBoundary)
+            experiment.ReadPackets(state, {.cut = 100, .generation = 1, .quality = PerPacket, .active = true}, 1000, true);
+        experiment.StopRecordingOnFocusLoss(state.score);
+        VRR_CHECK(!state.score.recording && state.score.draftDirty == receivedBoundary);
+        const auto* draft = experiment.BoundScore();
+        VRR_CHECK((draft != nullptr) == receivedBoundary);
+        if (draft) VRR_CHECK((draft->meta.quality & vrr::core::FocusLost) != 0);
     }
 }

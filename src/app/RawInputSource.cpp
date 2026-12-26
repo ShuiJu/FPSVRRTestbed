@@ -33,7 +33,7 @@ void PacketQueue::PublishState() {
 void PacketQueue::Begin(uint64_t generation, bool armed) {
     generation_ = generation; quality_ = PerPacket;
     // Keep enumerated device identities within the source lifetime, but reselect on a new epoch.
-    if (!Armed()) { mouse_ = 0; keyboard_ = 0; wasd_ = buttons_ = 0; }
+    if (!Armed()) { mouse_ = 0; keyboard_ = 0; modifiers_ = shortcutWasd_ = wasd_ = buttons_ = 0; }
     initialWasd_ = wasd_; initialButtons_ = buttons_;
     armed_.store(armed,std::memory_order_relaxed); PublishState();
 }
@@ -95,8 +95,16 @@ void PacketQueue::Mouse(int64_t tick, HANDLE h, const RAWMOUSE& m) {
     }
     Push({tick,0,m.lLastX,m.lLastY,id,buttons,wasd_,PacketKind::Mouse,flags});
 }
-void PacketQueue::Keyboard(int64_t tick, HANDLE h, const RAWKEYBOARD& k) {
-    if (!Armed() || !CheckTick(tick) || (k.Flags & (RI_KEY_E0 | RI_KEY_E1))) return;
+void PacketQueue::Keyboard(int64_t tick, HANDLE h, const RAWKEYBOARD& k, bool shortcutModifier) {
+    if (!Armed() || !CheckTick(tick) || (k.Flags & RI_KEY_E1)) return;
+    const bool down = !(k.Flags & RI_KEY_BREAK);
+    if (k.MakeCode == 0x1d || k.MakeCode == 0x38) {
+        const auto mask = static_cast<uint8_t>(1u << ((k.MakeCode == 0x38 ? 2 : 0) + !!(k.Flags & RI_KEY_E0)));
+        if (down) modifiers_ |= mask;
+        else modifiers_ &= static_cast<uint8_t>(~mask);
+        return;
+    }
+    if (k.Flags & RI_KEY_E0) return;
     uint8_t key = 0;
     switch (k.MakeCode) {
         case 0x11: key = WasdW; break;
@@ -105,11 +113,16 @@ void PacketQueue::Keyboard(int64_t tick, HANDLE h, const RAWKEYBOARD& k) {
         case 0x20: key = WasdD; break;
         default: return;
     }
+    if (down && !(wasd_ & key) && (modifiers_ || shortcutModifier)) shortcutWasd_ |= key;
+    if (shortcutWasd_ & key) {
+        if (!down) shortcutWasd_ &= static_cast<uint8_t>(~key);
+        return;
+    }
     const auto id = DeviceId(h,PacketKind::Keyboard,tick);
     if (!id) return;
     if (!keyboard_) keyboard_ = id;
     if (id != keyboard_) return;
-    const bool down = !(k.Flags & RI_KEY_BREAK), repeat = down && (wasd_ & key);
+    const bool repeat = down && (wasd_ & key);
     if (down) wasd_ |= key; else wasd_ &= static_cast<uint8_t>(~key);
     Push({tick,0,0,0,id,0,wasd_,PacketKind::Keyboard,Applied | (repeat ? Repeat : 0u)});
 }
@@ -209,7 +222,8 @@ LRESULT RawInputSource::OnMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (raw.header.dwType == RIM_TYPEMOUSE && read >= offset + sizeof(RAWMOUSE))
                     queue_.Mouse(tick,raw.header.hDevice,raw.data.mouse);
                 else if (raw.header.dwType == RIM_TYPEKEYBOARD && read >= offset + sizeof(RAWKEYBOARD))
-                    queue_.Keyboard(tick,raw.header.hDevice,raw.data.keyboard);
+                    queue_.Keyboard(tick,raw.header.hDevice,raw.data.keyboard,
+                        ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU)) & 0x8000) != 0);
                 else queue_.Lose(tick,ClockError);
             }
         }

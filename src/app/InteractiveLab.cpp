@@ -1,7 +1,8 @@
 #include "vrr/app/InteractiveLab.hpp"
 #include "vrr/core/BuiltinCaptureSamples.hpp"
 #include "vrr/app/ReportPaths.hpp"
-#include <commdlg.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <chrono>
@@ -106,9 +107,14 @@ InteractiveLab::InteractiveLab(render::Dx12Context& ctx, Win32Window& window, re
     : ctx_(ctx), window_(window), scene_(scene), overlay_(overlay), load_(load), backend_(backend),
       motion_(ctx.GetAdapterInfo().refreshHz), reportRoot_(std::move(reportRoot)) {
     motion_.SetReportRoot(reportRoot_);
+    reportPath_ = ReportPathUtf8(reportRoot_);
+    practiceSamples_.reserve(1200);
 }
 
 InteractiveLab::~InteractiveLab() {
+    captureThread_.request_stop();
+    if (captureThread_.joinable()) captureThread_.join();
+    window_.SetDeferredNavigation(false);
     window_.SetExternalWndProcHook({});
     window_.SetClientCursorHidden(false);
 }
@@ -141,6 +147,8 @@ bool InteractiveLab::Initialize(std::string* outError) {
 
 void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGpuMs) {
     interactive_ = true;
+    window_.SetDeferredNavigation(true);
+    window_.ClearKeyEdges();
     raw_.emplace();
     if (!raw_->Start(window_.GetHwnd())) raw_.reset();
     state_.score.packetStatus = !raw_ ? "PacketQpc 不可用；正式录制禁用。" : raw_->ElevatedPriority()
@@ -155,13 +163,14 @@ void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGp
     if (!gpuCalibrationReady) state_.wave.status = "GPU 负载校准失败，当前仅使用 CPU 步调。";
     pacer_.Calibrate();
     state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
+    if (std::exchange(initialFlick_, false)) Dispatch(StartSession{Activity::Playback, true}, 0.0);
 }
 
 void InteractiveLab::ConfigureInitialFluctuation(core::FluctuationMode mode, double targetAvgFps) {
     ApplyFluctuationMode(mode, std::clamp(targetAvgFps, 30.0, 1000.0));
 }
 
-void InteractiveLab::SetConsoleVisible(bool visible) { visible_ = visible; }
+void InteractiveLab::SetConsoleVisible(bool visible) { visible_ = session_.visible = visible; }
 
 void InteractiveLab::ConfigureInitialProjection(double cs2FovDeg, core::AspectRatioPreset aspect) {
     const double fov = std::isfinite(cs2FovDeg) ? core::Clamp(cs2FovDeg, core::kCs2MinFovDeg, core::kCs2MaxFovDeg)
@@ -195,10 +204,7 @@ void InteractiveLab::ConfigureInitialFlick(std::optional<core::MovingTargetId> t
     state_.flick.durationSec = std::isfinite(durationSec) ? core::Clamp(durationSec, 0.10, 3.00) : 0.50;
     state_.flick.accelWeight = std::isfinite(accelWeight) ? core::Clamp(accelWeight, 0.25, 10.0) : 3.0;
     state_.flick.decelWeight = std::isfinite(decelWeight) ? core::Clamp(decelWeight, 0.25, 10.0) : 1.0;
-    state_.uiCameraMode = ui::UiCameraMode::SingleFlick;
-    ui::ConsoleActions actions;
-    actions.triggerFlick = true;
-    motion_.Apply(state_, actions, 0.0);
+    initialFlick_ = true;
 }
 
 void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
@@ -206,7 +212,24 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     state_.latency.sync = setup.syncMode.value_or(core::SyncMode::VRR_VSyncOn);
     ctx_.SetSyncMode(state_.latency.sync);
     visible_ = setup.tab.has_value();
+    session_ = {};
+    constexpr Page legacyPages[] = {Page::Wave, Page::Latency, Page::Measurement, Page::Score, Page::Blind};
+    session_.page = setup.workbenchPage.value_or(RouteScreenshotTab(setup.tab ?
+        std::optional{legacyPages[static_cast<int>(*setup.tab)]} : std::nullopt));
+    screenshotShell_ = setup.workbenchPage.has_value();
+    visible_ |= screenshotShell_;
     if (setup.tab) console_.SelectTab(*setup.tab);
+    feedback_.clear();
+    if (screenshotShell_) {
+        practiceSamples_.clear();
+        reviewingScore_ = false;
+        if (setup.cancelPreview) {
+            session_ = Reduce(session_, StartSession{Activity::Formal}).state;
+            Dispatch(CancelSession{}, 0.0);
+        } else if (session_.page == Page::Review) {
+            BuildScoreReview(M62Fixture(3));
+        }
+    }
     if (setup.fluctuationMode || setup.targetAvgFps) {
         ApplyFluctuationMode(setup.fluctuationMode.value_or(state_.wave.fluctuationMode),
                              setup.targetAvgFps.value_or(state_.wave.options.targetAvgFps));
@@ -239,7 +262,7 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     state_.flick = {};
     state_.targetLock.human = false;
     state_.targetLock.motionSeed.reset();
-    state_.targetLock.speedDraft.reset();
+    state_.targetSpeedDraft.reset();
     state_.targetLock.status.clear();
     state_.targetLock.target = setup.lockTarget.value_or(core::MovingTargetId::Near5m);
     auto lockTarget = setup.lockTarget;
@@ -283,7 +306,7 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
             motion_.Advance(state_, playStart + 1.0);
         }
     }
-    overlay_.SetCrosshairHighlight(motion_.IsBlindHeadTrackOnHead());
+    overlay_.SetCrosshairHighlight(false);
 }
 
 bool InteractiveLab::LoadBuiltinSample(size_t index) {
@@ -440,74 +463,31 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
         wave_.hitchMs = actions.hitchMs;
         wave_.hitchFrames = actions.hitchFrames;
     }
-    if (actions.capture) StartCapture();
     if (actions.exportCsv) ExportCapture(false);
     if (actions.exportJson) ExportCapture(true);
-    if ((actions.exportBlindCsv || actions.exportBlindJson) && !motion_.ActivePreset() &&
-        state_.blind.result.has_value()) {
+    if ((actions.exportBlindCsv || actions.exportBlindJson) && state_.blind.result)
         ExportBlindSession(actions.exportBlindJson);
-    }
-    if (actions.startBlind && state_.blind.comparisonKind == BlindComparisonKind::SyncMode &&
-        state_.blind.preset == 4 && !calibratedGpu_) {
-        state_.blind.status = "此预设需要已校准的 GPU 负载，无法开始实验。";
-        actions.startBlind = false;
-    }
-    if (actions.importLegacyScore) {
+    if (actions.importLegacyScore && !state_.score.draftDirty) {
         if (!state_.score.legacyPath.empty() && state_.score.legacyPath.size() < state_.score.path.size()) {
             state_.score.path.fill(0);
             std::copy(state_.score.legacyPath.begin(), state_.score.legacyPath.end(), state_.score.path.begin());
             actions.loadScore = true;
         } else state_.score.status = "旧谱路径过长或不可用。";
     }
-    if (actions.browseScore) {
-        std::array<wchar_t, 32768> selected{};
-        OPENFILENAMEW dialog{};
-        dialog.lStructSize = sizeof(dialog);
-        dialog.hwndOwner = window_.GetHwnd();
-        dialog.lpstrFilter = L"VRR Score (*.vrrscore)\0*.vrrscore\0All files\0*.*\0";
-        dialog.lpstrFile = selected.data();
-        dialog.nMaxFile = static_cast<DWORD>(selected.size());
-        dialog.lpstrInitialDir = reportRoot_.c_str();
-        dialog.lpstrDefExt = L"vrrscore";
-        dialog.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-        if (interactive_ && GetForegroundWindow() == window_.GetHwnd() && GetSaveFileNameW(&dialog)) {
-            const auto utf8 = ReportPathUtf8(std::filesystem::path(selected.data()));
-            if (utf8.size() < state_.score.path.size()) {
-                state_.score.path.fill(0);
-                std::copy(utf8.begin(), utf8.end(), state_.score.path.begin());
-            } else state_.score.status = "选择路径过长；未修改当前路径。";
-        }
-    }
+    if (actions.browseScore) Dispatch(ChooseFile{FileMode::SelectSavePath}, timeSec);
+    state_.lighting = state_.osltt.lighting == render::LightingPreset::DarkStress ?
+        ScoreLighting::DarkStress : ScoreLighting::BrightNeutral;
     if (lastScorePath_ != state_.score.path.data()) {
         lastScorePath_ = state_.score.path.data();
         const auto path = ResolveReportPath(reportRoot_, DecodeReportUtf8(lastScorePath_));
         state_.score.resolvedPath = path ? ReportPathUtf8(*path) : "无效路径";
     }
-    if (actions.recordScore && !state_.score.recording && !raw_) {
-        actions.recordScore = false;
-        state_.score.status = "PacketQpc 不可用。";
-    }
-    motion_.Apply(state_, actions, timeSec);
-    if (actions.recordScore && state_.score.recording) {
-        state_.uiCameraMode = ui::UiCameraMode::FreeAim;
-        if (const auto epoch = raw_->SetSession(true, true)) {
-            visible_ = false;
-            motion_.ArmRecording(epoch);
-        } else {
-            state_.score.recording = false;
-            state_.score.status = "无法启动 PacketQpc 会话；未修改当前乐谱。";
-        }
-    }
-    if (actions.startBlind && motion_.ActivePreset()) {
-        if (ConfigureBlindWaveform(*motion_.ActivePreset())) {
-            scene_.SetLightingPreset(render::LightingPreset::BrightNeutral);
-        } else {
-            ui::ConsoleActions cancel;
-            cancel.abortBlind = true;
-            motion_.Apply(state_, cancel, timeSec);
-            state_.blind.status = "无法生成盲测波形，请检查当前映射目标。";
-        }
-    }
+    const bool replacing = actions.selectScore || actions.loadScore || actions.bindLegacy || actions.importLegacyScore;
+    if (replacing && state_.score.draftDirty) state_.score.status = "请先保存未存草稿。";
+    motion_.Apply(state_, {.selectScore = actions.selectScore && !state_.score.draftDirty,
+        .saveScore = actions.saveScore, .loadScore = actions.loadScore && !state_.score.draftDirty,
+        .bindLegacy = actions.bindLegacy && !state_.score.draftDirty}, timeSec);
+    session_.draftDirty = state_.score.draftDirty;
     requestFlash_ |= actions.flash;
 }
 
@@ -604,132 +584,668 @@ void InteractiveLab::SampleInput() {
     if (raw_) raw_->Sample(packets_);
 }
 
+namespace {
+SubjectView ProjectSubject(const MotionExperiment& motion, const BlindTabState& blind) {
+    if (!motion.ActivePreset()) return {};
+    const auto phase = motion.AwaitsVote() ? PublicPhase::AwaitResponse : motion.IsBlindCountdown() ?
+        PublicPhase::Countdown : motion.PlaysBlind() ? PublicPhase::Play : PublicPhase::Mask;
+    return {phase, blind.completedRounds + 1, blind.hud.remainingSec, motion.ShowsBlindCrosshair()};
+}
+}
+
+LabConfig InteractiveLab::ReadConfig() const {
+    return {ctx_.GetAdapterInfo().refreshHz, state_.wave.options.targetAvgFps, state_.wave.gpuTargetMs,
+        session_.config.controlFps, state_.wave.fluctuationMode == FluctuationMode::Perfect,
+        state_.targetLock.human, state_.latency.sync == SyncMode::VRR_VSyncOn};
+}
+
+void InteractiveLab::RestoreActivity(double timeSec) {
+    if (activityBackup_) {
+        state_.targetLock = activityBackup_->lock;
+        state_.uiCameraMode = activityBackup_->camera;
+        state_.score.freeAim = activityBackup_->freeAim;
+        motion_.Apply(state_, {}, timeSec);
+        activityBackup_.reset();
+    }
+    window_.SetClientCursorHidden(false);
+}
+
+void InteractiveLab::StopActivity(Activity activity, double timeSec, bool focusLost) {
+    if (activity == Activity::Formal) motion_.Apply(state_, {.abortBlind = true}, timeSec);
+    if (activity == Activity::Recording || activity == Activity::Playback) {
+        if (activity == Activity::Recording && focusLost) motion_.StopRecordingOnFocusLoss(state_.score);
+        else motion_.Apply(state_, {.stopScore = true, .stopFlick = true}, timeSec);
+        session_.draftDirty = state_.score.draftDirty;
+    }
+    if (activity == Activity::Capture) {
+        captureThread_.request_stop();
+        state_.osltt.captureRunning = false;
+        state_.osltt.status = "已停止采集。";
+    }
+    if (activity == Activity::Practice || activity == Activity::Benchmark) {
+        if (practiceSamples_.size() == practiceSamples_.capacity())
+            std::rotate(practiceSamples_.begin(), practiceSamples_.begin() + static_cast<std::ptrdiff_t>(practiceOffset_),
+                        practiceSamples_.end());
+        FreezeReview(practiceCount_);
+        if (activity == Activity::Practice && practiceCount_) session_.hasResult = true;
+    }
+    RestoreActivity(timeSec);
+    if (raw_) raw_->SetSession(false);
+    packets_.packets.clear();
+    packets_.active = false;
+    if (GetCapture() == window_.GetHwnd()) ReleaseCapture();
+    console_.ClearInput();
+}
+
+void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
+    const auto prior = session_.activity;
+    const auto* preset = std::get_if<ApplyPreset>(&cmd);
+    if (std::holds_alternative<StartSession>(cmd) || (preset && preset->preset != Preset::ScoreCompare))
+        session_ = Reduce(session_, EditSetting{ReadConfig()}).state;
+    if (const auto* start = std::get_if<StartSession>(&cmd); start &&
+        (start->activity == Activity::Recording || start->activity == Activity::Practice ||
+         start->activity == Activity::Benchmark || (start->activity == Activity::Formal &&
+             state_.blind.cameraMode == BlindCameraMode::HeadTrack)) &&
+         (!raw_ || GetForegroundWindow() != window_.GetHwnd())) {
+        feedback_ = "此任务需要前台 PacketQpc 输入。";
+        return;
+    }
+    const auto change = Reduce(session_, cmd);
+    if (!change.reason.empty()) feedback_ = change.reason;
+    if (!change.accepted) return;
+    session_ = change.state;
+    if (std::holds_alternative<Navigate>(cmd) ||
+        (std::holds_alternative<UndoPreset>(cmd) && !session_.pendingPreset)) feedback_.clear();
+    switch (change.effect) {
+    case Effect::Start: {
+        feedback_.clear();
+        if (session_.activity == Activity::Capture) {
+            if (captureThread_.joinable()) { captureThread_.request_stop(); captureThread_.join(); }
+            CollectCapture();
+            StartCapture();
+            break;
+        }
+        activityBackup_ = ActivityBackup{state_.targetLock, state_.uiCameraMode, state_.score.freeAim};
+        const auto activity = session_.activity;
+        if (activity == Activity::Formal) {
+            const auto presets = CreateExperimentPresetsForDisplay(session_.plan.config.outputHz);
+            const auto idx = static_cast<size_t>(std::max(0, state_.blind.preset));
+            const bool needsGpu = state_.blind.comparisonKind == BlindComparisonKind::SyncMode &&
+                idx < presets.size() && presets[idx].gpuBound;
+            if (calibratedGpu_ || !needsGpu) motion_.Apply(state_, {.startBlind = true}, timeSec);
+            if (!motion_.ActivePreset() || !ConfigureBlindWaveform(*motion_.ActivePreset())) {
+                if (needsGpu && !calibratedGpu_) state_.blind.status = "此预设需要已校准的 GPU 负载。";
+                else if (motion_.ActivePreset()) state_.blind.status = "无法生成盲测波形。";
+                const auto message = state_.blind.status;
+                Dispatch(CancelSession{}, timeSec);
+                session_.page = Page::Blind;
+                state_.blind.status = feedback_ = message;
+            } else scene_.SetLightingPreset(render::LightingPreset::BrightNeutral);
+        } else if (activity == Activity::Recording) {
+            state_.uiCameraMode = ui::UiCameraMode::FreeAim;
+            state_.targetLock.enabled = false;
+            motion_.Apply(state_, {.recordScore = true}, timeSec);
+            if (const auto epoch = raw_->SetSession(true, true)) motion_.ArmRecording(epoch);
+            else Dispatch(CancelSession{}, timeSec);
+        } else if (activity == Activity::Playback) {
+            const bool flick = std::get<StartSession>(cmd).flick;
+            state_.uiCameraMode = flick ? ui::UiCameraMode::SingleFlick : ui::UiCameraMode::ScorePlayback;
+            state_.targetLock.enabled = false;
+            motion_.Apply(state_, {.playScore = !flick, .triggerFlick = flick}, timeSec);
+            if (!motion_.IsScorePlaying() && !motion_.IsFlickActive()) Dispatch(CancelSession{}, timeSec);
+        } else {
+            state_.uiCameraMode = ui::UiCameraMode::FreeAim;
+            state_.targetLock.enabled = false;
+            state_.score.freeAim = true;
+            motion_.Apply(state_, {}, timeSec);
+            practiceHuman_ = MakeLockPlan(LegacySine(MovingTargetId::Near5m, 1, 0), LockStyle::HumanLockV1,
+                6301, ToTimeNs(123));
+            practiceElapsed_ = practiceSampleAt_ = practiceHudAt_ = 0;
+            practiceLast_ = timeSec;
+            practiceHits_ = practiceCount_ = practiceOffset_ = 0;
+            practicePeak_ = 0;
+            practiceView_ = {};
+            practiceSamples_.clear();
+            reviewingScore_ = false;
+        }
+        break;
+    }
+    case Effect::Stop:
+        StopActivity(prior, timeSec, std::holds_alternative<FocusLost>(cmd));
+        feedback_ = session_.subject.phase == PublicPhase::Invalid ? "失焦：试次已作废，未生成结论。" :
+            "已安全取消，未保存的草稿仍保留。";
+        if (std::holds_alternative<CloseRequested>(cmd) && !session_.discardPrompt) Dispatch(CloseRequested{}, timeSec);
+        break;
+    case Effect::Pause: feedback_ = "练习已暂停。"; break;
+    case Effect::Resume:
+        if (GetForegroundWindow() == window_.GetHwnd()) { practiceLast_ = timeSec; feedback_.clear(); }
+        else session_ = Reduce(session_, FocusLost{}).state;
+        break;
+    case Effect::Vote: {
+        const auto& vote = std::get<CastVote>(cmd);
+        state_.blind.choice = vote.choice; state_.blind.ratingA = vote.ratingA; state_.blind.ratingB = vote.ratingB;
+        motion_.Apply(state_, {.voteBlind = true}, timeSec);
+        break;
+    }
+    case Effect::File: BrowseFile(std::get<ChooseFile>(cmd).mode, timeSec); break;
+    case Effect::Save: ExportReview(); break;
+    case Effect::Exit:
+        if (raw_) raw_->SetSession(false);
+        captureThread_.request_stop();
+        if (captureThread_.joinable()) captureThread_.join();
+        CollectCapture();
+        window_.SetClientCursorHidden(false);
+        window_.RequestQuit();
+        break;
+    case Effect::ReviewScore: {
+        const auto* score = motion_.BoundScore();
+        const bool ok = score && BuildScoreReview(*score);
+        session_.page = ok ? Page::Review : Page::Score;
+        session_.visible = true;
+        feedback_ = ok ? "ScoreCompare：按原始画面截止对齐真实、完美和拟人轨迹。" :
+            "需要可回放的真人追踪 v2 乐谱（移动靶，最多 600 s）。";
+        break;
+    }
+    case Effect::ApplyConfig: {
+        if (!preset && presetBackup_) {
+            auto& backup = *presetBackup_;
+            if (backup.cadence) {
+                auto& saved = *backup.cadence;
+                state_.wave.options = saved.options;
+                state_.wave.fluctuationMode = saved.fluctuation;
+                state_.wave.yawSector = saved.yawSector;
+                wave_.hitchFrames = saved.hitchFrames;
+                UpdateProfile(saved.rawReplay, std::move(saved.source), std::move(saved.sourceLabel));
+                state_.blind.useImportedWaveform = saved.useImportedWaveform;
+            }
+            state_.targetLock = backup.lock;
+            state_.uiCameraMode = backup.camera;
+            state_.latency.sync = backup.sync;
+            state_.osltt.lighting = backup.lighting;
+            state_.wave.gpuBound = backup.gpu;
+            state_.wave.gpuTargetMs = session_.config.gpuMs;
+            presetBackup_.reset();
+            presetDiff_ = "已撤销预设。";
+        } else if (preset) {
+            presetBackup_ = PresetBackup{state_.targetLock, state_.uiCameraMode,
+                state_.latency.sync, state_.osltt.lighting, state_.wave.gpuBound, {}};
+            feedback_.clear();
+            switch (preset->preset) {
+            case Preset::Cadence300:
+                presetBackup_->cadence = CadenceBackup{state_.wave.options, state_.wave.fluctuationMode,
+                    std::move(wave_.source), std::move(state_.wave.sourceLabel), state_.wave.rawReplay,
+                    state_.wave.yawSector, state_.blind.useImportedWaveform, wave_.hitchFrames};
+                state_.wave.yawSector = state_.wave.gpuBound = false;
+                wave_.hitchFrames = 0;
+                ApplyFluctuationMode(FluctuationMode::Perfect, session_.config.targetFps);
+                state_.targetLock.enabled = state_.targetLock.human = true;
+                state_.targetLock.target = MovingTargetId::Near5m;
+                state_.targetLock.motionSeed = 6300;
+                state_.targetLock.speedScale = 1;
+                state_.uiCameraMode = ui::UiCameraMode::TargetLock;
+                state_.latency.sync = SyncMode::VRR_VSyncOn;
+                presetDiff_ = "Cadence300：300 FPS / Perfect / VRR 请求 / 近靶拟人锁；整比负控 " +
+                    std::to_string(static_cast<int>(std::lround(session_.config.controlFps))) + " FPS。";
+                break;
+            case Preset::ScoreCompare: break; // Read-only projection handled by ReviewScore.
+            case Preset::Queue35:
+                state_.wave.gpuBound = calibratedGpu_;
+                state_.wave.gpuTargetMs = 3.5;
+                presetDiff_ = calibratedGpu_ ? "Queue35：GPU 目标 3.5 ms；未切换 SDK 或队列。" : "Queue35：缺少 GPU 校准，保留 CPU 步调。";
+                break;
+            case Preset::DarkSweep:
+                state_.osltt.lighting = render::LightingPreset::DarkStress;
+                presetDiff_ = "DarkSweep：暗部压力光照；仅用于光电。";
+                break;
+            }
+        }
+        motion_.Apply(state_, {}, timeSec);
+        break;
+    }
+    case Effect::None:
+        if (std::holds_alternative<SessionFinished>(cmd)) {
+            RestoreActivity(timeSec);
+            session_.visible = true;
+            if (prior == Activity::Benchmark) {
+                FreezeReview(practiceCount_);
+                session_.page = Page::Review;
+            }
+            if (prior == Activity::Formal) session_.page = Page::Blind;
+        }
+        break;
+    }
+    visible_ = session_.visible;
+}
+
+void InteractiveLab::BrowseFile(FileMode mode, double timeSec) {
+    const auto owner = window_.GetHwnd();
+    if (!interactive_ || GetForegroundWindow() != owner || session_.activity != Activity::Idle) {
+        Dispatch(FileClosed{}, timeSec);
+        return;
+    }
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(init)) {
+        feedback_ = "无法初始化文件框。";
+        Dispatch(FileClosed{}, timeSec);
+        return;
+    }
+    std::optional<std::filesystem::path> selected;
+    {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IFileDialog> dialog;
+        const bool saving = mode == FileMode::SaveScore || mode == FileMode::SelectSavePath;
+        if (SUCCEEDED(CoCreateInstance(saving ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr,
+                                       CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dialog.GetAddressOf())))) {
+            const COMDLG_FILTERSPEC score[] = {{L"VRR Score (*.vrrscore)", L"*.vrrscore"}};
+            const COMDLG_FILTERSPEC wave[] = {{L"Capture (*.csv;*.json)", L"*.csv;*.json"}};
+            dialog->SetFileTypes(1, mode == FileMode::OpenWave ? wave : score);
+            if (mode != FileMode::OpenWave) dialog->SetDefaultExtension(L"vrrscore");
+            DWORD opts = 0;
+            if (SUCCEEDED(dialog->GetOptions(&opts))) dialog->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR |
+                FOS_PATHMUSTEXIST | (saving ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST));
+            if (saving) {
+                const auto file = DecodeReportUtf8(state_.score.path.data()).filename();
+                if (!file.empty()) dialog->SetFileName(file.c_str());
+            }
+            ComPtr<IShellItem> dir;
+            if (SUCCEEDED(SHCreateItemFromParsingName(reportRoot_.c_str(), nullptr, IID_PPV_ARGS(dir.GetAddressOf()))))
+                dialog->SetDefaultFolder(dir.Get());
+            if (SUCCEEDED(dialog->Show(owner))) {
+                ComPtr<IShellItem> item;
+                PWSTR path = nullptr;
+                if (SUCCEEDED(dialog->GetResult(item.GetAddressOf())) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                    selected = path;
+                    CoTaskMemFree(path);
+                }
+            }
+        } else feedback_ = "无法创建系统文件框。";
+    }
+    CoUninitialize();
+    Dispatch(FileClosed{}, timeSec);
+    if (!selected) return;
+    const auto path = ReportPathUtf8(*selected);
+    if (mode == FileMode::OpenWave) {
+        ImportWaveform(path, PathUtf8(selected->filename()), state_.wave.rawReplay);
+    } else if (path.size() >= state_.score.path.size()) {
+        feedback_ = "选择路径过长；未修改当前路径。";
+    } else if (mode == FileMode::OpenScore && state_.score.draftDirty) {
+        feedback_ = "请先保存未存草稿。";
+    } else {
+        state_.score.path.fill(0);
+        std::copy(path.begin(), path.end(), state_.score.path.begin());
+        state_.score.overwrite = mode == FileMode::SaveScore; // native save dialog already confirms overwrite
+        ApplyActions({.saveScore = mode == FileMode::SaveScore, .loadScore = mode == FileMode::OpenScore}, timeSec);
+        if (mode != FileMode::SelectSavePath) feedback_ = state_.score.status;
+    }
+}
+
+bool InteractiveLab::RouteInput(double timeSec) {
+    struct Pending { RouteResult route; Win32Window::KeyMessage msg; };
+    std::vector<Pending> pending;
+    auto ctx = console_.InputStatus();
+    ctx.activity = session_.activity;
+    ctx.phase = session_.subject.phase;
+    ctx.fileDialog = session_.fileOpen;
+    ctx.discardPrompt = session_.discardPrompt;
+    bool focusLost = false;
+    bool close = false;
+    for (const auto& msg : window_.KeyMessages()) {
+        ctx.routing = routing_;
+        auto route = RouteKey(msg.edge, ctx);
+        routing_ = route.routing;
+        focusLost |= msg.edge.kind == EdgeKind::FocusLost;
+        close |= msg.edge.kind == EdgeKind::Close;
+        if (route.action != KeyAction::None || route.command) pending.push_back({std::move(route), msg});
+    }
+    window_.ClearKeyEdges(); // a native dialog may pump more messages; never hold a span across Show()
+    if (focusLost) {
+        if (raw_) { raw_->NotifyFocusLost(); raw_->SetSession(false); }
+        packets_.packets.clear();
+        packets_.active = false;
+        if (GetCapture() == window_.GetHwnd()) ReleaseCapture();
+        console_.ClearInput();
+    }
+    if (close) { Dispatch(CloseRequested{}, timeSec); return true; }
+    std::stable_sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) { return a.route.priority < b.route.priority; });
+    if (pending.empty()) return focusLost;
+    const auto priority = pending.front().route.priority;
+    bool dispatched = false;
+    for (const auto& [route, msg] : pending) {
+        if (dispatched || route.priority != priority) {
+            // Releases still reach the backend if their corresponding press was accepted earlier.
+            if (!focusLost && route.action == KeyAction::Pass && msg.edge.kind == EdgeKind::Up)
+                console_.HandleMessage(window_.GetHwnd(), msg.message, msg.vk, msg.data);
+            continue;
+        }
+        if (route.command) Dispatch(*route.command, timeSec);
+        else switch (route.action) {
+        case KeyAction::Pass:
+            if (!focusLost) console_.HandleMessage(window_.GetHwnd(), msg.message, msg.vk, msg.data);
+            break;
+        case KeyAction::DismissPopup: console_.DismissInput(true); break;
+        case KeyAction::DismissEditor: console_.DismissInput(false); break;
+        case KeyAction::ToggleLock:
+            state_.targetLock.enabled = !state_.targetLock.enabled;
+            state_.uiCameraMode = state_.targetLock.enabled ? ui::UiCameraMode::TargetLock : ui::UiCameraMode::FreeAim;
+            ApplyActions({}, timeSec);
+            break;
+        case KeyAction::Flick:
+        case KeyAction::Play:
+            Dispatch(StartSession{Activity::Playback, route.action == KeyAction::Flick}, timeSec);
+            break;
+        case KeyAction::Bright: state_.osltt.lighting = render::LightingPreset::BrightNeutral; break;
+        case KeyAction::Dark: state_.osltt.lighting = render::LightingPreset::DarkStress; break;
+        case KeyAction::Flash: requestFlash_ = true; break;
+        default: break;
+        }
+        dispatched = route.action != KeyAction::Pass;
+    }
+    return priority <= Priority::Focus || priority == Priority::Start;
+}
+
+void InteractiveLab::UpdatePractice(double timeSec) {
+    if (session_.paused) return;
+    practiceElapsed_ += std::max(0.0, timeSec - practiceLast_);
+    practiceLast_ = timeSec;
+    const bool warmup = practiceElapsed_ < 3;
+    const double remaining = warmup ? 3 - practiceElapsed_ : 23 - practiceElapsed_;
+    if (!warmup && session_.activity == Activity::Benchmark && remaining <= 0) {
+        Dispatch(SessionFinished{session_.sessionId}, timeSec);
+        return;
+    }
+    if (!warmup && practiceElapsed_ >= practiceSampleAt_) {
+        practiceSampleAt_ = practiceElapsed_ + .020;
+        const auto c = motion_.Camera(timeSec);
+        const auto time = practiceElapsed_;
+        const auto target = MovingTargetId::Near5m;
+        const auto sample = EvaluateHeadTrackingSample(c.moveOffsetX, c.moveOffsetZ, c.yawDeg, c.pitchDeg, target, time);
+        const auto ideal = ComputeCameraLookAtPoint(c.moveOffsetX, c.moveOffsetZ, sample.headCenter, c.eyeY);
+        // Repeat the baked baseline over a whole number of target periods. This keeps the
+        // target phase aligned in long free practice without growing or overrunning the bake.
+        const auto& track = practiceHuman_.track;
+        const double period = 2. * kPi / std::abs(track.spec.omega * track.spec.speed);
+        const double loop = std::floor(Seconds(track.duration) / period) * period;
+        const double fittedTime = loop > 0. ? std::fmod(time, loop) : std::min(time, Seconds(track.duration));
+        const auto human = QueryLock(practiceHuman_, ToTimeNs(fittedTime));
+        const auto error = std::remainder(ideal.yawDeg - c.yawDeg, 360.0);
+        practicePeak_ = std::max(practicePeak_, sample.angularErrorDeg);
+        ++practiceCount_;
+        practiceHits_ += sample.onHead;
+        const double elapsedMs = (practiceElapsed_ - 3) * 1000.;
+        const float packetAge = raw_ && packets_.active && !packets_.packets.empty() ? static_cast<float>(
+            1000. * Seconds(TickToNs(packets_.cut - packets_.packets.back().tick, raw_->Frequency()))) : -1.f;
+        const ui::PlotPoint point{static_cast<float>(ideal.yawDeg - error), static_cast<float>(ideal.yawDeg),
+            static_cast<float>(human.yawDeg), static_cast<float>(sample.angularErrorDeg),
+            wave_.liveCount ? wave_.live[(wave_.liveOffset + wave_.live.size() - 1) % wave_.live.size()] : 0,
+            elapsedMs, packetAge, elapsedMs, practiceCount_ - 1, sample.onHead};
+        if (practiceSamples_.size() < practiceSamples_.capacity()) practiceSamples_.push_back(point);
+        else {
+            practiceSamples_[practiceOffset_] = point;
+            practiceOffset_ = (practiceOffset_ + 1) % practiceSamples_.size();
+        }
+        if (practiceElapsed_ >= practiceHudAt_) {
+            practiceView_.sampled = true;
+            practiceView_.error = sample.angularErrorDeg;
+            practiceView_.signedYawError = error;
+            practiceView_.peakError = practicePeak_;
+            practiceView_.onHeadPct = 100.0 * static_cast<double>(practiceHits_) / static_cast<double>(practiceCount_);
+        }
+    }
+    if (practiceElapsed_ >= practiceHudAt_) {
+        practiceHudAt_ = practiceElapsed_ + .1;
+        practiceView_.warmup = warmup;
+        practiceView_.remaining = std::max(0., remaining);
+    }
+}
+
+ui::WorkbenchView InteractiveLab::MakeWorkbenchView() const {
+    const auto subject = interactive_ ? MakeSubjectView(session_) : ProjectSubject(motion_, state_.blind);
+    const size_t count = wave_.liveCount;
+    double sum = 0;
+    for (size_t i = 0; i < count; ++i) sum += wave_.live[i];
+    const bool reviewing = session_.page == Page::Review && session_.activity == Activity::Idle;
+    return {{session_.activity, session_.page, session_.paused, session_.aborted, session_.discardPrompt,
+        session_.previousPreset.has_value(), session_.draftDirty, session_.pendingPreset, feedback_},
+        {ctx_.GetWidth(), ctx_.GetHeight(), ctx_.GetAdapterInfo().refreshHz, state_.wave.options.targetAvgFps,
+            sum > 0 ? 1000. * static_cast<double>(count) / sum : 0., state_.osltt.captureAvailable},
+        {raw_ ? "PacketQpc · 仅前台" : "未注册逐包输入", raw_.has_value()}, reportPath_, presetDiff_, subject,
+        state_.blind.hud.segmentIndex, practiceView_, reviewing ? std::span<const ui::PlotPoint>(practiceSamples_) :
+            std::span<const ui::PlotPoint>{}, state_.blind.result.has_value(), state_.osltt.captureAvailable,
+        !interactive_ && !screenshotShell_, reviewSummary_};
+}
+
+bool InteractiveLab::BuildScoreReview(const core::ScoreDocument& score) {
+    const auto points = CompareScoreTracks(score, 1200);
+    if (points.empty()) return false;
+    practiceSamples_.clear();
+    practiceView_ = {};
+    size_t hits = 0;
+    for (const auto& p : points) {
+        practiceSamples_.push_back({static_cast<float>(p.realYaw), static_cast<float>(p.perfectYaw),
+            static_cast<float>(p.humanYaw), static_cast<float>(p.error), static_cast<float>(p.intervalMs),
+            1000. * Seconds(p.elapsed), static_cast<float>(p.packetAgeMs), 1000. * Seconds(p.presentation), p.contentId, p.onHead});
+        hits += p.onHead;
+        practiceView_.peakError = std::max(practiceView_.peakError, p.error);
+    }
+    practiceView_.onHeadPct = 100. * static_cast<double>(hits) / static_cast<double>(points.size());
+    reviewingScore_ = true;
+    FreezeReview(score.cuts.size());
+    return true;
+}
+
+void InteractiveLab::FreezeReview(size_t total) {
+    reviewReportName_.clear();
+    reviewSummary_ = {};
+    reviewSummary_.total = total;
+    reviewSummary_.originalCuts = reviewingScore_;
+    std::vector<float> errors;
+    errors.reserve(practiceSamples_.size());
+    for (const auto& p : practiceSamples_) errors.push_back(p.error);
+    if (errors.empty()) return;
+    if (!reviewingScore_ && practiceCount_) {
+        practiceView_.onHeadPct = 100. * static_cast<double>(practiceHits_) / static_cast<double>(practiceCount_);
+        practiceView_.peakError = practicePeak_;
+    }
+    std::sort(errors.begin(), errors.end());
+    reviewSummary_.maxError = errors.back();
+    constexpr double levels[] = {.50, .90, .95};
+    for (size_t i = 0; i < std::size(levels); ++i) {
+        const auto rank = static_cast<size_t>(std::ceil(levels[i] * static_cast<double>(errors.size())));
+        reviewSummary_.quantile[i] = errors[rank - 1];
+    }
+    auto& ecdf = reviewSummary_.ecdf;
+    for (size_t i = 0; i < ecdf.size(); ++i) {
+        const float x = errors.back() * static_cast<float>(i) / static_cast<float>(ecdf.size() - 1);
+        ecdf[i] = static_cast<float>(std::upper_bound(errors.begin(), errors.end(), x) - errors.begin()) /
+            static_cast<float>(errors.size());
+    }
+}
+
+void InteractiveLab::ExportReview() {
+    if (state_.blind.result) { ExportBlindSession(true); ExportBlindSession(false); feedback_ = state_.blind.status; }
+    if (state_.osltt.captureAvailable) { ExportCapture(true); ExportCapture(false); feedback_ = state_.osltt.status; }
+    if (practiceSamples_.empty()) return;
+    if (reviewReportName_.empty()) {
+        const auto tick = std::chrono::system_clock::now().time_since_epoch().count();
+        reviewReportName_ = "review-" + std::to_string(tick);
+    }
+    const auto sessionPath = ResolveReportPath(reportRoot_, reviewReportName_ + "/session.json");
+    if (!sessionPath || !EnsureReportDirectory(sessionPath->parent_path(), feedback_)) return;
+    const auto framesPath = ResolveReportPath(reportRoot_, reviewReportName_ + "/frames.csv");
+    const auto eventsPath = ResolveReportPath(reportRoot_, reviewReportName_ + "/events.csv");
+    if (!framesPath || !eventsPath) { feedback_ = "无法解析报告路径。"; return; }
+    std::ofstream frames(*framesPath, std::ios::binary), events(*eventsPath, std::ios::binary), meta(*sessionPath, std::ios::binary);
+    frames.imbue(std::locale::classic());
+    events.imbue(std::locale::classic());
+    frames << "session_id,content_id,scene_time_ms,presentation_time_ms,real_yaw_deg,perfect_yaw_deg,human_yaw_deg,"
+              "error_deg,frame_interval_ms,packet_age_ms,on_head\n";
+    events << "session_id,content_id,scene_time_ms,presentation_time_ms,event\n";
+    for (size_t i = 0; i < practiceSamples_.size(); ++i) {
+        const auto& p = practiceSamples_[i];
+        frames << reviewReportName_ << ',' << p.contentId << ',' << p.timeMs << ',' << p.presentationMs << ','
+            << p.realYaw << ',' << p.perfectYaw << ',' << p.humanYaw << ',' << p.error << ',';
+        if (p.intervalMs > 0) frames << p.intervalMs;
+        frames << ',';
+        if (p.packetAgeMs >= 0) frames << p.packetAgeMs;
+        frames << ',' << (p.onHead ? 1 : 0) << '\n';
+        if (i > 0 && i + 1 < practiceSamples_.size()) {
+            const auto before = p.perfectYaw - practiceSamples_[i-1].perfectYaw;
+            const auto after = practiceSamples_[i+1].perfectYaw - p.perfectYaw;
+            if ((before < 0 && after > 0) || (before > 0 && after < 0))
+                events << reviewReportName_ << ',' << p.contentId << ',' << p.timeMs << ',' << p.presentationMs << ",turn\n";
+        }
+    }
+    const nlohmann::json record = {{"schema", "vrr.review"}, {"version", 1}, {"session_id", reviewReportName_},
+        {"source", reviewingScore_ ? "v2_original_cuts" : "head_track"}, {"clock", reviewingScore_ ? "recorded_qpc" : "active_elapsed"},
+        {"display_evidence", "not_measured_for_this_review"}, {"blinded", false}, {"valid_samples", practiceSamples_.size()},
+        {"total_samples", reviewSummary_.total}, {"confidence_interval", nullptr}};
+    meta << record.dump(2) << '\n';
+    frames.close(); events.close(); meta.close();
+    feedback_ = frames && events && meta ? "已保存：" + ReportPathUtf8(sessionPath->parent_path()) :
+        "保存失败；样本仍在内存，可重试。";
+}
+
 void InteractiveLab::PrepareFrame(double timeSec) {
     requestFlash_ = false;
     RecordFrameInterval();
-    // Blind screenshot previews are positioned in SelectScreenshot and held across capture frames.
-    if (interactive_ || !motion_.ActivePreset()) motion_.Advance(state_, timeSec);
     if (!interactive_) {
-        overlay_.SetCrosshairHighlight(motion_.IsBlindHeadTrackOnHead());
+        // Formal fixtures were positioned in SelectScreenshot and their clock is held here.
+        if (!motion_.ActivePreset()) motion_.Advance(state_, timeSec);
         if (motion_.ActivePreset()) {
             scene_.SetTargetFaction(motion_.BlindTargetFaction());
             scene_.SetProjection(motion_.LastBlindMeta().cs2FovDeg, motion_.BlindAspectPreset());
         }
         UpdateBoundScene();
-        if (motion_.ShowsBlindHud()) {
-            console_.Build(state_, ui::ConsoleUiMode::BlindHudOnly);
-        } else if (visible_) {
+        if (motion_.ShowsBlindHud()) console_.Build(state_, ui::ConsoleUiMode::BlindHudOnly, MakeWorkbenchView());
+        else if (visible_) {
             if (console_.ActiveTab() == ui::ConsoleTab::Latency) state_.latency.telemetry = backend_.PollTelemetry();
-            console_.Build(state_, ui::ConsoleUiMode::Normal);
-        } else {
-            console_.SkipFrame();
-        }
+            console_.Build(state_, ui::ConsoleUiMode::Normal, MakeWorkbenchView());
+        } else console_.SkipFrame();
         return;
     }
-
+    bool blocked = RouteInput(timeSec);
     CollectCapture();
-    const bool activeBlind = motion_.ActivePreset() != nullptr;
-    bool endedRecording = false;
-    if (raw_) {
-        const bool wasRecording = state_.score.recording;
-        auto input = SummarizePackets(packets_);
-        const bool controlled = (!visible_ && !motion_.IsScorePlaying() && !motion_.IsFlickActive()) ||
-                                motion_.AllowsBlindHeadTrackInput();
+    if (window_.ShouldQuit()) { console_.SkipFrame(); return; }
+    const bool foreground = GetForegroundWindow() == window_.GetHwnd();
+    if (!foreground && (session_.activity == Activity::Formal || session_.activity == Activity::Benchmark ||
+                        session_.activity == Activity::Recording || (session_.activity == Activity::Practice && !session_.paused))) {
+        Dispatch(FocusLost{}, timeSec);
+        blocked = true;
+    }
+    if (!session_.paused) motion_.Advance(state_, timeSec);
+    bool controlled = foreground && !session_.paused &&
+        ((!visible_ && session_.activity != Activity::Formal && session_.activity != Activity::Playback) ||
+            motion_.AllowsBlindHeadTrackInput());
+    if (raw_ && !blocked && controlled) {
         motion_.ReadPackets(state_, packets_, raw_->Frequency(), controlled);
-        endedRecording = wasRecording && !state_.score.recording;
-        if (endedRecording) visible_ = true;
-        requestFlash_ = controlled && !endedRecording && packets_.active && input.leftButtonClicked;
+        if (packets_.active && session_.activity == Activity::Idle && session_.page == Page::Measurement)
+            requestFlash_ |= SummarizePackets(packets_).leftButtonClicked;
     }
-    if (!endedRecording && !activeBlind && (window_.WasKeyPressed(VK_F1) ||
-                         (window_.WasKeyPressed(VK_TAB) && !console_.WantsKeyboard()))) {
-        if (state_.score.recording) {
-            ApplyActions({.recordScore = true}, timeSec);
-            visible_ = true;
-        } else if (motion_.BoundScene()) {
-            ApplyActions({.stopScore = true}, timeSec);
-            visible_ = true;
-        } else visible_ = !visible_;
-    }
-    if (motion_.AllowsBlindHeadTrackInput()) state_.blind.hud.onHead = motion_.IsBlindHeadTrackOnHead();
-    if (motion_.AwaitsVote()) {
-        ApplyActions(console_.Build(state_, ui::ConsoleUiMode::VoteOnly), timeSec);
-    } else if (motion_.ShowsBlindHud()) {
-        console_.Build(state_, ui::ConsoleUiMode::BlindHudOnly);
-    } else if (visible_ && !motion_.SuppressesConsole()) {
-        if (!activeBlind && timeSec >= nextTelemetrySec_ && (console_.ActiveTab() == ui::ConsoleTab::Latency ||
-                                                           console_.ActiveTab() == ui::ConsoleTab::Waveform)) {
-            state_.latency.telemetry = backend_.PollTelemetry();
-            nextTelemetrySec_ = timeSec + 0.15;
+    switch (session_.activity) {
+    case Activity::Formal:
+        if (motion_.ActivePreset()) Dispatch(ObservePhase{session_.sessionId, ProjectSubject(motion_, state_.blind)}, timeSec);
+        else Dispatch(SessionFinished{session_.sessionId, state_.blind.result.has_value()}, timeSec);
+        break;
+    case Activity::Playback:
+        if (!motion_.IsScorePlaying() && !motion_.IsFlickActive()) Dispatch(SessionFinished{session_.sessionId}, timeSec);
+        break;
+    case Activity::Recording:
+        if (!state_.score.recording) {
+            Dispatch(DraftChanged{state_.score.draftDirty}, timeSec);
+            Dispatch(SessionFinished{session_.sessionId, state_.score.draftDirty}, timeSec);
+            session_.page = Page::Score;
         }
-        ApplyActions(console_.Build(state_, ui::ConsoleUiMode::Normal), timeSec);
-    } else {
-        console_.SkipFrame();
+        break;
+    case Activity::Practice: case Activity::Benchmark: UpdatePractice(timeSec); break;
+    default: break;
     }
-
-    if (!activeBlind && !motion_.ActivePreset()) {
-        if (!state_.score.recording && !console_.WantsKeyboard() && !motion_.IsScorePlaying()) {
-            if (window_.WasKeyPressed('K')) {
-                state_.uiCameraMode = ui::UiCameraMode::SingleFlick;
-                const bool stop = motion_.IsFlickActive();
-                ApplyActions({.triggerFlick = !stop, .stopFlick = stop}, timeSec);
-            } else if (window_.WasKeyPressed('L')) {
-                state_.targetLock.enabled = !state_.targetLock.enabled;
-                state_.uiCameraMode = state_.targetLock.enabled ? ui::UiCameraMode::TargetLock :
-                    state_.score.freeAim ? ui::UiCameraMode::FreeAim : ui::UiCameraMode::ScorePlayback;
-                ApplyActions({}, timeSec);
-            } else if (motion_.IsFlickActive() && window_.WasKeyPressed(VK_SPACE)) {
-                ApplyActions({.playScore = true}, timeSec);
-            }
-        }
-        if (!state_.score.recording && !console_.WantsKeyboard()) {
-            if (window_.WasKeyPressed('1')) state_.osltt.lighting = render::LightingPreset::BrightNeutral;
-            if (window_.WasKeyPressed('2')) state_.osltt.lighting = render::LightingPreset::DarkStress;
-        }
-        const bool playClick = visible_ && !state_.score.freeAim && !console_.WantsMouse() &&
-                               console_.ActiveTab() == ui::ConsoleTab::Score && window_.WasLeftClickedForUi();
-        if (((!console_.WantsKeyboard() && window_.WasKeyPressed(VK_SPACE)) || playClick) &&
-            !state_.score.recording && !motion_.IsScorePlaying()) ApplyActions({.playScore = true}, timeSec);
-        state_.targetLock.enabled = motion_.IsTargetLockActive();
-        if (motion_.IsScorePlaying()) state_.uiCameraMode = ui::UiCameraMode::ScorePlayback;
-        else if (motion_.IsTargetLockActive()) state_.uiCameraMode = ui::UiCameraMode::TargetLock;
+    if (timeSec >= nextTelemetrySec_ && session_.activity == Activity::Idle &&
+        (session_.page == Page::Latency || session_.page == Page::Wave)) {
+        state_.latency.telemetry = backend_.PollTelemetry();
+        nextTelemetrySec_ = timeSec + .5;
     }
-    if (motion_.SuppressesConsole() && !motion_.ShowsBlindHud()) console_.SkipFrame();
-    window_.SetClientCursorHidden(motion_.SuppressesConsole() || (!visible_ && !motion_.AwaitsVote()));
-    if (raw_) raw_->SetSession(GetForegroundWindow() == window_.GetHwnd() &&
-        ((!visible_ && !motion_.IsScorePlaying() && !motion_.IsFlickActive() && !motion_.ActivePreset()) ||
-        motion_.AllowsBlindHeadTrackInput()));
+    const auto view = MakeWorkbenchView();
+    const auto mode = motion_.AwaitsVote() ? ui::ConsoleUiMode::VoteOnly : motion_.ShowsBlindHud() ?
+        ui::ConsoleUiMode::BlindHudOnly : !session_.paused && (session_.activity == Activity::Practice ||
+        session_.activity == Activity::Benchmark) ? ui::ConsoleUiMode::PracticeHudOnly : ui::ConsoleUiMode::Normal;
+    const auto actions = mode != ui::ConsoleUiMode::Normal || (visible_ && !motion_.SuppressesConsole()) ?
+        console_.Build(state_, mode, view) : (console_.SkipFrame(), ui::ConsoleActions{});
+    auto commands = console_.TakeCommands();
+    if (!blocked && foreground) {
+        if (actions.abortBlind || actions.stopScore || actions.stopFlick || (actions.recordScore && state_.score.recording))
+            commands.emplace_back(CancelSession{});
+        if (actions.voteBlind) commands.emplace_back(CastVote{state_.blind.choice, state_.blind.ratingA, state_.blind.ratingB});
+        if (actions.startBlind) commands.emplace_back(StartSession{Activity::Formal});
+        if (actions.recordScore && !state_.score.recording) commands.emplace_back(StartSession{Activity::Recording});
+        if (actions.triggerFlick || actions.playScore)
+            commands.emplace_back(StartSession{Activity::Playback, actions.triggerFlick});
+        if (actions.capture) commands.emplace_back(StartSession{Activity::Capture});
+        std::stable_sort(commands.begin(), commands.end(), [](const auto& a, const auto& b) {
+            return CommandPriority(a) < CommandPriority(b);
+        });
+        const auto frameSession = session_.sessionId;
+        const bool editable = session_.activity == Activity::Idle && !session_.fileOpen && !session_.discardPrompt &&
+            session_.subject.phase != PublicPhase::Invalid && mode == ui::ConsoleUiMode::Normal;
+        bool safetyBoundary = false;
+        for (const auto& command : commands) {
+            if (window_.ShouldQuit() || GetForegroundWindow() != window_.GetHwnd()) break;
+            const bool safety = CommandPriority(command) == Priority::Safety;
+            if (safetyBoundary && !safety) continue;
+            const auto priorActivity = session_.activity;
+            const bool priorPrompt = session_.discardPrompt;
+            Dispatch(command, timeSec);
+            // Do not restart or apply stale widget edits in the frame that just stopped or closed a task.
+            safetyBoundary |= safety && (session_.activity != priorActivity || session_.discardPrompt != priorPrompt);
+        }
+        if (editable && !safetyBoundary && !window_.ShouldQuit() && session_.sessionId == frameSession &&
+            session_.activity == Activity::Idle && !session_.fileOpen && !session_.discardPrompt &&
+            GetForegroundWindow() == window_.GetHwnd()) ApplyActions(actions, timeSec);
+    }
+    const bool activeForeground = !window_.ShouldQuit() && GetForegroundWindow() == window_.GetHwnd();
+    controlled = activeForeground && !session_.paused && !session_.fileOpen &&
+        ((!visible_ && session_.activity != Activity::Formal && session_.activity != Activity::Playback) ||
+            motion_.AllowsBlindHeadTrackInput());
+    if (raw_) raw_->SetSession(controlled);
+    window_.SetClientCursorHidden(activeForeground && !session_.paused &&
+        (motion_.SuppressesConsole() || (!visible_ && !motion_.AwaitsVote())));
     UpdateStimulus(timeSec);
 }
 
 void InteractiveLab::RenderConsole() { console_.Render(ctx_); }
 
-bool InteractiveLab::IsBlack() const { return interactive_ && motion_.MasksScene(); }
+bool InteractiveLab::IsBlack() const { return interactive_ && (motion_.MasksScene() || session_.subject.phase == PublicPhase::Invalid); }
 
 bool InteractiveLab::AllowsOpticalOverlay() const {
-    return motion_.ShowsBlindCrosshair() ||
+    if (session_.subject.phase == PublicPhase::Invalid) return false;
+    return motion_.ShowsBlindCrosshair() || session_.activity == Activity::Practice || session_.activity == Activity::Benchmark ||
            (motion_.ActivePreset() == nullptr && (!motion_.SuppressesConsole() || motion_.IsFlickActive()));
 }
 
 bool InteractiveLab::AllowsFlashTrigger() const {
-    return motion_.ActivePreset() == nullptr && AllowsOpticalOverlay() &&
+    return session_.activity == Activity::Idle && motion_.ActivePreset() == nullptr && AllowsOpticalOverlay() &&
            !motion_.IsFlickActive() && !motion_.IsHumanLockActive() && !screenshotCrosshairOnly_;
 }
 
 double InteractiveLab::SceneTime(double normalTimeSec) const {
+    if (session_.activity == Activity::Practice || session_.activity == Activity::Benchmark) return practiceElapsed_;
     return motion_.SceneTime(normalTimeSec);
 }
 
 render::SceneCameraInput InteractiveLab::Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked,
                                                 std::optional<DemoLockProbe>* probe) const {
-    return motion_.Camera(normalTimeSec, locked, probe);
+    const auto c = motion_.Camera(normalTimeSec, locked, probe);
+    return {c.yawDeg, c.pitchDeg, c.moveOffsetX, c.moveOffsetZ, c.eyeY};
 }
 
-render::SceneCameraInput InteractiveLab::Camera() const { return motion_.Camera(); }
+render::SceneCameraInput InteractiveLab::Camera() const {
+    const auto c = motion_.Camera();
+    return {c.yawDeg, c.pitchDeg, c.moveOffsetX, c.moveOffsetZ, c.eyeY};
+}
 
 void InteractiveLab::Pace() {
-    if (nextIntervalMs_ <= 0.0) return;
-    if (interactive_ && ctx_.GetSyncMode() == SyncMode::Fixed_VSyncOff_Tearing &&
-        !motion_.MasksScene() && ctx_.HasCachedBackBuffer()) {
+    if (nextIntervalMs_ <= 0.0 || (interactive_ && !window_.KeyMessages().empty())) return;
+    if (interactive_ && GetForegroundWindow() == window_.GetHwnd() &&
+        ctx_.GetSyncMode() == SyncMode::Fixed_VSyncOff_Tearing && !IsBlack() && ctx_.HasCachedBackBuffer()) {
         const double reportedHz = ctx_.GetAdapterInfo().refreshHz;
         const double refreshHz = std::isfinite(reportedHz) && reportedHz > 1.0 ? reportedHz : 60.0;
         const double keepAliveMs = core::ComputeTearingKeepAliveIntervalMs(refreshHz);
@@ -755,7 +1271,7 @@ void InteractiveLab::UpdateBoundScene() {
 }
 
 void InteractiveLab::UpdateStimulus(double timeSec) {
-    overlay_.SetCrosshairHighlight(motion_.IsBlindHeadTrackOnHead());
+    overlay_.SetCrosshairHighlight(false);
     const auto* preset = motion_.ActivePreset();
     scene_.SetTargetFaction(preset ? motion_.BlindTargetFaction() : state_.projection.targetFaction);
     if (preset) {
@@ -764,7 +1280,7 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
         scene_.SetProjection(state_.projection.cs2FovDeg, state_.projection.aspect);
     }
     const auto epoch = motion_.StimulusEpoch();
-    const bool black = motion_.MasksScene();
+    const bool black = IsBlack();
     const bool playBlind = motion_.PlaysBlind();
     auto sync = motion_.StimulusSync().value_or(preset ? SyncMode::VRR_VSyncOn : state_.latency.sync);
     const bool resetPacing = ctx_.GetSyncMode() != sync || epoch != stimulusEpoch_ || pacer_.GetMode() != state_.latency.pacing;
@@ -854,16 +1370,19 @@ void InteractiveLab::StartCapture() {
     tab.status = "正在采集 5 秒显示数据…";
     std::promise<CaptureResult> done;
     captureResult_ = done.get_future();
-    captureThread_ = std::jthread([done = std::move(done), root = reportRoot_](std::stop_token stop) mutable {
-        done.set_value(Capture(stop, root));
+    captureThread_ = std::jthread([done = std::move(done), root = reportRoot_, id = session_.sessionId](std::stop_token stop) mutable {
+        done.set_value(Capture(stop, root, id));
     });
 }
 
-InteractiveLab::CaptureResult InteractiveLab::Capture(std::stop_token stop, const std::filesystem::path& dir) {
+InteractiveLab::CaptureResult InteractiveLab::Capture(std::stop_token stop, const std::filesystem::path& dir, uint64_t sessionId) {
     CaptureResult report;
+    report.sessionId = sessionId;
     if (!EnsureReportDirectory(dir, report.error)) return report;
-    const auto path = ResolveReportPath(dir, L"presentmon-5s.csv");
+    const auto path = ResolveReportPath(dir, "presentmon-" + std::to_string(GetCurrentProcessId()) +
+        "-" + std::to_string(sessionId) + ".csv");
     if (!path) { report.error = "Invalid PresentMon report path."; return report; }
+    report.csv = *path;
     PresentMonLaunchConfig cfg;
     cfg.processId = GetCurrentProcessId();
     cfg.outputCsvPath = PathUtf8(*path);
@@ -902,6 +1421,13 @@ InteractiveLab::CaptureResult InteractiveLab::Capture(std::stop_token stop, cons
 void InteractiveLab::CollectCapture() {
     if (!captureResult_.valid() || captureResult_.wait_for(0s) != std::future_status::ready) return;
     auto result = captureResult_.get();
+    if (captureThread_.joinable()) captureThread_.join();
+    if (session_.activity != Activity::Capture || session_.sessionId != result.sessionId) {
+        std::error_code ec;
+        if (!result.csv.empty()) std::filesystem::remove(result.csv, ec);
+        return;
+    }
+    Dispatch(SessionFinished{result.sessionId, result.error.empty()}, 0.0);
     auto& tab = state_.osltt;
     tab.captureRunning = false;
     if (!result.error.empty()) {
@@ -913,7 +1439,7 @@ void InteractiveLab::CollectCapture() {
     tab.animationErrorMs = result.animationError;
     tab.untilDisplayedMs = result.displayLatency;
     tab.captureAvailable = true;
-    tab.status = "采集完成，原始数据已写入 reports/presentmon-5s.csv。";
+    tab.status = "采集完成，原始数据：" + ReportPathUtf8(result.csv) + "。";
 }
 
 void InteractiveLab::ExportBlindSession(bool json) {

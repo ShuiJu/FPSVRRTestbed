@@ -1,5 +1,6 @@
 #pragma once
-#include "vrr/core/InputTimeline.hpp"
+#include "vrr/app/MotionState.hpp"
+#include "vrr/ui/ConsoleView.hpp"
 
 #include "vrr/core/BlindTestController.hpp"
 #include "vrr/core/FluctuationModel.hpp"
@@ -22,7 +23,7 @@
 namespace vrr::ui {
 
 enum class ConsoleTab { Waveform, Latency, Scene, Score, Blind };
-enum class ConsoleUiMode { Normal, VoteOnly, BlindHudOnly };
+enum class ConsoleUiMode { Normal, VoteOnly, BlindHudOnly, PracticeHudOnly };
 
 enum class UiCameraMode { FreeAim, TargetLock, SingleFlick, ScorePlayback };
 
@@ -71,112 +72,19 @@ struct OsLttTabState {
     bool captureAvailable = false;
 };
 
-struct ScoreTabState {
-    int builtin = 0;
-    core::PlaybackMode mode = core::PlaybackMode::SmoothSpline;
-    int downsampleHz = 0;
-    bool freeAim = false;
-    bool recording = false;
-    int dpi = 1600;
-    double sensitivity = 1.0;
-    std::array<char, 1024> path = {"aim.vrrscore"};
-    std::string resolvedPath, legacyPath, packetStatus, scoreKind;
-    bool overwrite = false, bound = false, originalCuts = false, canPlay = true;
-    int fixture = 0;
-    double configuredHz = 0;
-    core::RateEstimate rate;
-    std::string status;
-};
+using app::ScoreTabState;
+using app::BlindTabState;
+using app::DisplayProjectionState;
+using app::FlickDemoState;
+using app::TargetLockState;
 
-struct BlindHudState {
-    bool active = false;
-    bool isCountdown = false;
-    bool isHeadTrack = false;
-    int segmentIndex = -1;
-    double remainingSec = 0.0;
-    double trackScore = 0.0;
-    double trackOnHeadPct = 0.0;
-    double trackRmsErrDeg = 0.0;
-    bool onHead = false;
-    bool lastTrialHasTracking = false;
-    double lastScoreA = 0.0;
-    double lastScoreB = 0.0;
-    double lastScoreX = 0.0;
-    double lastOnHeadPctA = 0.0;
-    double lastOnHeadPctB = 0.0;
-    double lastOnHeadPctX = 0.0;
-    bool lastHasX = false;
-};
-
-struct BlindTabState {
-    core::BlindProtocol protocol = core::BlindProtocol::TwoAFC;
-    int totalRounds = 24;
-    int preset = 0;
-    core::BlindPhase phase = core::BlindPhase::Idle;
-    int completedRounds = 0;
-    int choice = -1;
-    int ratingA = 0;
-    int ratingB = 0;
-    std::optional<core::BlindAnalysisSummary> result;
-    std::optional<core::LinearRegressionResult> regression;
-    std::string status;
-    bool useImportedWaveform = false;
-    std::string importedSourceName;
-    double importedAvgFps = 0.0;
-    bool importedRawReplay = false;
-    core::BlindCameraMode cameraMode = core::BlindCameraMode::ScoreSweep;
-    core::BlindComparisonKind comparisonKind = core::BlindComparisonKind::SyncMode;
-    double fpsTest = 360.0;
-    double fpsRef = 240.0;
-    core::SyncMode fpsSharedSync = core::SyncMode::VRR_VSyncOn;
-    core::FluctuationMode fpsFluctuationMode = core::FluctuationMode::Async;
-    std::string testConditionLabel;
-    std::string referenceConditionLabel;
-    BlindHudState hud;
-};
-
-struct DisplayProjectionState {
-    double cs2FovDeg = core::kCs2DefaultFovDeg;
-    core::AspectRatioPreset aspect = core::AspectRatioPreset::Ratio16_9;
-    core::TargetFaction targetFaction = core::TargetFaction::CT;
-    int viewportWidth = 1920;
-    int viewportHeight = 1080;
-};
-
-struct FlickDemoState {
-    core::MovingTargetId target = core::MovingTargetId::Near5m;
-    double durationSec = 0.50;
-    double accelWeight = 3.0;
-    double decelWeight = 1.0;
-    bool loop = false;
-    bool running = false;
-    std::string status;
-};
-
-struct TargetLockState {
-    bool enabled = false;
-    core::MovingTargetId target = core::MovingTargetId::Near5m;
-    double speedScale = 1.0;
-    std::optional<double> speedDraft; // UI-only; playback consumes the committed speedScale.
-    double liveTargetX = 0.0;
-    double liveYawDeg = 0.0;
-    double livePitchDeg = 0.0;
-    bool human = false;
-    std::optional<uint64_t> motionSeed;
-    std::string status;
-};
-
-struct ConsoleState {
+struct ConsoleState : app::MotionState {
     UiCameraMode uiCameraMode = UiCameraMode::FreeAim;
     WaveformTabState wave;
     LatencyTabState latency;
     OsLttTabState osltt;
-    ScoreTabState score;
-    BlindTabState blind;
-    TargetLockState targetLock;
-    DisplayProjectionState projection;
+    std::optional<double> targetSpeedDraft;
     std::optional<DisplayProjectionState> boundProjection; // presentation override, not an editable setting
-    FlickDemoState flick;
 };
 
 struct ConsoleActions {
@@ -224,6 +132,11 @@ public:
     ConsoleActions Build(ConsoleState& state, ConsoleUiMode mode);
     ConsoleActions Build(ConsoleState& state, bool voteOnly);
     void Render(render::Dx12Context& ctx);
+    ConsoleActions Build(ConsoleState& state, ConsoleUiMode mode, const WorkbenchView& view);
+    app::InputContext InputStatus() const;
+    void DismissInput(bool popup);
+    void ClearInput();
+    std::vector<app::LabCommand> TakeCommands();
     bool WantsMouse() const;
     bool WantsKeyboard() const;
     ConsoleTab ActiveTab() const;

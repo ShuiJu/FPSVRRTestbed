@@ -165,3 +165,24 @@ VRR_TEST(raw_input, free_running_spsc_wrap_stall_and_overflow) {
     VRR_CHECK(!b.active && (b.quality & Overflow) && b.dropped == 1 && b.packets.size() == PacketQueue::Capacity);
     if (!b.packets.empty()) VRR_CHECK(b.packets.front().seq == count && b.packets.back().seq == count + PacketQueue::Capacity - 1);
 }
+
+VRR_TEST(raw_input, shortcut_wasd_is_blocked_until_key_up) {
+    PacketQueue q;
+    q.Begin(1,true);
+    RAWKEYBOARD ctrl{}, s{};
+    ctrl.MakeCode = 0x1d;
+    ctrl.Flags = RI_KEY_E0;
+    s.MakeCode = 0x1f;
+    q.Keyboard(1, Fake(1), ctrl);
+    q.Keyboard(2, Fake(1), s);
+    ctrl.Flags |= RI_KEY_BREAK;
+    q.Keyboard(3, Fake(1), ctrl);
+    q.Keyboard(4, Fake(1), s); // repeat after releasing Ctrl
+    s.Flags = RI_KEY_BREAK;
+    q.Keyboard(5, Fake(1), s);
+    VRR_CHECK(q.SnapshotHead() == 0);
+    s.Flags = 0;
+    q.Keyboard(6, Fake(1), s);
+    const auto b = q.DrainPrefix(6,q.SnapshotHead());
+    VRR_CHECK(b.packets.size() == 1 && b.packets.front().wasd == WasdS);
+}

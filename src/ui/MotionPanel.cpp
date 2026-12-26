@@ -13,7 +13,7 @@ void CameraControls(ConsoleState& s, ConsoleActions& actions) {
     const auto modeChanged = EnumButtons(s.uiCameraMode, kCameraLabels, 6.8f);
     if (modeChanged) {
         s.targetLock.enabled = s.uiCameraMode == UiCameraMode::TargetLock;
-        s.targetLock.speedDraft.reset();
+        s.targetSpeedDraft.reset();
         switch (s.uiCameraMode) {
         case UiCameraMode::FreeAim:
             s.score.freeAim = true;
@@ -42,14 +42,14 @@ void CameraControls(ConsoleState& s, ConsoleActions& actions) {
         ImGui::PushID("camLock");
         auto& lock = s.targetLock;
         EnumButtons(lock.target, targets, 5.2f);
-        double draft = lock.speedDraft.value_or(lock.speedScale);
+        double draft = s.targetSpeedDraft.value_or(lock.speedScale);
         bool dragging = false;
         if (SliderWithInput("##targetSpeedSlider", "##targetSpeedInput", "移动速度", draft,
                             0.25, 4.0, "%.2f×", "%.2f", true, &dragging)) {
             lock.speedScale = draft;
         }
-        if (dragging) lock.speedDraft = draft;
-        else lock.speedDraft.reset();
+        if (dragging) s.targetSpeedDraft = draft;
+        else s.targetSpeedDraft.reset();
         ImGui::Checkbox("拟人不完美锁（仅被动正弦演示）", &lock.human);
         ImGui::TextWrapped(lock.human ? "目标 X %.2f m · Yaw %.1f° · Pitch %.1f° · 固定眼位" :
                            "目标 X %.2f m · Yaw %.1f° · Pitch %.1f° · 可用 WASD 看视差",

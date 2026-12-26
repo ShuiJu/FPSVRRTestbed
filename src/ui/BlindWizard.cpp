@@ -1,6 +1,8 @@
 #include "ConsolePanels.hpp"
 #include "ConsoleWidgets.hpp"
 
+#include <tuple>
+
 namespace vrr::ui::detail {
 
 namespace {
@@ -63,7 +65,11 @@ bool BlindFrameRateConfig(BlindTabState& s, double displayHz) {
 
 void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets,
                  TargetLockState& targetLock, const ScoreTabState& score, const FlickDemoState& flick,
-                 const DisplayProjectionState& projection) {
+                 const DisplayProjectionState& projection, const WorkbenchView& view, CommandSink& cmd, bool& preflight) {
+    const auto settings = [&] { return std::tuple{s.comparisonKind, s.protocol, s.totalRounds, s.cameraMode,
+        s.preset, s.useImportedWaveform, s.fpsTest, s.fpsRef, targetLock.target, targetLock.human,
+        targetLock.speedScale, score.sensitivity, score.dpi, projection.aspect, projection.cs2FovDeg}; };
+    const auto initial = settings();
     ImGui::TextUnformatted("对比维度");
     constexpr const char* comparisons[] = {"同步模式对比", "帧率对比"};
     EnumButtons(s.comparisonKind, comparisons, 7.5f);
@@ -132,9 +138,20 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         else ImGui::TextWrapped("%s 对照 %s · 无注入卡顿", modeA, modeB);
     }
     Notice("每段测量前含 3 秒倒计时（移动靶固定在最左侧），含约 20% 对照轮。");
+    if (!view.legacyLayout) {
+        if (settings() != initial) preflight = false;
+        Section("资格与锁定");
+        const bool inputReady = s.cameraMode != core::BlindCameraMode::HeadTrack || view.input.packetQpc;
+        if (!inputReady) Notice("追头盲测需要 PacketQpc 输入。", kWarning);
+        Notice("正式播放关闭光电闪白与实时评分；条件表只在完成后揭盲。");
+        if (ImGui::Button("先做独立追头练习")) { preflight = false; cmd.emplace_back(app::Navigate{app::Page::Practice}); }
+        ImGui::Checkbox("已检查输入和光学设置，锁定条件", &preflight);
+        canStart = canStart && inputReady && preflight;
+    }
     ImGui::BeginDisabled(!canStart);
     actions.startBlind = AccentButton("开始正式盲测");
     ImGui::EndDisabled();
+    if (actions.startBlind) preflight = false;
     Status(s.status);
 }
 
@@ -187,12 +204,13 @@ bool BlindInProgress(core::BlindPhase phase) {
     return phase != core::BlindPhase::Idle && phase != core::BlindPhase::Complete;
 }
 
-void BlindTab(ConsoleState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets, float scale) {
+void BlindTab(ConsoleState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets, float scale,
+              const WorkbenchView& view, CommandSink& cmd, bool& preflight) {
     if (BlindInProgress(s.blind.phase)) return;
     const auto spacing = ImGui::GetStyle().ItemSpacing;
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing.x, spacing.y * 0.75f});
     if (BeginCard("##cardBlindConfig", "盲测配置", scale)) {
-        BlindConfig(s.blind, actions, presets, s.targetLock, s.score, s.flick, s.projection);
+        BlindConfig(s.blind, actions, presets, s.targetLock, s.score, s.flick, s.projection, view, cmd, preflight);
     }
     EndCard();
     if (BeginCard("##cardBlindResults", "盲测结果与导出", scale)) BlindResults(s.blind, actions);

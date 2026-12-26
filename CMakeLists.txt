@@ -108,11 +108,13 @@ if(VRR_BUILD_TESTS)
         )
         add_test(NAME console_contract COMMAND vrr_console_contract)
 
+        target_sources(vrr_tests PRIVATE src/app/SessionController.cpp src/app/InputRouter.cpp
+            tests/test_session_controller.cpp tests/test_input_router.cpp)
         target_sources(vrr_tests PRIVATE src/app/MotionExperiment.cpp tests/test_motion_experiment.cpp)
         target_sources(vrr_tests PRIVATE src/app/RawInputSource.cpp src/app/ReportPaths.cpp
             tests/test_raw_input.cpp tests/test_report_paths.cpp)
         target_link_libraries(vrr_tests PRIVATE user32 ole32)
-        list(APPEND VRR_TEST_SUITES motion_experiment raw_input report_paths)
+        list(APPEND VRR_TEST_SUITES motion_experiment raw_input report_paths session_controller input_router)
     endif()
     foreach(suite IN LISTS VRR_TEST_SUITES)
         add_test(NAME ${suite} COMMAND vrr_tests --suite ${suite})
@@ -190,6 +192,8 @@ if(VRR_BUILD_APP AND WIN32)
         src/app/RawInputSource.cpp
         src/app/ReportPaths.cpp
         src/app/InteractiveLab.cpp
+        src/app/SessionController.cpp
+        src/app/InputRouter.cpp
         src/app/MotionExperiment.cpp
         src/app/main.cpp
         src/ui/DebugConsoleUI.cpp
@@ -203,8 +207,11 @@ if(VRR_BUILD_APP AND WIN32)
         src/ui/BlindWizard.cpp
         src/ui/VotePanel.cpp
         src/ui/HudOverlay.cpp
+        src/ui/WorkbenchPanel.cpp
+        src/ui/PracticePanel.cpp
+        src/ui/ReviewPanel.cpp
     )
-    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency vrr_imgui ole32 comdlg32)
+    target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency vrr_imgui ole32 shell32 uuid)
     target_compile_definitions(FPSVRRTestbed PRIVATE
         VRR_REPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/reports"
         VRR_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples"

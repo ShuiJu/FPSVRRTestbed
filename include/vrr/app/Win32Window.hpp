@@ -8,7 +8,11 @@
 #endif
 #include <windows.h>
 
+#include "vrr/app/InputRouter.hpp"
+
 #include <cstdint>
+#include <span>
+#include <vector>
 #include <functional>
 #include <string>
 #include <utility>
@@ -34,7 +38,9 @@ public:
     bool ProcessMessages();
     bool WasKeyPressed(int vk) const;
     void ClearKeyEdges();
-    bool WasLeftClickedForUi() const { return leftUiClick_; }
+    struct KeyMessage { KeyEdge edge; UINT message; WPARAM vk; LPARAM data; };
+    std::span<const KeyMessage> KeyMessages() const { return keyMessages_; }
+    void SetDeferredNavigation(bool deferred) { deferredNavigation_ = deferred; }
 
     using WndProcHook = std::function<LRESULT(HWND, UINT, WPARAM, LPARAM)>;
     void SetExternalWndProcHook(WndProcHook hook) { externalHook_ = std::move(hook); }
@@ -54,7 +60,9 @@ private:
     bool visible_ = false;
     bool cursorHidden_ = false;
     WndProcHook externalHook_;
-    bool leftUiClick_ = false;
+    uint64_t nextSeq_ = 0;
+    std::vector<KeyMessage> keyMessages_;
+    bool deferredNavigation_ = false;
     bool keyDown_[256] = {};
     bool keyPressedEdge_[256] = {};
 };

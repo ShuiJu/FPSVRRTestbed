@@ -5,6 +5,25 @@
 
 namespace vrr::app {
 
+namespace {
+Key NavigationKey(WPARAM vk) {
+    switch (vk) {
+    case VK_ESCAPE: return Key::Escape;
+    case VK_F1: return Key::F1;
+    case VK_TAB: return Key::Tab;
+    case 'L': return Key::L;
+    case 'K': return Key::K;
+    case VK_SPACE: return Key::Space;
+    case 'F': return Key::F;
+    case '1': return Key::Bright;
+    case '2': return Key::Dark;
+    case 'O': return Key::O;
+    case 'S': return Key::S;
+    default: return Key::Other;
+    }
+}
+}
+
 Win32Window::Win32Window() = default;
 Win32Window::~Win32Window() { Destroy(); }
 
@@ -29,7 +48,7 @@ bool Win32Window::Create(const std::wstring& title, int x, int y, int width, int
     }
 
     const DWORD exStyle = visible ? WS_EX_APPWINDOW : (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
-    const DWORD style = visible ? (WS_POPUP | WS_VISIBLE) : WS_POPUP;
+    const DWORD style = WS_POPUP;
     hwnd_ = CreateWindowExW(exStyle, wc.lpszClassName, title.c_str(), style, x, y, width, height,
                             nullptr, nullptr, hinst, this);
     if (!hwnd_) {
@@ -38,7 +57,7 @@ bool Win32Window::Create(const std::wstring& title, int x, int y, int width, int
     }
     visible_ = visible;
     if (visible_) {
-        ShowWindow(hwnd_, SW_SHOW);
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
         UpdateWindow(hwnd_);
     }
     return true;
@@ -54,7 +73,7 @@ void Win32Window::Destroy() {
 }
 
 bool Win32Window::ProcessMessages() {
-    ClearKeyEdges();
+    if (!deferredNavigation_) ClearKeyEdges();
     MSG msg{};
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) quitRequested_ = true;
@@ -66,7 +85,7 @@ bool Win32Window::ProcessMessages() {
 
 void Win32Window::ClearKeyEdges() {
     std::memset(keyPressedEdge_, 0, sizeof(keyPressedEdge_));
-    leftUiClick_ = false;
+    keyMessages_.clear();
 }
 
 void Win32Window::SetClientCursorHidden(bool hidden) {
@@ -97,39 +116,41 @@ LRESULT CALLBACK Win32Window::WndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, L
 }
 
 LRESULT Win32Window::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    const LRESULT handled = externalHook_ ? externalHook_(hwnd, msg, wParam, lParam) : 0;
-    switch (msg) {
-    case WM_CLOSE:
-        quitRequested_ = true;
+    if (msg == WM_CLOSE) {
+        keyMessages_.push_back({{++nextSeq_, Key::Other, EdgeKind::Close}, msg, wParam, lParam});
+        if (!deferredNavigation_) RequestQuit();
         return 0;
-    case WM_DESTROY:
-        quitRequested_ = true;
+    }
+    if (msg == WM_DESTROY) {
+        RequestQuit();
         PostQuitMessage(0);
         return 0;
-    case WM_KEYDOWN:
-        if (wParam < 256) {
-            if (!keyDown_[wParam]) {
-                keyPressedEdge_[wParam] = true;
-                if (wParam == VK_ESCAPE && !handled) quitRequested_ = true;
-            }
-            keyDown_[wParam] = true;
+    }
+    if (msg == WM_KILLFOCUS) {
+        std::memset(keyDown_, 0, sizeof(keyDown_));
+        std::memset(keyPressedEdge_, 0, sizeof(keyPressedEdge_));
+        keyMessages_.push_back({{++nextSeq_, Key::Other, EdgeKind::FocusLost}, msg, wParam, lParam});
+    }
+    if ((msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wParam < 256) {
+        const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        const bool repeat = down && (keyDown_[wParam] || (lParam & (LPARAM{1} << 30)) != 0);
+        keyDown_[wParam] = down;
+        const Key key = NavigationKey(wParam);
+        if (down && !repeat) keyPressedEdge_[wParam] = true;
+        if (deferredNavigation_ && key != Key::Other) {
+            keyMessages_.push_back({{++nextSeq_, key, down ? EdgeKind::Down : EdgeKind::Up, repeat,
+                                     keyDown_[VK_CONTROL], keyDown_[VK_MENU]}, msg, wParam, lParam});
+            return 0;
         }
-        return 0;
-    case WM_KEYUP:
-        if (wParam < 256) keyDown_[wParam] = false;
-        return 0;
-    case WM_LBUTTONDOWN:
-        leftUiClick_ = true; // UI navigation only; never supplied to PacketQpc.
-        break;
+        if (key == Key::Escape) return 0;
+    }
+    const LRESULT handled = externalHook_ ? externalHook_(hwnd, msg, wParam, lParam) : 0;
+    switch (msg) {
     case WM_SETCURSOR:
         if (cursorHidden_ && LOWORD(lParam) == HTCLIENT) {
             SetCursor(nullptr);
             return TRUE;
         }
-        break;
-    case WM_KILLFOCUS:
-        std::memset(keyDown_, 0, sizeof(keyDown_));
-        ClearKeyEdges();
         break;
     default:
         break;

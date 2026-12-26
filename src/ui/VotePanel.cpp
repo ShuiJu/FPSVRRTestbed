@@ -14,7 +14,7 @@ void Rating(const char* id, const char* label, int& value) {
 
 } // namespace
 
-void VoteModal(BlindTabState& s, ConsoleActions& actions, ImVec2 display, bool newRound) {
+void VoteModal(Ballot s, ConsoleActions& actions, ImVec2 display, bool newRound) {
     constexpr const char* title = "盲测作答##vrrVote";
     ImGui::Begin("##vrrVoteHost", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
@@ -38,14 +38,6 @@ void VoteModal(BlindTabState& s, ConsoleActions& actions, ImVec2 display, bool n
             ButtonRow choices(7.0f);
             if (choices.Button(abx ? "X 与 A 相同" : "A 更流畅", s.choice == 0)) s.choice = 0;
             if (choices.Button(abx ? "X 与 B 相同" : "B 更流畅", s.choice == 1)) s.choice = 1;
-        }
-        if (s.hud.lastTrialHasTracking) {
-            if (abx && s.hud.lastHasX) {
-                ImGui::TextWrapped("追头得分：A %.0f · B %.0f · X %.0f", s.hud.lastScoreA, s.hud.lastScoreB,
-                                   s.hud.lastScoreX);
-            } else {
-                ImGui::TextWrapped("追头得分：A %.0f · B %.0f", s.hud.lastScoreA, s.hud.lastScoreB);
-            }
         }
         Section("可选流畅度评分");
         Notice("1 最低，7 最高；0 表示未作答，不影响提交选择。");

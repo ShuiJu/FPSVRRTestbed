@@ -75,12 +75,12 @@ std::string FpsConditionLabel(double fps) {
     return label.str();
 }
 
-void ApplyLook(render::SceneCameraInput& camera, double yaw, double pitch) {
+void ApplyLook(MotionCamera& camera, double yaw, double pitch) {
     camera.yawDeg = std::remainder(yaw, 360.0);
     camera.pitchDeg = std::clamp(pitch, -85.0, 85.0);
 }
 
-void MoveCamera(render::SceneCameraInput& camera, uint8_t wasd, double dtSec, double yawDeg) {
+void MoveCamera(MotionCamera& camera, uint8_t wasd, double dtSec, double yawDeg) {
     const int right = ((wasd & core::WasdD) != 0) - ((wasd & core::WasdA) != 0);
     const int forward = ((wasd & core::WasdW) != 0) - ((wasd & core::WasdS) != 0);
     if (dtSec <= 0.0 || (right == 0 && forward == 0)) return;
@@ -95,7 +95,7 @@ void MoveCamera(render::SceneCameraInput& camera, uint8_t wasd, double dtSec, do
     camera.moveOffsetZ = std::clamp(camera.moveOffsetZ + distance * (forward * c - right * s), -1.0, 3.0);
 }
 
-void ClearVote(ui::BlindTabState& state) {
+void ClearVote(BlindTabState& state) {
     state.choice = -1;
     state.ratingA = 0;
     state.ratingB = 0;
@@ -134,13 +134,72 @@ MotionExperiment::MotionExperiment(double refreshHz)
     stimulusPlayer_.LoadScore(stimulus);
 }
 
+std::vector<ScoreComparisonPoint> CompareScoreTracks(const core::ScoreDocument& doc, size_t maxSamples) {
+    using namespace core;
+    if (doc.version != 2 || doc.scene.targetId >= 3 || doc.scene.track.kind != PathKind::LegacySine ||
+        doc.plan.tracker != ScoreTracker::None || !CanReplay(doc) || maxSamples < 2) return {};
+    const auto end = doc.cuts.back().sceneElapsedNs;
+    if (end < 0 || end > ToTimeNs(600)) return {};
+    HumanParams params;
+    params.eyeX = doc.scene.eyeX;
+    params.eyeY = doc.scene.eyeY;
+    params.eyeZ = doc.scene.eyeZ;
+    auto spec = doc.scene.track;
+    spec.id = static_cast<MovingTargetId>(doc.scene.targetId);
+    // Recordings can begin mid-sweep. Anchor the fitted passive track at the preceding
+    // turn so that the initial lag does not straddle a non-zero velocity boundary.
+    const double rate = spec.omega * spec.speed;
+    if (!std::isfinite(rate) || std::abs(rate) < 1e-8) return {};
+    const double angle = spec.omega * Seconds(spec.anim0) + spec.phase;
+    if (!std::isfinite(angle)) return {};
+    double turnPhase = std::fmod(std::copysign(1., rate) * (angle - kPi / 2), kPi);
+    if (std::abs(turnPhase) < 1e-9) turnPhase = 0;
+    else if (turnPhase < 0) turnPhase += kPi;
+    const double leadSec = turnPhase / std::abs(rate);
+    if (Seconds(end) + leadSec > 600) return {};
+    const auto lead = ToTimeNs(leadSec);
+    spec.anim0 -= ToTimeNs(spec.speed * leadSec);
+    LockPlan human;
+    try { human = MakeLockPlan(spec, LockStyle::HumanLockV1, doc.plan.motionSeed, std::max<TimeNs>(1, end + lead), params); }
+    catch (const std::invalid_argument&) { return {}; }
+    ScoreReplay replay;
+    replay.Reset(doc);
+    std::vector<ScoreComparisonPoint> points;
+    const auto n = std::min(maxSamples, doc.cuts.size());
+    points.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto j = n == 1 ? 0 : static_cast<size_t>(static_cast<double>(i) *
+            static_cast<double>(doc.cuts.size()-1) / static_cast<double>(n-1));
+        const auto& cut = doc.cuts[j];
+        if (cut.lastSeq != kEmptySequence && cut.lastSeq >= doc.packets.size()) return {};
+        const auto sample = replay.AtCut(doc, j);
+        if (!sample.evaluable) return {};
+        const auto perfect = ComputeCameraLookAtPoint(sample.camera.x, sample.camera.z, sample.target.head, doc.scene.eyeY);
+        const auto fitted = QueryLock(human, sample.elapsed + lead);
+        const auto deg = [=](double yaw) { return yaw * kPi / 180.0; };
+        const double a = deg(sample.camera.pitch), b = deg(perfect.pitchDeg);
+        const double error = std::acos(Clamp(std::sin(a)*std::sin(b) + std::cos(a)*std::cos(b)*
+            std::cos(deg(sample.camera.yaw-perfect.yawDeg)), -1.0, 1.0)) * 180.0 / kPi;
+        const auto& p = sample.target.head;
+        const auto dist = std::hypot(p.x-sample.camera.x, p.y-doc.scene.eyeY, p.z-sample.camera.z);
+        const double headRadius = dist <= doc.scene.radius ? 90.0 : std::asin(doc.scene.radius / dist) * 180.0 / kPi;
+        const double interval = j ? 1000 * Seconds(TickToNs(cut.cutTick-doc.cuts[j-1].cutTick, doc.qpcHz)) : -1;
+        const double age = cut.lastSeq != kEmptySequence ? 1000 * Seconds(TickToNs(
+            cut.cutTick-doc.packets[static_cast<size_t>(cut.lastSeq)].tick, doc.qpcHz)) : -1;
+        points.push_back({sample.elapsed, perfect.yawDeg + std::remainder(sample.camera.yaw-perfect.yawDeg, 360.),
+            perfect.yawDeg, fitted.yawDeg, error, interval, age, error <= headRadius,
+            TickToNs(cut.cutTick, doc.qpcHz), cut.contentId});
+    }
+    return points;
+}
+
 void MotionExperiment::SetDeterministicSceneTime(bool enabled) {
     if (deterministicSceneTime_ == enabled) return;
     deterministicSceneTime_ = enabled;
     lastTargetTickSec_.reset();
 }
 
-void MotionExperiment::UpdateLockPlan(ui::TargetLockState& state, bool entering) {
+void MotionExperiment::UpdateLockPlan(TargetLockState& state, bool entering) {
     const auto style = state.human ? core::LockStyle::HumanLockV1 : core::LockStyle::Perfect;
     const uint64_t pair = core::MotionPairSeed(state.motionSeed.value_or(core::kDemoMotionSeed));
     const auto& spec = lockPlan_.track.spec;
@@ -205,7 +264,7 @@ void MotionExperiment::DisableTargetLockInternal(double normalTimeSec) {
     targetLockEnabled_ = false;
 }
 
-void MotionExperiment::SetTargetLockEnabled(ui::ConsoleState& state, bool enabled, double nowSec) {
+void MotionExperiment::SetTargetLockEnabled(MotionState& state, bool enabled, double nowSec) {
     if (enabled && !targetLockEnabled_) {
         if (state.score.recording) FinishRecording(state.score);
         const auto& currentCam = freeAim_ ? freeCamera_ : scoreCamera_;
@@ -234,7 +293,7 @@ void MotionExperiment::SetTargetLockEnabled(ui::ConsoleState& state, bool enable
     }
 }
 
-void MotionExperiment::StartFlick(ui::ConsoleState& state, double nowSec) {
+void MotionExperiment::StartFlick(MotionState& state, double nowSec) {
     if (state.score.recording) FinishRecording(state.score);
     if (targetLockEnabled_) {
         DisableTargetLockInternal(nowSec);
@@ -255,7 +314,7 @@ void MotionExperiment::StartFlick(ui::ConsoleState& state, double nowSec) {
     state.flick.status = "准备从初始视角执行一次定位…";
 }
 
-void MotionExperiment::StopFlick(ui::ConsoleState& state) {
+void MotionExperiment::StopFlick(MotionState& state) {
     const bool hadFlick = flickPhase_ != FlickPhase::Idle;
     CancelFlick(state);
     flickCamera_ = {};
@@ -268,7 +327,7 @@ void MotionExperiment::StopFlick(ui::ConsoleState& state) {
     }
 }
 
-void MotionExperiment::CancelFlick(ui::ConsoleState& state) {
+void MotionExperiment::CancelFlick(MotionState& state) {
     if (flickPhase_ == FlickPhase::Idle) return;
     if (flickPhase_ == FlickPhase::Finished) freeCamera_ = scoreCamera_ = flickCamera_;
     flickPhase_ = FlickPhase::Idle;
@@ -276,7 +335,7 @@ void MotionExperiment::CancelFlick(ui::ConsoleState& state) {
     state.flick.status.clear();
 }
 
-void MotionExperiment::AdvanceFlick(ui::ConsoleState& state, double nowSec) {
+void MotionExperiment::AdvanceFlick(MotionState& state, double nowSec) {
     if (!IsFlickActive()) return;
     double elapsedSec = nowSec - flickStartSec_;
     const double moveEndSec = flickParams_.preHoldSec + flickParams_.durationSec;
@@ -302,7 +361,7 @@ void MotionExperiment::AdvanceFlick(ui::ConsoleState& state, double nowSec) {
     }
 }
 
-void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& actions, double nowSec) {
+void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, double nowSec) {
     lastNormalTimeSec_ = nowSec;
     auto& blind = state.blind;
     if (activePreset_) {
@@ -491,7 +550,7 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
     state.targetLock.enabled = targetLockEnabled_;
 }
 
-void MotionExperiment::ApplyScore(ui::ConsoleState& console, const ui::ConsoleActions& actions, double nowSec) {
+void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& actions, double nowSec) {
     auto& state = console.score;
     if (state.mode != playbackMode_) {
         playbackMode_ = state.mode;
@@ -511,7 +570,7 @@ void MotionExperiment::ApplyScore(ui::ConsoleState& console, const ui::ConsoleAc
         recordConfigHz_ = state.configuredHz;
         state.recording = true;
         state.freeAim = true;
-        state.status = "等待 PacketQpc 开始边界；F1 / Tab 结束并返回控制台。";
+        state.status = "等待 PacketQpc 开始边界；Esc 结束录制，保留草稿。";
     } else if (actions.stopScore) {
         if (boundPlaying_) state.freeAim = resumeFreeAim_;
         else freeCamera_ = {};
@@ -586,8 +645,7 @@ void MotionExperiment::ApplyScore(ui::ConsoleState& console, const ui::ConsoleAc
         d.scene.width = static_cast<uint32_t>(console.projection.viewportWidth);
         d.scene.height = static_cast<uint32_t>(console.projection.viewportHeight);
         d.scene.fov4x3 = console.projection.cs2FovDeg;
-        d.plan.lighting = console.osltt.lighting == render::LightingPreset::DarkStress ?
-            core::ScoreLighting::DarkStress : core::ScoreLighting::BrightNeutral;
+        d.plan.lighting = console.lighting;
         uint8_t held = 0;
         for (const auto& s : selectedScore_.samples) {
             const auto tick = static_cast<int64_t>(s.timestampUs);
@@ -605,7 +663,10 @@ void MotionExperiment::ApplyScore(ui::ConsoleState& console, const ui::ConsoleAc
     if (actions.saveScore) {
         std::string error = "无效路径。";
         if (!bound_) state.status = "v1 为只读，请显式配准到新副本，或开始逐包录制。";
-        else if (path && SaveReportScore(*path,*bound_,scoreSource_,state.overwrite,error)) state.status = "乐谱已保存。";
+        else if (path && SaveReportScore(*path,*bound_,scoreSource_,state.overwrite,error)) {
+            state.status = "乐谱已保存。";
+            state.draftDirty = false;
+        }
         else state.status = "乐谱保存失败：" + error;
         state.overwrite = false;
     }
@@ -625,7 +686,7 @@ void MotionExperiment::SelectScore(core::InputScoreData score) {
     ResetScorePlayback();
 }
 
-void MotionExperiment::StartScore(ui::ScoreTabState& state, double nowSec) {
+void MotionExperiment::StartScore(ScoreTabState& state, double nowSec) {
     ResetScorePlayback();
     if (bound_) {
         if (!core::CanReplay(*bound_)) { state.status = "此谱当前仅支持检查元数据。"; return; }
@@ -651,7 +712,7 @@ void MotionExperiment::ResetScorePlayback() {
     nextScoreSample_ = 0;
 }
 
-void MotionExperiment::DescribeScore(ui::ScoreTabState& state) {
+void MotionExperiment::DescribeScore(ScoreTabState& state) {
     state.bound = bound_.has_value();
     state.canPlay = !bound_ || core::CanReplay(*bound_);
     if (!bound_) {
@@ -669,7 +730,13 @@ void MotionExperiment::DescribeScore(ui::ScoreTabState& state) {
     }
 }
 
-void MotionExperiment::FinishRecording(ui::ScoreTabState& state) {
+void MotionExperiment::StopRecordingOnFocusLoss(ScoreTabState& state) {
+    if (!state.recording) return;
+    if (recording_) recording_->meta.quality |= core::FocusLost;
+    FinishRecording(state);
+}
+
+void MotionExperiment::FinishRecording(ScoreTabState& state) {
     state.recording = false;
     if (!recording_) { state.status = "未收到录制开始边界；保留原乐谱。"; return; }
     ResetScorePlayback();
@@ -677,13 +744,14 @@ void MotionExperiment::FinishRecording(ui::ScoreTabState& state) {
     d.durationTicks = d.cuts.back().cutTick;
     const auto count = d.packets.size();
     bound_ = std::move(d); recording_.reset();
+    state.draftDirty = true;
     DescribeScore(state);
     bound_->meta.observedHz = state.rate.observedPacketHz;
     bound_->meta.activeHz = state.rate.activeReportHz;
     state.status = "录制结束：" + std::to_string(count) + " 包；" + state.scoreKind;
 }
 
-void MotionExperiment::ReadPackets(ui::ConsoleState& state, const core::PacketBatch& b, uint64_t hz, bool controlled) {
+void MotionExperiment::ReadPackets(MotionState& state, const core::PacketBatch& b, uint64_t hz, bool controlled) {
     auto& score = state.score;
     if (!hz) return;
     if (recording_ && (!controlled || !b.active || b.generation != recordGeneration_ || b.quality != core::PerPacket)) {
@@ -770,10 +838,10 @@ void MotionExperiment::ReadPackets(ui::ConsoleState& state, const core::PacketBa
         d.scene.fov4x3 = state.projection.cs2FovDeg;
         d.scene.eyeX = atCut.x; d.scene.eyeZ = atCut.z; d.scene.yaw0 = atCut.yaw; d.scene.pitch0 = atCut.pitch;
         d.scene.flags = atCut.wasd | (static_cast<uint32_t>(atCut.buttons) << 4);
-        d.plan.lighting = state.osltt.lighting == render::LightingPreset::DarkStress ? core::ScoreLighting::DarkStress : core::ScoreLighting::BrightNeutral;
+        d.plan.lighting = state.lighting;
         recordingTrack_ = core::Compile(d.scene.track,{},0);
         packetPose_ = atCut; packetTick_ = b.cut;
-        score.status = "PacketQpc 录制中；F1 / Tab 停止。";
+        score.status = "PacketQpc 录制中；Esc 停止。";
     } else if (recording_) {
         auto& d = *recording_;
         const int64_t tick = b.cut - d.originQpc;
@@ -786,18 +854,23 @@ void MotionExperiment::ReadPackets(ui::ConsoleState& state, const core::PacketBa
     }
 }
 
-void MotionExperiment::PreviewScore(ui::ScoreTabState& state, core::ScoreDocument doc, core::TimeNs t) {
+void MotionExperiment::PreviewScore(ScoreTabState& state, core::ScoreDocument doc, core::TimeNs t) {
     if (doc.version == 1) SelectScore(std::move(doc.legacy));
     else bound_ = std::move(doc);
     DescribeScore(state);
+    if (!bound_ && state.fixture) {
+        state.status = "静态预览，未启动回放。";
+        return;
+    }
     StartScore(state,0.0);
     if (boundPlaying_) {
         boundPreview_ = true;
         boundSample_ = boundReplay_.At(*bound_,t,core::ReplayClock::OriginalCuts);
     }
+    if (state.fixture) state.status = "静态预览，未启动回放。";
 }
 
-void MotionExperiment::ReadInput(ui::ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
+void MotionExperiment::ReadInput(ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
                                  uint8_t wasd, bool allowMouse, bool triggerScore) {
     if (activePreset_ || IsFlickActive()) return;
 
@@ -809,7 +882,7 @@ void MotionExperiment::ReadInput(ui::ScoreTabState& state, double nowSec, const 
 
     if (targetLockEnabled_) {
         if (lastLiveInputSec_ && lockPlan_.style == core::LockStyle::Perfect) {
-            render::SceneCameraInput cam{lastLockedYawDeg_, lastLockedPitchDeg_, lockEyeX_, lockEyeZ_};
+            MotionCamera cam{lastLockedYawDeg_, lastLockedPitchDeg_, lockEyeX_, lockEyeZ_};
             MoveCamera(cam, liveWasd_, nowSec - *lastLiveInputSec_, lastLockedYawDeg_);
             lockEyeX_ = cam.moveOffsetX;
             lockEyeZ_ = cam.moveOffsetZ;
@@ -832,7 +905,7 @@ void MotionExperiment::ReadInput(ui::ScoreTabState& state, double nowSec, const 
     liveWasd_ = wasd;
 }
 
-void MotionExperiment::ReadBlindInput(const ui::ScoreTabState& score, const RawInputSnapshot& input) {
+void MotionExperiment::ReadBlindInput(const ScoreTabState& score, const RawInputSnapshot& input) {
     if (!AllowsBlindHeadTrackInput()) return;
     const double scale = score.sensitivity * core::kCs2DefaultMYaw;
     ApplyLook(headTrackCamera_, headTrackCamera_.yawDeg + input.dx * scale,
@@ -844,7 +917,7 @@ void MotionExperiment::SnapBlindHeadTrackCameraToTarget() {
     if (AllowsBlindHeadTrackInput()) AimBlindHeadTrackAtTarget(lastSceneTimeSec_);
 }
 
-void MotionExperiment::Advance(ui::ConsoleState& state, double nowSec) {
+void MotionExperiment::Advance(MotionState& state, double nowSec) {
     lastNormalTimeSec_ = nowSec;
     lockTarget_ = ClampTargetId(state.targetLock.target);
     targetSpeedScale_ = ClampTargetSpeed(state.targetLock.speedScale);
@@ -903,19 +976,19 @@ void MotionExperiment::Advance(ui::ConsoleState& state, double nowSec) {
     SyncBlindState(state.blind);
 }
 
-void MotionExperiment::AdvanceScore(ui::ScoreTabState& state, double nowSec) {
+void MotionExperiment::AdvanceScore(ScoreTabState& state, double nowSec) {
     if (boundPlaying_) {
         if (boundPreview_ || nowSec - scoreTickSec_ < 1.) return;
         if (!boundEpoch_) {
             boundEpoch_ = nowSec;
             boundSample_ = boundReplay_.AtCut(*bound_,0);
-            state.status = "v2 同步回放中；F1 / Tab 退出。";
+            state.status = "v2 同步回放中；Esc 退出。";
             return;
         }
         const auto elapsed = core::ToTimeNs(nowSec - *boundEpoch_);
         boundSample_ = boundReplay_.At(*bound_,elapsed,state.originalCuts ? core::ReplayClock::OriginalCuts : core::ReplayClock::EventTime);
         const auto end = state.originalCuts ? bound_->cuts.back().sceneElapsedNs : core::TickToNs(bound_->durationTicks,bound_->qpcHz);
-        state.status = elapsed >= end ? "回放完成；停留在末帧，F1 / Tab 退出。" : "v2 同步回放中；F1 / Tab 退出。";
+        state.status = elapsed >= end ? "回放完成；停留在末帧，Esc 退出。" : "v2 同步回放中；Esc 退出。";
         return;
     }
     const PlaybackState before = scorePlayer_.GetState();
@@ -1039,7 +1112,7 @@ void MotionExperiment::AdvanceBlind(double nowSec) {
     }
 }
 
-void MotionExperiment::SyncBlindState(ui::BlindTabState& state) const {
+void MotionExperiment::SyncBlindState(BlindTabState& state) const {
     state.phase = blind_.GetPhase();
     state.completedRounds = state.phase == BlindPhase::Complete ? static_cast<int>(blind_.GetTrials().size())
                                                                  : std::max(0, blind_.GetCurrentTrialIndex());
@@ -1160,10 +1233,10 @@ std::optional<double> MotionExperiment::StimulusTargetFps() const {
     return *usesTest ? blindTestFps_ : blindRefFps_;
 }
 
-render::SceneCameraInput MotionExperiment::Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked,
+MotionCamera MotionExperiment::Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked,
                                                   std::optional<DemoLockProbe>* probe) const {
     if (activePreset_) {
-        render::SceneCameraInput camera;
+        MotionCamera camera;
         if (PlaysBlind() || IsBlindCountdown()) {
             if (blindCameraMode_ == core::BlindCameraMode::HeadTrack) return headTrackCamera_;
             if (blindCameraMode_ == core::BlindCameraMode::TargetLock) {
@@ -1193,7 +1266,7 @@ render::SceneCameraInput MotionExperiment::Camera(double normalTimeSec, std::opt
         const auto lock = QueryDemoLock(elapsed);
         if (probe && lockPlan_.curve) *probe = DemoLockProbe{elapsed, lock};
         if (locked) *locked = core::LockedTarget{lockTarget_, lock.target};
-        render::SceneCameraInput camera;
+        MotionCamera camera;
         camera.yawDeg = lock.yawDeg;
         camera.pitchDeg = lock.pitchDeg;
         camera.moveOffsetX = lockEyeX_;

@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <windows.h>
 
 namespace vrr::ui::detail {

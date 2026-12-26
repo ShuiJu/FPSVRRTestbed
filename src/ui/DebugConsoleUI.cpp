@@ -3,14 +3,15 @@
 #include "ConsoleWidgets.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_dx12.h>
 #include <imgui_impl_win32.h>
 
 #include <algorithm>
 #include <bit>
 #include <cassert>
-#include <charconv>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -32,7 +33,7 @@ struct CurrentContext {
 
 void ConsoleHeader(const ConsoleState& s) {
     ImGui::TextColored(kAccent, "VRR 实验台");
-    constexpr const char* shortcuts = "F1/Tab 隐藏 · Esc 退出";
+    constexpr const char* shortcuts = "F1/Tab 隐藏";
     const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right - ImGui::CalcTextSize(shortcuts).x));
@@ -79,7 +80,9 @@ struct DebugConsoleUI::Impl {
     bool wantsMouse = false;
     bool wantsKeyboard = false;
     int ballotRound = -1;
+    bool blindPreflight = false;
     WaveformEdits waveformEdits;
+    CommandSink commands;
     std::vector<core::ExperimentPreset> blindPresets;
 
     ~Impl() {
@@ -191,14 +194,6 @@ LRESULT DebugConsoleUI::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
     CurrentContext current(impl_->imgui);
     const auto handled = ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam);
     if (passive) ImGui::GetIO().ClearEventsQueue();
-    if (message == WM_KEYDOWN && wParam == VK_ESCAPE) {
-        if (impl_->input == Impl::Input::Vote ||
-            (impl_->input == Impl::Input::Normal &&
-             (ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive() ||
-              ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)))) {
-            return 1;
-        }
-    }
     return passive ? 0 : handled;
 }
 
@@ -207,18 +202,26 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, bool voteOnly) {
 }
 
 ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode) {
+    WorkbenchView legacy;
+    legacy.legacyLayout = true;
+    return Build(state, mode, legacy);
+}
+
+ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode, const WorkbenchView& view) {
     ConsoleActions actions;
     if (!impl_) return actions;
     const bool voteOnly = mode == ConsoleUiMode::VoteOnly;
-    const bool hudOnly = mode == ConsoleUiMode::BlindHudOnly;
+    const bool practiceHud = mode == ConsoleUiMode::PracticeHudOnly;
+    const bool hudOnly = mode == ConsoleUiMode::BlindHudOnly || practiceHud;
     if ((voteOnly && state.blind.phase != core::BlindPhase::AwaitResponse) ||
-        (hudOnly && !state.blind.hud.active) ||
+        (mode == ConsoleUiMode::BlindHudOnly && !state.blind.hud.active) ||
         (!voteOnly && !hudOnly && BlindInProgress(state.blind.phase))) {
         SkipFrame();
         return actions;
     }
     auto& ui = *impl_;
     ui.drawReady = ui.wantsMouse = ui.wantsKeyboard = false;
+    ui.commands.clear();
     CurrentContext current(ui.imgui);
     auto& io = ImGui::GetIO();
     const auto input = hudOnly ? Impl::Input::Hud : (voteOnly ? Impl::Input::Vote : Impl::Input::Normal);
@@ -229,8 +232,7 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode) {
         io.ClearInputMouse();
         io.SetAppAcceptingEvents(!hudOnly);
         // Outside a vote, keep application shortcuts available when no control owns input.
-        if (voteOnly) io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-        else io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
+        io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
         ui.input = input;
     }
     ImGui_ImplDX12_NewFrame();
@@ -256,22 +258,69 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode) {
 
     if (hudOnly) {
         ui.ballotRound = -1;
-        BlindHudOverlay(state.blind, display, scale);
+        if (practiceHud) PracticeHud(view, display);
+        else BlindHudOverlay(view.subject, view.segment, display, scale);
     } else if (voteOnly) {
         const int round = state.blind.completedRounds;
-        VoteModal(state.blind, actions, display, changedMode || round != ui.ballotRound);
+        VoteModal({state.blind.protocol, round, state.blind.totalRounds, state.blind.choice,
+                   state.blind.ratingA, state.blind.ratingB}, actions, display, changedMode || round != ui.ballotRound);
         ui.ballotRound = round;
         ui.wantsMouse = ui.wantsKeyboard = true;
     } else {
         ui.ballotRound = -1;
         const float pad = 12.0f * scale;
-        const float width = std::min(520.0f * scale, display.x * 0.44f - pad);
+        const bool capture = view.session.activity == app::Activity::Capture;
+        const bool invalid = view.subject.phase == app::PublicPhase::Invalid;
+        const bool shell = !view.legacyLayout && (capture || invalid || !TabForPage(view.session.page));
+        if (const auto tab = TabForPage(view.session.page); !view.legacyLayout && tab && ui.tab != *tab) SelectTab(*tab);
+        const float width = shell ? std::min(560.0f, display.x - 2 * pad) :
+            std::min(520.0f * scale, display.x * (display.x < 800 ? 0.65f : 0.44f) - pad);
         ImGui::SetNextWindowPos({pad, pad}, ImGuiCond_Always);
         ImGui::SetNextWindowSize({width, display.y - 2.0f * pad}, ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(kPanelAlpha);
         if (ImGui::Begin("##vrrConsole", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
             ImGuiWindowFlags_NoFocusOnAppearing)) {
+            if (view.session.discard) ImGui::OpenPopup("丢弃草稿？");
+            ImGui::SetNextWindowSize({std::min(350.0f, display.x - 24), 0}, ImGuiCond_Always);
+            ImGui::SetNextWindowPos({display.x * .5f, display.y * .5f}, ImGuiCond_Always, {.5f, .5f});
+            if (ImGui::BeginPopupModal("丢弃草稿？", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                Notice("有未保存的乐谱。Esc 保留草稿，返回工作台。");
+                if (ImGui::Button("保留草稿")) ui.commands.emplace_back(app::KeepDraft{});
+                if (ImGui::Button("确认丢弃并退出")) ui.commands.emplace_back(app::DiscardDraft{});
+                if (!view.session.discard || !ui.commands.empty()) ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+            if (capture) {
+                Notice("正在采集显示数据。Esc 停止采集，保留先前结果。");
+                if (ImGui::Button("停止采集")) ui.commands.emplace_back(app::CancelSession{});
+            } else if (invalid) {
+                Notice("输入焦点丢失，本次任务无效。未提交答案，未生成结论。");
+                if (ImGui::Button("确认并返回工作台")) ui.commands.emplace_back(app::Navigate{app::Page::Home});
+            } else if (shell) {
+                if (view.session.page != app::Page::Home && ImGui::Button("返回工作台"))
+                    ui.commands.emplace_back(app::Navigate{app::Page::Home});
+                if (!view.session.status.empty()) {
+                    const bool warning = view.session.aborted && view.session.page == app::Page::Home;
+                    if (warning) ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
+                    ImGui::TextWrapped("%.*s", static_cast<int>(view.session.status.size()), view.session.status.data());
+                    if (warning) {
+                        ImGui::PopStyleColor();
+                        ImGui::Spacing();
+                    }
+                }
+                if (ImGui::BeginChild("##workbench", {0, 0}, ImGuiChildFlags_None)) {
+                    switch (view.session.page) {
+                    case app::Page::Practice: PracticePanel(view, ui.commands); break;
+                    case app::Page::Review: ReviewPanel(view, ui.commands); break;
+                    default: WorkbenchPanel(view, ui.commands); break;
+                    }
+                }
+                ImGui::EndChild();
+            } else {
+            if (!view.legacyLayout && ImGui::Button("返回工作台")) ui.commands.emplace_back(app::Navigate{app::Page::Home});
+            if (!view.legacyLayout && !view.session.status.empty())
+                ImGui::TextWrapped("%.*s", static_cast<int>(view.session.status.size()), view.session.status.data());
             ConsoleHeader(state);
 
             const float available = ImGui::GetContentRegionAvail().x;
@@ -291,7 +340,8 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode) {
                 const bool pressed = ImGui::Button(tab.label, {(available - (columns - 1) * gap) / columns, 0});
                 if (selected) ImGui::PopStyleColor(2);
                 if (pressed && !selected) {
-                    ui.tab = tab.id;
+                    if (view.legacyLayout) ui.tab = tab.id;
+                    else ui.commands.emplace_back(app::Navigate{PageForTab(tab.id)});
                     ui.waveformEdits = {};
                 }
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) ImGui::SetTooltip("%s", tab.title);
@@ -312,10 +362,11 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode) {
                 case ConsoleTab::Latency: LatencyTab(state.latency, scale); break;
                 case ConsoleTab::Scene: SceneTab(state.osltt, state.wave, actions, state.projection.viewportWidth, scale); break;
                 case ConsoleTab::Score: ScoreTab(state.score, actions, scale); break;
-                case ConsoleTab::Blind: BlindTab(state, actions, ui.blindPresets, scale); break;
+                case ConsoleTab::Blind: BlindTab(state, actions, ui.blindPresets, scale, view, ui.commands, ui.blindPreflight); break;
                 }
             }
             ImGui::EndChild();
+            }
             ui.wantsMouse = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
                                                    ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
         }
@@ -346,9 +397,50 @@ ConsoleTab DebugConsoleUI::ActiveTab() const { return impl_ ? impl_->tab : Conso
 
 void DebugConsoleUI::SelectTab(ConsoleTab tab) {
     if (impl_) {
+        if (impl_->tab != tab) impl_->blindPreflight = false;
         impl_->tab = tab;
         impl_->resetScroll = true;
     }
+}
+
+app::InputContext DebugConsoleUI::InputStatus() const {
+    app::InputContext context;
+    if (!impl_ || impl_->input == Impl::Input::Hidden || impl_->input == Impl::Input::Hud) return context;
+    CurrentContext current(impl_->imgui);
+    context.editing = ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive();
+    context.popup = !ImGui::GetCurrentContext()->OpenPopupStack.empty();
+    context.navigation = ImGui::GetIO().NavActive;
+    return context;
+}
+
+void DebugConsoleUI::DismissInput(bool popup) {
+    if (!impl_) return;
+    CurrentContext current(impl_->imgui);
+    auto* context = ImGui::GetCurrentContext();
+    if (popup && !context->OpenPopupStack.empty()) {
+        ImGui::ClosePopupToLevel(context->OpenPopupStack.Size - 1, true);
+    } else {
+        // An Escape edge delivered only to the editor lets InputText restore its activation value.
+        auto& io = ImGui::GetIO();
+        io.AddKeyEvent(ImGuiKey_Escape, true);
+        io.AddKeyEvent(ImGuiKey_Escape, false);
+        impl_->waveformEdits = {};
+    }
+}
+
+void DebugConsoleUI::ClearInput() {
+    if (!impl_) return;
+    CurrentContext current(impl_->imgui);
+    auto& io = ImGui::GetIO();
+    io.ClearEventsQueue();
+    io.ClearInputKeys();
+    io.ClearInputMouse();
+    ImGui::ClearActiveID();
+    if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) ImGui::ClosePopupToLevel(0, false);
+}
+
+std::vector<app::LabCommand> DebugConsoleUI::TakeCommands() {
+    return impl_ ? std::exchange(impl_->commands, {}) : CommandSink{};
 }
 
 void DebugConsoleUI::SkipFrame() {

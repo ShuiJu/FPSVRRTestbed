@@ -399,7 +399,7 @@ private:
         overlay_.BeginFrame(nowMs);
         if (flashAllowed) {
             const bool periodicFlash = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
-            const bool flashKey = window_.WasKeyPressed('F') && (!lab || !lab->IsKeyboardClaimed());
+            const bool flashKey = !lab && window_.WasKeyPressed('F');
             if (forceFlash) overlay_.ForceFlashForCapture();
             else if (periodicFlash || flashKey || (lab && lab->WantsFlash())) {
                 if (overlay_.Trigger(nowMs) && periodicFlash) nextFlashMs_ = nowMs + flashIntervalMs_;
@@ -638,6 +638,9 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         {"m62_legacy.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Score, .scoreFixture = 1}},
         {"m62_bound.png", LightingPreset::DarkStress, {.crosshairOnly = true, .scoreFixture = 2}},
         {"m62_overlay.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Score, .scoreFixture = 3}},
+        {"m63_home.png", LightingPreset::BrightNeutral, {.workbenchPage = vrr::app::Page::Home}},
+        {"m63_review.png", LightingPreset::BrightNeutral, {.workbenchPage = vrr::app::Page::Review}},
+        {"m63_cancel.png", LightingPreset::BrightNeutral, {.workbenchPage = vrr::app::Page::Home, .cancelPreview = true}},
     };
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {

@@ -46,8 +46,22 @@ void LoadControls(WaveformTabState& s, ConsoleActions& actions);
 void SceneTab(OsLttTabState& s, WaveformTabState& wave, ConsoleActions& actions, int viewportWidth, float scale);
 void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale);
 bool BlindInProgress(core::BlindPhase phase);
-void BlindTab(ConsoleState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets, float scale);
-void VoteModal(BlindTabState& s, ConsoleActions& actions, ImVec2 display, bool newRound);
-void BlindHudOverlay(const BlindTabState& s, ImVec2 display, float scale);
+void BlindTab(ConsoleState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets, float scale,
+              const WorkbenchView&, CommandSink&, bool& preflight);
+struct Ballot {
+    core::BlindProtocol protocol;
+    int completedRounds, totalRounds;
+    int& choice;
+    int& ratingA;
+    int& ratingB;
+};
+void VoteModal(Ballot ballot, ConsoleActions& actions, ImVec2 display, bool newRound);
+void BlindHudOverlay(const app::SubjectView& s, int segment, ImVec2 display, float scale);
+void WorkbenchPanel(const WorkbenchView&, CommandSink&);
+void PracticePanel(const WorkbenchView&, CommandSink&);
+void PracticeHud(const WorkbenchView&, ImVec2 display);
+void ReviewPanel(const WorkbenchView&, CommandSink&);
+app::Page PageForTab(ConsoleTab);
+std::optional<ConsoleTab> TabForPage(app::Page);
 
 } // namespace vrr::ui::detail

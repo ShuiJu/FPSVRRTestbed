@@ -99,25 +99,25 @@ void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
         if (s.bound) {
             ImGui::Checkbox("原始帧前缀（否则按事件时刻）", &s.originalCuts);
         } else {
-        constexpr const char* modes[] = {"平滑样条", "原始离散计数"};
-        EnumCombo("##playMode", "回放采样方式", s.mode, modes);
-        Field("虚拟采样率");
-        constexpr const char* rates[] = {"原始采样（关闭）", "125 Hz", "250 Hz", "500 Hz", "1000 Hz"};
-        constexpr int hz[] = {0, 125, 250, 500, 1000};
-        int index = 0;
-        for (int i = 1; i < IM_ARRAYSIZE(hz); ++i) if (s.downsampleHz == hz[i]) index = i;
-        char customHz[32];
-        const char* current = rates[index];
-        if (index == 0 && s.downsampleHz > 0) {
-            std::snprintf(customHz, sizeof(customHz), "%d Hz", s.downsampleHz);
-            current = customHz;
-        }
-        if (ImGui::BeginCombo("##rate", current)) {
-            for (int i = 0; i < IM_ARRAYSIZE(hz); ++i) {
-                if (ImGui::Selectable(rates[i], s.downsampleHz == hz[i])) s.downsampleHz = hz[i];
+            constexpr const char* modes[] = {"平滑样条", "原始离散计数"};
+            EnumCombo("##playMode", "回放采样方式", s.mode, modes);
+            Field("虚拟采样率");
+            constexpr const char* rates[] = {"原始采样（关闭）", "125 Hz", "250 Hz", "500 Hz", "1000 Hz"};
+            constexpr int hz[] = {0, 125, 250, 500, 1000};
+            int index = 0;
+            for (int i = 1; i < IM_ARRAYSIZE(hz); ++i) if (s.downsampleHz == hz[i]) index = i;
+            char customHz[32];
+            const char* current = rates[index];
+            if (index == 0 && s.downsampleHz > 0) {
+                std::snprintf(customHz, sizeof(customHz), "%d Hz", s.downsampleHz);
+                current = customHz;
             }
-            ImGui::EndCombo();
-        }
+            if (ImGui::BeginCombo("##rate", current)) {
+                for (int i = 0; i < IM_ARRAYSIZE(hz); ++i) {
+                    if (ImGui::Selectable(rates[i], s.downsampleHz == hz[i])) s.downsampleHz = hz[i];
+                }
+                ImGui::EndCombo();
+            }
         }
         ScorePlaybackButtons(s, actions, "倒计时 1.0 s 回放");
     }

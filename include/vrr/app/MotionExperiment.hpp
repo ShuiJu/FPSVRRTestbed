@@ -2,7 +2,7 @@
 
 #include "vrr/app/RawInputSource.hpp"
 #include "vrr/core/ScoreV2.hpp"
-#include "vrr/ui/DebugConsoleUI.hpp"
+#include "vrr/app/MotionState.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +10,17 @@
 #include <vector>
 
 namespace vrr::app {
+
+struct ScoreComparisonPoint {
+    core::TimeNs elapsed;
+    double realYaw, perfectYaw, humanYaw, error;
+    double intervalMs, packetAgeMs;
+    bool onHead;
+    core::TimeNs presentation;
+    uint64_t contentId;
+};
+// Bounded, read-only review sampling. All three tracks share the same source cut.
+std::vector<ScoreComparisonPoint> CompareScoreTracks(const core::ScoreDocument&, size_t maxSamples);
 
 struct DemoLockProbe {
     core::TimeNs elapsed;
@@ -22,19 +33,21 @@ class MotionExperiment {
 public:
     explicit MotionExperiment(double refreshHz);
 
-    void Apply(ui::ConsoleState& state, const ui::ConsoleActions& actions, double nowSec);
-    void Advance(ui::ConsoleState& state, double nowSec);
-    void ReadInput(ui::ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
+    void Apply(MotionState& state, const MotionActions& actions, double nowSec);
+    void Advance(MotionState& state, double nowSec);
+    void ReadInput(ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
                    uint8_t wasd, bool allowMouse, bool triggerScore);
-    void ReadPackets(ui::ConsoleState&, const core::PacketBatch&, uint64_t hz, bool controlled);
+    void ReadPackets(MotionState&, const core::PacketBatch&, uint64_t hz, bool controlled);
+    void StopRecordingOnFocusLoss(ScoreTabState&);
     void ArmRecording(uint64_t generation) { recordGeneration_ = generation; }
     void SetReportRoot(std::filesystem::path root) { reportRoot_ = std::move(root); }
-    void PreviewScore(ui::ScoreTabState&, core::ScoreDocument, core::TimeNs);
+    void PreviewScore(ScoreTabState&, core::ScoreDocument, core::TimeNs);
+    const core::ScoreDocument* BoundScore() const { return bound_ ? &*bound_ : nullptr; }
     const core::ScoreScene* BoundScene() const { return boundPlaying_ ? &bound_->scene : nullptr; }
     std::optional<core::ScoreLighting> BoundLighting() const {
         return boundPlaying_ ? std::optional(bound_->plan.lighting) : std::nullopt;
     }
-    void ReadBlindInput(const ui::ScoreTabState& score, const RawInputSnapshot& input);
+    void ReadBlindInput(const ScoreTabState& score, const RawInputSnapshot& input);
     void SnapBlindHeadTrackCameraToTarget();
     void SetDeterministicSceneTime(bool enabled);
 
@@ -54,9 +67,9 @@ public:
     std::optional<core::SyncMode> StimulusSync() const;
     std::optional<double> StimulusTargetFps() const;
     std::optional<bool> StimulusUsesTestCondition() const;
-    render::SceneCameraInput Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked = nullptr,
+    MotionCamera Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked = nullptr,
                                     std::optional<DemoLockProbe>* probe = nullptr) const;
-    render::SceneCameraInput Camera() const { return Camera(lastNormalTimeSec_); }
+    MotionCamera Camera() const { return Camera(lastNormalTimeSec_); }
     double SceneTime(double normalTimeSec) const;
     uint64_t StimulusEpoch() const;
     const std::vector<core::TrialSpec>& BlindTrials() const { return blind_.GetTrials(); }
@@ -72,13 +85,13 @@ public:
     core::TargetFaction BlindTargetFaction() const { return blindTargetFaction_; }
 
 private:
-    void ApplyScore(ui::ConsoleState& state, const ui::ConsoleActions& actions, double nowSec);
+    void ApplyScore(MotionState& state, const MotionActions& actions, double nowSec);
     void SelectScore(core::InputScoreData score);
-    void StartScore(ui::ScoreTabState& state, double nowSec);
+    void StartScore(ScoreTabState& state, double nowSec);
     void ResetScorePlayback();
-    void FinishRecording(ui::ScoreTabState& state);
-    void DescribeScore(ui::ScoreTabState&);
-    void AdvanceScore(ui::ScoreTabState& state, double nowSec);
+    void FinishRecording(ScoreTabState& state);
+    void DescribeScore(ScoreTabState&);
+    void AdvanceScore(ScoreTabState& state, double nowSec);
     void AdvanceScoreMovement(double fromSec, double toSec);
     void AdvanceBlind(double nowSec);
     void AimBlindHeadTrackAtTarget(double sceneTimeSec);
@@ -86,13 +99,13 @@ private:
     void ResetBlindHeadTrackSegment();
     double BlindHeadTrackOnHeadPct() const;
     double BlindHeadTrackRmsErrDeg() const;
-    void SyncBlindState(ui::BlindTabState& state) const;
-    void SetTargetLockEnabled(ui::ConsoleState& state, bool enabled, double nowSec);
+    void SyncBlindState(BlindTabState& state) const;
+    void SetTargetLockEnabled(MotionState& state, bool enabled, double nowSec);
     void DisableTargetLockInternal(double normalTimeSec);
-    void StartFlick(ui::ConsoleState& state, double nowSec);
-    void StopFlick(ui::ConsoleState& state);
-    void CancelFlick(ui::ConsoleState& state);
-    void AdvanceFlick(ui::ConsoleState& state, double nowSec);
+    void StartFlick(MotionState& state, double nowSec);
+    void StopFlick(MotionState& state);
+    void CancelFlick(MotionState& state);
+    void AdvanceFlick(MotionState& state, double nowSec);
     double BlindSegmentDuration() const;
 
     core::InputScoreData selectedScore_;
@@ -113,8 +126,8 @@ private:
     core::BlindTestController blind_;
     std::vector<core::ExperimentPreset> presets_;
     std::optional<std::size_t> activePreset_;
-    render::SceneCameraInput freeCamera_;
-    render::SceneCameraInput scoreCamera_;
+    MotionCamera freeCamera_;
+    MotionCamera scoreCamera_;
     std::optional<double> lastLiveInputSec_;
     double displayHz_ = 0.0;
     double scoreTickSec_ = 0.0;
@@ -133,7 +146,7 @@ private:
     std::optional<core::LockPlan> blindLockPlan_;
     bool blindHuman_ = false;
     uint64_t blindMotionSeed_ = core::kDemoMotionSeed;
-    void UpdateLockPlan(ui::TargetLockState& state, bool entering = false);
+    void UpdateLockPlan(TargetLockState& state, bool entering = false);
     void BakeBlindLock();
     core::TimeNs DemoElapsed(double normalTimeSec) const;
     core::LockSample QueryDemoLock(core::TimeNs elapsed) const;
@@ -155,7 +168,7 @@ private:
     core::FluctuationMode blindFpsFluctuation_ = core::FluctuationMode::Async;
     double blindTestFps_ = 0.0;
     double blindRefFps_ = 0.0;
-    render::SceneCameraInput headTrackCamera_;
+    MotionCamera headTrackCamera_;
     double headTrackScore_ = 0.0;
     double headTrackOnHeadSec_ = 0.0;
     double headTrackTotalSec_ = 0.0;
@@ -169,7 +182,7 @@ private:
     FlickPhase flickPhase_ = FlickPhase::Idle;
     double flickStartSec_ = 0.0;
     core::FlickDemoParams flickParams_;
-    render::SceneCameraInput flickCamera_;
+    MotionCamera flickCamera_;
     bool flickLoop_ = false;
 };
 

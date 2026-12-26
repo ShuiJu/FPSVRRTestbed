@@ -1,6 +1,8 @@
 #pragma once
 
 #include "vrr/app/MotionExperiment.hpp"
+#include "vrr/app/SessionController.hpp"
+#include "vrr/ui/DebugConsoleUI.hpp"
 #include "vrr/app/Win32Window.hpp"
 #include "vrr/core/LoadModulator.hpp"
 #include "vrr/render/SyntheticGpuLoad.hpp"
@@ -48,6 +50,8 @@ public:
         bool blindHeadTrackPreview = false;
         bool humanLock = false;
         int scoreFixture = 0;
+        std::optional<Page> workbenchPage;
+        bool cancelPreview = false;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
@@ -72,6 +76,8 @@ public:
 
 private:
     struct CaptureResult {
+        uint64_t sessionId = 0;
+        std::filesystem::path csv;
         std::optional<double> flip;
         std::optional<double> displayStdDev;
         std::optional<double> animationError;
@@ -102,13 +108,24 @@ private:
     bool ApplyFluctuationMode(core::FluctuationMode mode, double targetAvgFps);
     void ClampToDisplayCeiling();
     void ApplyActions(ui::ConsoleActions actions, double timeSec);
+    void Dispatch(const LabCommand&, double timeSec);
+    bool RouteInput(double timeSec);
+    void StopActivity(Activity, double timeSec, bool focusLost);
+    void RestoreActivity(double timeSec);
+    void BrowseFile(FileMode, double timeSec);
+    void ExportReview();
+    bool BuildScoreReview(const core::ScoreDocument&);
+    void FreezeReview(size_t total);
+    void UpdatePractice(double timeSec);
+    ui::WorkbenchView MakeWorkbenchView() const;
+    LabConfig ReadConfig() const;
     void UpdateStimulus(double timeSec);
     void RecordFrameInterval();
     void StartCapture();
     void CollectCapture();
     void ExportCapture(bool json);
     void ExportBlindSession(bool json);
-    static CaptureResult Capture(std::stop_token stop, const std::filesystem::path& reportRoot);
+    static CaptureResult Capture(std::stop_token stop, const std::filesystem::path& reportRoot, uint64_t sessionId);
     void UpdateBoundScene();
 
     render::Dx12Context& ctx_;
@@ -119,6 +136,42 @@ private:
     latency::ILowLatencyBackend& backend_;
     ui::DebugConsoleUI console_;
     ui::ConsoleState state_;
+    SessionState session_;
+    RoutingState routing_;
+    struct ActivityBackup {
+        TargetLockState lock;
+        ui::UiCameraMode camera;
+        bool freeAim;
+    };
+    std::optional<ActivityBackup> activityBackup_;
+    struct CadenceBackup {
+        core::WarpOptions options;
+        core::FluctuationMode fluctuation;
+        std::vector<double> source;
+        std::string sourceLabel;
+        bool rawReplay, yawSector, useImportedWaveform;
+        int hitchFrames;
+    };
+    struct PresetBackup {
+        TargetLockState lock;
+        ui::UiCameraMode camera;
+        core::SyncMode sync;
+        render::LightingPreset lighting;
+        bool gpu;
+        std::optional<CadenceBackup> cadence;
+    };
+    std::optional<PresetBackup> presetBackup_;
+    std::string feedback_, presetDiff_, reportPath_;
+    core::LockPlan practiceHuman_;
+    ui::PracticeView practiceView_;
+    ui::ReviewSummary reviewSummary_;
+    std::string reviewReportName_;
+    std::vector<ui::PlotPoint> practiceSamples_;
+    bool reviewingScore_ = false;
+    double practiceElapsed_ = 0, practiceLast_ = 0, practiceSampleAt_ = 0, practiceHudAt_ = 0;
+    size_t practiceHits_ = 0, practiceCount_ = 0, practiceOffset_ = 0;
+    double practicePeak_ = 0;
+    bool screenshotShell_ = false;
     MotionExperiment motion_;
     std::filesystem::path reportRoot_;
     std::optional<RawInputSource> raw_;
@@ -133,6 +186,7 @@ private:
     double nextTelemetrySec_ = 0.0;
     uint64_t stimulusEpoch_ = 0;
     bool interactive_ = false;
+    bool initialFlick_ = false;
     bool visible_ = true;
     bool calibratedGpu_ = false;
     bool requestFlash_ = false;

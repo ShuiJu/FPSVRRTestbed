@@ -32,7 +32,7 @@ public:
     void Lose(int64_t tick, uint32_t quality);
     void DeviceChange(int64_t tick, HANDLE, bool arrival);
     void Mouse(int64_t tick, HANDLE, const RAWMOUSE&);
-    void Keyboard(int64_t tick, HANDLE, const RAWKEYBOARD&);
+    void Keyboard(int64_t tick, HANDLE, const RAWKEYBOARD&, bool shortcutModifier = false);
     uint64_t SnapshotHead() const { return head_.value.load(std::memory_order_acquire); }
     core::PacketBatch DrainPrefix(int64_t cut, uint64_t headExclusive);
     void DrainPrefix(int64_t cut, uint64_t headExclusive, core::PacketBatch&);
@@ -48,7 +48,7 @@ private:
     std::atomic<uint64_t> dropped_{}, state_{}; // generation above initial keys/buttons, armed and quality
     uint64_t generation_ = 0;
     uint32_t nextId_ = 1, mouse_ = 0, keyboard_ = 0, quality_ = 0;
-    uint8_t wasd_ = 0, buttons_ = 0, initialWasd_ = 0, initialButtons_ = 0;
+    uint8_t modifiers_ = 0, shortcutWasd_ = 0, wasd_ = 0, buttons_ = 0, initialWasd_ = 0, initialButtons_ = 0;
     int64_t lastTick_ = 0;
     std::atomic<bool> armed_{};
     void PublishState();
