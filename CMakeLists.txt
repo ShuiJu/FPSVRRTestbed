@@ -100,6 +100,14 @@ if(VRR_BUILD_TESTS)
         trajectory
     )
     if(VRR_BUILD_APP AND WIN32)
+        add_executable(vrr_console_contract tests/test_console_contract.cpp)
+        target_include_directories(vrr_console_contract PRIVATE include)
+        target_compile_definitions(vrr_console_contract PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+        target_compile_options(vrr_console_contract PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/W4 /fp:precise /utf-8 /permissive- /EHsc>
+        )
+        add_test(NAME console_contract COMMAND vrr_console_contract)
+
         target_sources(vrr_tests PRIVATE src/app/MotionExperiment.cpp tests/test_motion_experiment.cpp)
         target_sources(vrr_tests PRIVATE src/app/RawInputSource.cpp src/app/ReportPaths.cpp
             tests/test_raw_input.cpp tests/test_report_paths.cpp)
@@ -185,6 +193,16 @@ if(VRR_BUILD_APP AND WIN32)
         src/app/MotionExperiment.cpp
         src/app/main.cpp
         src/ui/DebugConsoleUI.cpp
+        src/ui/ConsoleTheme.cpp
+        src/ui/ConsoleWidgets.cpp
+        src/ui/WavePanel.cpp
+        src/ui/MotionPanel.cpp
+        src/ui/ScorePanel.cpp
+        src/ui/LatencyPanel.cpp
+        src/ui/MeasurementPanel.cpp
+        src/ui/BlindWizard.cpp
+        src/ui/VotePanel.cpp
+        src/ui/HudOverlay.cpp
     )
     target_link_libraries(FPSVRRTestbed PRIVATE vrr_render vrr_latency vrr_imgui ole32 comdlg32)
     target_compile_definitions(FPSVRRTestbed PRIVATE
