@@ -6,6 +6,7 @@
 #include "vrr/core/InputScore.hpp"
 #include "vrr/core/QuantileWarper.hpp"
 #include "vrr/core/TelemetryAnalyzer.hpp"
+#include "vrr/core/TargetTracking.hpp"
 #include "vrr/latency/ILowLatencyBackend.hpp"
 #include "vrr/render/OslttFlashOverlay.hpp"
 #include "vrr/render/ShootingRangeScene.hpp"
@@ -92,6 +93,33 @@ struct BlindTabState {
     std::string importedSourceName;
     double importedAvgFps = 0.0;
     bool importedRawReplay = false;
+    core::BlindCameraMode cameraMode = core::BlindCameraMode::ScoreSweep;
+};
+
+struct DisplayProjectionState {
+    double cs2FovDeg = core::kCs2DefaultFovDeg;
+    core::AspectRatioPreset aspect = core::AspectRatioPreset::Ratio16_9;
+    int viewportWidth = 1920;
+    int viewportHeight = 1080;
+};
+
+struct FlickDemoState {
+    core::MovingTargetId target = core::MovingTargetId::Near5m;
+    double durationSec = 0.50;
+    double accelWeight = 3.0;
+    double decelWeight = 1.0;
+    bool loop = false;
+    bool running = false;
+    std::string status;
+};
+
+struct TargetLockState {
+    bool enabled = false;
+    core::MovingTargetId target = core::MovingTargetId::Near5m;
+    double speedScale = 1.0;
+    double liveTargetX = 0.0;
+    double liveYawDeg = 0.0;
+    double livePitchDeg = 0.0;
 };
 
 struct ConsoleState {
@@ -100,6 +128,9 @@ struct ConsoleState {
     OsLttTabState osltt;
     ScoreTabState score;
     BlindTabState blind;
+    TargetLockState targetLock;
+    DisplayProjectionState projection;
+    FlickDemoState flick;
 };
 
 struct ConsoleActions {
@@ -115,6 +146,8 @@ struct ConsoleActions {
     bool capture = false;
     bool exportCsv = false;
     bool exportJson = false;
+    bool exportBlindCsv = false;
+    bool exportBlindJson = false;
     bool selectScore = false;
     bool playScore = false;
     bool stopScore = false;
@@ -124,6 +157,8 @@ struct ConsoleActions {
     bool startBlind = false;
     bool voteBlind = false;
     bool abortBlind = false;
+    bool triggerFlick = false;
+    bool stopFlick = false;
 };
 
 class DebugConsoleUI {

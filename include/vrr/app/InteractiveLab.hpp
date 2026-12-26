@@ -19,18 +19,36 @@ public:
 
     bool Initialize(std::string* outError);
     void StartInteraction(bool gpuCalibrationReady, double initialGpuMs);
-    void SelectScreenshot(std::optional<ui::ConsoleTab> tab, bool playback = false);
+    void ConfigureInitialProjection(double cs2FovDeg, core::AspectRatioPreset aspect);
+    void ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale);
+    void ConfigureInitialFlick(std::optional<core::MovingTargetId> target, double durationSec, double accelWeight,
+                               double decelWeight);
+    struct ScreenshotSetup {
+        std::optional<ui::ConsoleTab> tab;
+        bool playback = false;
+        std::optional<core::MovingTargetId> lockTarget;
+        double targetSpeedScale = 1.0;
+        double cs2FovDeg = core::kCs2DefaultFovDeg;
+        core::AspectRatioPreset aspect = core::AspectRatioPreset::Ratio16_9;
+        std::optional<core::MovingTargetId> landedFlickTarget;
+        bool crosshairOnly = false;
+    };
+    void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
     void Pace();
     void PrepareFrame(double timeSec, const RawInputSnapshot& input);
     void RenderConsole();
     bool IsBlack() const;
     bool AllowsOpticalOverlay() const;
-    bool ShowsIdleFlashPatch() const { return !visible_ || console_.ActiveTab() == ui::ConsoleTab::Scene; }
+    bool AllowsFlashTrigger() const;
+    bool ShowsIdleFlashPatch() const {
+        return AllowsFlashTrigger() && (!visible_ || console_.ActiveTab() == ui::ConsoleTab::Scene);
+    }
     bool WantsFlash() const { return requestFlash_; }
     bool IsMouseClaimed() const { return console_.WantsMouse(); }
     bool IsKeyboardClaimed() const { return console_.WantsKeyboard(); }
     double SceneTime(double normalTimeSec) const;
+    render::SceneCameraInput Camera(double sceneTimeSec) const;
     render::SceneCameraInput Camera() const;
 
 private:
@@ -66,6 +84,7 @@ private:
     void StartCapture();
     void CollectCapture();
     void ExportCapture(bool json);
+    void ExportBlindSession(bool json);
     static CaptureResult Capture(std::stop_token stop);
 
     render::Dx12Context& ctx_;
@@ -89,6 +108,7 @@ private:
     bool visible_ = true;
     bool calibratedGpu_ = false;
     bool requestFlash_ = false;
+    bool screenshotCrosshairOnly_ = false;
 };
 
 } // namespace vrr::app

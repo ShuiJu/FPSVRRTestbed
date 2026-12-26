@@ -176,6 +176,17 @@ if(VRR_BUILD_APP AND WIN32)
         cs2_rtss_reflex_100_235536.json
         cs2_rtss_async_100_235556.json
         cs2_rtss_async_100_235621.json
+        cs2_fpsmax_240_043529.json
+        cs2_rtss_async_240_043655.json
+        cs2_rtss_backedge_240_043620.json
+        cs2_rtss_frontedge_240_043635.json
+        cs2_casual_bottleneck_045030.json
+        cs2_gsync_vsync_reflex_auto457_044004.json
+        cs2_rtss_async_457_run1_044218.json
+        cs2_rtss_async_457_run2_044312.json
+        cs2_rtss_async_470_044117.json
+        cs2_rtss_async_490_044200.json
+        cs2_uncapped_740_043722.json
     )
     list(TRANSFORM VRR_SAMPLE_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/samples/")
     add_custom_command(TARGET FPSVRRTestbed POST_BUILD

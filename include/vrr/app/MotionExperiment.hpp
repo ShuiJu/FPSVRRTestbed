@@ -10,6 +10,8 @@
 
 namespace vrr::app {
 
+enum class FlickPhase { Idle, PreHold, Moving, PostHold, Finished };
+
 class MotionExperiment {
 public:
     explicit MotionExperiment(double refreshHz);
@@ -18,16 +20,28 @@ public:
     void Advance(ui::ConsoleState& state, double nowSec);
     void ReadInput(ui::ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
                    uint8_t wasd, bool allowMouse, bool triggerScore);
+    void SetDeterministicSceneTime(bool enabled);
 
     bool SuppressesConsole() const;
     bool MasksScene() const;
     bool PlaysBlind() const;
     bool AwaitsVote() const;
+    bool IsScorePlaying() const;
     const core::ExperimentPreset* ActivePreset() const;
     std::optional<core::SyncMode> StimulusSync() const;
-    render::SceneCameraInput Camera() const;
+    render::SceneCameraInput Camera(double sceneTimeSec) const;
+    render::SceneCameraInput Camera() const { return Camera(lastSceneTimeSec_); }
     double SceneTime(double normalTimeSec) const;
     uint64_t StimulusEpoch() const;
+    const std::vector<core::TrialSpec>& BlindTrials() const { return blind_.GetTrials(); }
+    const core::BlindSessionExportMeta& LastBlindMeta() const { return lastBlindMeta_; }
+    bool IsTargetLockActive() const { return targetLockEnabled_; }
+    bool IsFlickActive() const {
+        return flickPhase_ == FlickPhase::PreHold || flickPhase_ == FlickPhase::Moving ||
+               flickPhase_ == FlickPhase::PostHold;
+    }
+    FlickPhase GetFlickPhase() const { return flickPhase_; }
+    core::AspectRatioPreset BlindAspectPreset() const { return blindAspectPreset_; }
 
 private:
     void ApplyScore(ui::ScoreTabState& state, const ui::ConsoleActions& actions, double nowSec);
@@ -39,6 +53,13 @@ private:
     void AdvanceScoreMovement(double fromSec, double toSec);
     void AdvanceBlind(double nowSec);
     void SyncBlindState(ui::BlindTabState& state) const;
+    void SetTargetLockEnabled(ui::ConsoleState& state, bool enabled, double nowSec);
+    void DisableTargetLockInternal(double sceneTimeSec);
+    void StartFlick(ui::ConsoleState& state, double nowSec);
+    void StopFlick(ui::ConsoleState& state);
+    void CancelFlick(ui::ConsoleState& state);
+    void AdvanceFlick(ui::ConsoleState& state, double nowSec);
+    double BlindSegmentDuration() const;
 
     core::InputScoreData selectedScore_;
     core::InputScoreData recording_;
@@ -50,6 +71,7 @@ private:
     render::SceneCameraInput freeCamera_;
     render::SceneCameraInput scoreCamera_;
     std::optional<double> lastLiveInputSec_;
+    double displayHz_ = 0.0;
     double scoreTickSec_ = 0.0;
     double recordStartSec_ = 0.0;
     double blindTickSec_ = 0.0;
@@ -60,6 +82,28 @@ private:
     core::PlaybackMode playbackMode_ = core::PlaybackMode::SmoothSpline;
     int downsampleHz_ = 0;
     bool freeAim_ = false;
+    bool targetLockEnabled_ = false;
+    core::MovingTargetId lockTarget_ = core::MovingTargetId::Near5m;
+    double targetSpeedScale_ = 1.0;
+    double lockEyeX_ = 0.0;
+    double lockEyeZ_ = 0.0;
+    double lastLockedYawDeg_ = 0.0;
+    double lastLockedPitchDeg_ = 0.0;
+    double targetAnimTimeSec_ = 0.0;
+    std::optional<double> lastTargetTickSec_;
+    double lastSceneTimeSec_ = 0.0;
+    bool deterministicSceneTime_ = false;
+    core::MovingTargetId blindTarget_ = core::MovingTargetId::Near5m;
+    double blindTargetSpeedScale_ = 1.0;
+    core::BlindCameraMode blindCameraMode_ = core::BlindCameraMode::ScoreSweep;
+    core::FlickDemoParams blindFlickParams_;
+    core::AspectRatioPreset blindAspectPreset_ = core::AspectRatioPreset::Ratio16_9;
+    core::BlindSessionExportMeta lastBlindMeta_;
+    FlickPhase flickPhase_ = FlickPhase::Idle;
+    double flickStartSec_ = 0.0;
+    core::FlickDemoParams flickParams_;
+    render::SceneCameraInput flickCamera_;
+    bool flickLoop_ = false;
 };
 
 } // namespace vrr::app

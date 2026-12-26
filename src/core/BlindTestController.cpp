@@ -2,7 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <locale>
+#include <nlohmann/json.hpp>
 #include <random>
+#include <sstream>
+#include <string>
 
 namespace vrr::core {
 
@@ -416,6 +421,194 @@ BlindAnalysisSummary BlindTestController::Analyze() const {
     }
     s.orderBiasWarning = (std::abs(s.orderBiasBRatio - 0.5) > 0.25) && (s.catchTrials >= 4);
     return s;
+}
+
+namespace {
+
+std::string CsvEscape(const std::string& value) {
+    bool needsQuote = false;
+    for (char c : value) {
+        if (c == ',' || c == '"' || c == '\r' || c == '\n') {
+            needsQuote = true;
+            break;
+        }
+    }
+    if (!needsQuote) return value;
+    std::string out;
+    out.reserve(value.size() + 2);
+    out.push_back('"');
+    for (char c : value) {
+        if (c == '"') out.push_back('"');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string CsvDouble(double v) {
+    if (!std::isfinite(v)) return std::string();
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::setprecision(15) << v;
+    return oss.str();
+}
+
+std::string CsvBool(bool b) { return b ? "1" : "0"; }
+
+std::string CsvSyncMode(SyncMode m) { return std::to_string(static_cast<int>(m)); }
+
+std::string CsvProtocol(BlindProtocol p) { return p == BlindProtocol::TwoAFC ? "TwoAFC" : "ABX"; }
+
+nlohmann::json JsonFiniteDouble(double v) {
+    if (!std::isfinite(v)) return nullptr;
+    return v;
+}
+
+std::string JsonSyncMode(SyncMode m) {
+    switch (m) {
+    case SyncMode::VRR_VSyncOn:
+        return "VRR_VSyncOn";
+    case SyncMode::Fixed_VSyncOff_Tearing:
+        return "Fixed_VSyncOff_Tearing";
+    case SyncMode::Fixed_VSyncOn:
+        return "Fixed_VSyncOn";
+    case SyncMode::Fixed_FastSync_Sim:
+        return "Fixed_FastSync_Sim";
+    }
+    return "Unknown";
+}
+
+std::string JsonProtocol(BlindProtocol p) { return p == BlindProtocol::TwoAFC ? "TwoAFC" : "ABX"; }
+
+BlindCameraMode EffectiveCameraMode(const BlindSessionExportMeta& meta) {
+    if (meta.cameraMode == BlindCameraMode::ScoreSweep && meta.useTargetLock) {
+        return BlindCameraMode::TargetLock;
+    }
+    return meta.cameraMode;
+}
+
+std::string CameraModeToken(BlindCameraMode mode) {
+    switch (mode) {
+    case BlindCameraMode::ScoreSweep: return "score_sweep";
+    case BlindCameraMode::TargetLock: return "target_lock";
+    case BlindCameraMode::SingleFlick: return "single_flick";
+    }
+    return "score_sweep";
+}
+
+} // namespace
+
+std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
+                                  const BlindAnalysisSummary& summary,
+                                  const BlindSessionExportMeta& meta) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << "trial_index,is_catch_trial,vrr_is_a,mode_a,mode_b,mode_x,answered,chosen_index,chose_vrr_or_correct,"
+           "rating_a,rating_b,protocol,seed,display_hz,preset_name,waveform_source,raw_replay,camera_mode,target_label,"
+           "target_speed_scale,flick_target,flick_duration_sec,flick_accel_weight,flick_decel_weight,cs2_fov_deg,"
+           "aspect_ratio,stimulus_duration_sec,total_trials,real_trials,catch_trials,catch_ratio,successes,"
+           "accuracy,one_sided_p,two_sided_p,significant_two_sided_05,d_prime,order_bias_b_ratio,order_bias_warning\n";
+
+    const std::string protocolCol = CsvEscape(CsvProtocol(meta.protocol));
+    const std::string seedCol = std::to_string(meta.seed);
+    const std::string displayCol = CsvDouble(meta.displayHz);
+    const std::string presetCol = CsvEscape(meta.presetName);
+    const std::string waveformCol = CsvEscape(meta.waveformSource);
+    const std::string rawReplayCol = CsvBool(meta.importedRawReplay);
+    const std::string cameraCol = CsvEscape(CameraModeToken(EffectiveCameraMode(meta)));
+    const std::string targetLabelCol = CsvEscape(meta.targetLabel);
+    const std::string targetSpeedCol = CsvDouble(meta.targetSpeedScale);
+    const std::string flickTargetCol = CsvEscape(meta.flickTargetLabel);
+    const std::string flickDurationCol = CsvDouble(meta.flickDurationSec);
+    const std::string flickAccelCol = CsvDouble(meta.flickAccelWeight);
+    const std::string flickDecelCol = CsvDouble(meta.flickDecelWeight);
+    const std::string cs2FovCol = CsvDouble(meta.cs2FovDeg);
+    const std::string aspectCol = CsvEscape(meta.aspectRatio);
+    const std::string stimulusDurationCol = CsvDouble(meta.stimulusDurationSec);
+    const std::string summaryTail = std::to_string(summary.totalTrials) + "," + std::to_string(summary.realTrials) +
+                                    "," + std::to_string(summary.catchTrials) + "," + CsvDouble(summary.catchRatio) + "," +
+                                    std::to_string(summary.binomial.successes) + "," +
+                                    CsvDouble(summary.binomial.accuracy) + "," + CsvDouble(summary.binomial.oneSidedP) +
+                                    "," + CsvDouble(summary.binomial.twoSidedP) + "," +
+                                    CsvBool(summary.binomial.significantTwoSided05) + "," + CsvDouble(summary.dPrime) +
+                                    "," + CsvDouble(summary.orderBiasBRatio) + "," + CsvBool(summary.orderBiasWarning);
+
+    for (const auto& t : trials) {
+        out << t.trialIndex << "," << CsvBool(t.isCatchTrial) << "," << CsvBool(t.vrrIsA) << ","
+            << CsvSyncMode(t.modeA) << "," << CsvSyncMode(t.modeB) << "," << CsvSyncMode(t.modeX) << ","
+            << CsvBool(t.answered) << "," << t.chosenIndex << "," << CsvBool(t.choseVrrOrCorrect) << "," << t.ratingA
+            << "," << t.ratingB << "," << protocolCol << "," << seedCol << "," << displayCol << "," << presetCol << ","
+            << waveformCol << "," << rawReplayCol << "," << cameraCol << "," << targetLabelCol << "," << targetSpeedCol
+            << "," << flickTargetCol << "," << flickDurationCol << "," << flickAccelCol << "," << flickDecelCol << ","
+            << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << "\n";
+    }
+    if (trials.empty()) {
+        out << ",,,,,,,,,,,," << protocolCol << "," << seedCol << "," << displayCol << "," << presetCol << ","
+            << waveformCol << "," << rawReplayCol << "," << cameraCol << "," << targetLabelCol << "," << targetSpeedCol
+            << "," << flickTargetCol << "," << flickDurationCol << "," << flickAccelCol << "," << flickDecelCol << ","
+            << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << "\n";
+    }
+    return out.str();
+}
+
+std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
+                                   const BlindAnalysisSummary& summary,
+                                   const BlindSessionExportMeta& meta) {
+    nlohmann::json root;
+    root["meta"] = {
+        {"protocol", JsonProtocol(meta.protocol)},
+        {"seed", meta.seed},
+        {"displayHz", JsonFiniteDouble(meta.displayHz)},
+        {"stimulusDurationSec", JsonFiniteDouble(meta.stimulusDurationSec)},
+        {"presetName", meta.presetName},
+        {"useImportedWaveform", meta.useImportedWaveform},
+        {"waveformSource", meta.waveformSource},
+        {"importedRawReplay", meta.importedRawReplay},
+        {"importedAvgFps", JsonFiniteDouble(meta.importedAvgFps)},
+        {"useTargetLock", meta.useTargetLock},
+        {"targetLabel", meta.targetLabel},
+        {"targetSpeedScale", JsonFiniteDouble(meta.targetSpeedScale)},
+        {"camera_mode", CameraModeToken(EffectiveCameraMode(meta))},
+        {"flick_target", meta.flickTargetLabel},
+        {"flick_duration_sec", JsonFiniteDouble(meta.flickDurationSec)},
+        {"flick_accel_weight", JsonFiniteDouble(meta.flickAccelWeight)},
+        {"flick_decel_weight", JsonFiniteDouble(meta.flickDecelWeight)},
+        {"cs2_fov_deg", JsonFiniteDouble(meta.cs2FovDeg)},
+        {"aspect_ratio", meta.aspectRatio},
+    };
+    root["summary"] = {
+        {"totalTrials", summary.totalTrials},
+        {"realTrials", summary.realTrials},
+        {"catchTrials", summary.catchTrials},
+        {"catchRatio", JsonFiniteDouble(summary.catchRatio)},
+        {"successes", summary.binomial.successes},
+        {"binomialTrials", summary.binomial.trials},
+        {"accuracy", JsonFiniteDouble(summary.binomial.accuracy)},
+        {"oneSidedP", JsonFiniteDouble(summary.binomial.oneSidedP)},
+        {"twoSidedP", JsonFiniteDouble(summary.binomial.twoSidedP)},
+        {"significantTwoSided05", summary.binomial.significantTwoSided05},
+        {"dPrime", JsonFiniteDouble(summary.dPrime)},
+        {"orderBiasBRatio", JsonFiniteDouble(summary.orderBiasBRatio)},
+        {"orderBiasWarning", summary.orderBiasWarning},
+    };
+    nlohmann::json trialArray = nlohmann::json::array();
+    for (const auto& t : trials) {
+        trialArray.push_back({
+            {"trialIndex", t.trialIndex},
+            {"isCatchTrial", t.isCatchTrial},
+            {"vrrIsA", t.vrrIsA},
+            {"modeA", JsonSyncMode(t.modeA)},
+            {"modeB", JsonSyncMode(t.modeB)},
+            {"modeX", JsonSyncMode(t.modeX)},
+            {"answered", t.answered},
+            {"chosenIndex", t.chosenIndex},
+            {"choseVrrOrCorrect", t.choseVrrOrCorrect},
+            {"ratingA", t.ratingA},
+            {"ratingB", t.ratingB},
+        });
+    }
+    root["trials"] = trialArray;
+    return root.dump(2) + "\n";
 }
 
 } // namespace vrr::core

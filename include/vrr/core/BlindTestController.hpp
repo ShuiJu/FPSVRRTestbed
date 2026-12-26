@@ -10,6 +10,7 @@ namespace vrr::core {
 
 enum class BlindProtocol { TwoAFC, ABX };
 enum class BlindPhase { Idle, MaskA, PlayA, MaskB, PlayB, MaskX, PlayX, AwaitResponse, Complete };
+enum class BlindCameraMode : int { ScoreSweep = 0, TargetLock = 1, SingleFlick = 2 };
 
 struct TrialSpec {
     int trialIndex = 0;
@@ -53,6 +54,28 @@ struct BlindAnalysisSummary {
     bool orderBiasWarning = false;
 };
 
+struct BlindSessionExportMeta {
+    BlindProtocol protocol = BlindProtocol::TwoAFC;
+    uint32_t seed = 0;
+    double displayHz = 0.0;
+    double stimulusDurationSec = 0.0;
+    std::string presetName;
+    bool useImportedWaveform = false;
+    std::string waveformSource;
+    bool importedRawReplay = false;
+    double importedAvgFps = 0.0;
+    bool useTargetLock = false;
+    std::string targetLabel;
+    double targetSpeedScale = 1.0;
+    BlindCameraMode cameraMode = BlindCameraMode::ScoreSweep;
+    std::string flickTargetLabel;
+    double flickDurationSec = 0.5;
+    double flickAccelWeight = 3.0;
+    double flickDecelWeight = 1.0;
+    double cs2FovDeg = 90.0;
+    std::string aspectRatio = "16:9";
+};
+
 struct ExperimentPreset {
     ExperimentId id = ExperimentId::Exp1;
     std::string name;
@@ -72,6 +95,12 @@ BinomialTestResult ComputeExactBinomialTest(int successes, int trials);
 double ComputeDPrime2AFC(int hits, int totalRealTrials);
 LinearRegressionResult ComputeLinearRegression(const std::vector<double>& x, const std::vector<double>& y);
 std::vector<ExperimentPreset> CreateExperimentPresetsForDisplay(double displayHz);
+std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
+                                  const BlindAnalysisSummary& summary,
+                                  const BlindSessionExportMeta& meta);
+std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
+                                   const BlindAnalysisSummary& summary,
+                                   const BlindSessionExportMeta& meta);
 
 class BlindTestController {
 public:

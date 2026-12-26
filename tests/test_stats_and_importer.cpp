@@ -296,8 +296,9 @@ VRR_TEST(stats_and_importer, clean_cs2_100fps_samples) {
         "cs2_rtss_reflex_100_235536.json",
     };
     const std::filesystem::path samples(u8"" VRR_SAMPLES_DIR);
-    VRR_CHECK(std::size(kBuiltinCaptureSamples) == std::size(expectedFiles));
-    if (std::size(kBuiltinCaptureSamples) != std::size(expectedFiles)) return;
+    VRR_CHECK(std::size(kBuiltinCaptureSamples) == 16);
+    VRR_CHECK(kQuickBuiltinSampleCount == 3);
+    VRR_CHECK(kQuickBuiltinSampleCount == std::size(expectedFiles));
     for (size_t i = 0; i < std::size(expectedFiles); ++i) {
         VRR_CHECK(kBuiltinCaptureSamples[i].filename == expectedFiles[i]);
         VRR_CHECK(std::filesystem::is_regular_file(samples / kBuiltinCaptureSamples[i].filename));
@@ -326,6 +327,37 @@ VRR_TEST(stats_and_importer, clean_cs2_100fps_samples) {
         std::printf("  %s: %zu frames; P1=%.2f, low1-avg=%.2f, sd=%.4f ms, range=[%.4f, %.4f] ms, extreme=%zu\n",
                     expectedFiles[i].data(), stats.count, stats.low1P1Fps, stats.low1AverageFps, stats.stdDevMs,
                     stats.minMs, stats.maxMs, static_cast<size_t>(extremes));
+    }
+}
+
+VRR_TEST(stats_and_importer, all_16_builtin_samples_load) {
+    constexpr double expectedAvgFps[] = {
+        100.0, 100.0, 100.0, 100.0, 100.0, 240.0, 240.0, 240.0,
+        240.0, 392.0, 457.0, 457.0, 457.0, 470.0, 490.0, 740.0,
+    };
+    const std::filesystem::path samples(u8"" VRR_SAMPLES_DIR);
+    VRR_CHECK(std::size(kBuiltinCaptureSamples) == 16);
+    VRR_CHECK(std::size(expectedAvgFps) == 16);
+    if (std::size(kBuiltinCaptureSamples) != 16) return;
+    for (size_t i = 0; i < std::size(kBuiltinCaptureSamples); ++i) {
+        const auto& sample = kBuiltinCaptureSamples[i];
+        const auto path = samples / sample.filename;
+        VRR_CHECK(std::filesystem::is_regular_file(path));
+        if (!std::filesystem::is_regular_file(path)) continue;
+        const ImportResult imported = ReadBomCapture(path);
+        VRR_CHECK(imported.ok);
+        if (!imported.ok) continue;
+        const auto& frames = imported.data.msBetweenPresents;
+        VRR_CHECK(!frames.empty());
+        if (frames.empty()) continue;
+        const bool allValid = std::all_of(frames.begin(), frames.end(), [](double ms) {
+            return std::isfinite(ms) && ms > 0.0;
+        });
+        VRR_CHECK(allValid);
+        const auto stats = ComputeFrametimeStats(frames);
+        VRR_CHECK(std::isfinite(stats.avgFps) && stats.avgFps > 0.0);
+        VRR_CHECK(std::abs(stats.avgFps - expectedAvgFps[i]) / expectedAvgFps[i] < 0.05);
+        std::printf("  [%02zu] %s -> %zu frames, avg=%.2f FPS\n", i, sample.filename, frames.size(), stats.avgFps);
     }
 }
 

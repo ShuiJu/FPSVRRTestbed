@@ -102,6 +102,10 @@ bool InteractiveLab::Initialize(std::string* outError) {
     state_.osltt.lighting = scene_.GetLightingPreset();
     state_.osltt.flash = overlay_.GetConfig();
     state_.osltt.viewportHeight = static_cast<int>(ctx_.GetHeight());
+    state_.projection.cs2FovDeg = scene_.GetCs2FovDeg();
+    state_.projection.aspect = scene_.GetAspectRatioPreset();
+    state_.projection.viewportWidth = static_cast<int>(ctx_.GetWidth());
+    state_.projection.viewportHeight = static_cast<int>(ctx_.GetHeight());
     state_.latency.sync = ctx_.GetSyncMode();
     state_.latency.mode = backend_.GetMode();
     state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
@@ -116,6 +120,7 @@ void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGp
     interactive_ = true;
     visible_ = true;
     calibratedGpu_ = gpuCalibrationReady;
+    motion_.SetDeterministicSceneTime(false);
     state_.wave.gpuBound = gpuCalibrationReady && initialGpuMs > 0.0;
     if (initialGpuMs > 0.0) state_.wave.gpuTargetMs = std::clamp(initialGpuMs, 0.5, 12.0);
     if (!gpuCalibrationReady) state_.wave.status = "GPU 负载校准失败，当前仅使用 CPU 步调。";
@@ -123,18 +128,64 @@ void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGp
     state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
 }
 
-void InteractiveLab::SelectScreenshot(std::optional<ui::ConsoleTab> tab, bool playback) {
-    visible_ = tab.has_value();
-    if (tab) console_.SelectTab(*tab);
-    if (tab == ui::ConsoleTab::Blind) state_.blind.useImportedWaveform = !wave_.source.empty();
-    console_.SkipFrame();
+void InteractiveLab::ConfigureInitialProjection(double cs2FovDeg, core::AspectRatioPreset aspect) {
+    const double fov = std::isfinite(cs2FovDeg) ? core::Clamp(cs2FovDeg, core::kCs2MinFovDeg, core::kCs2MaxFovDeg)
+                                                : core::kCs2DefaultFovDeg;
+    state_.projection.cs2FovDeg = fov;
+    state_.projection.aspect = aspect;
+    scene_.SetProjection(fov, aspect);
+}
+
+void InteractiveLab::ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale) {
+    state_.targetLock.speedScale = std::clamp(speedScale, 0.25, 4.0);
+    if (!target) return;
+    state_.targetLock.target = *target;
+    state_.targetLock.enabled = true;
+    motion_.Apply(state_, {}, 0.0);
+}
+
+void InteractiveLab::ConfigureInitialFlick(std::optional<core::MovingTargetId> target, double durationSec,
+                                           double accelWeight, double decelWeight) {
+    if (!target) return;
+    state_.flick.target = *target;
+    state_.flick.durationSec = std::isfinite(durationSec) ? core::Clamp(durationSec, 0.10, 3.00) : 0.50;
+    state_.flick.accelWeight = std::isfinite(accelWeight) ? core::Clamp(accelWeight, 0.25, 10.0) : 3.0;
+    state_.flick.decelWeight = std::isfinite(decelWeight) ? core::Clamp(decelWeight, 0.25, 10.0) : 1.0;
     ui::ConsoleActions actions;
-    actions.playScore = playback;
-    actions.stopScore = !playback;
+    actions.triggerFlick = true;
     motion_.Apply(state_, actions, 0.0);
 }
 
+void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
+    visible_ = setup.tab.has_value();
+    if (setup.tab) console_.SelectTab(*setup.tab);
+    if (setup.tab == ui::ConsoleTab::Blind) state_.blind.useImportedWaveform = !wave_.source.empty();
+    console_.SkipFrame();
+    motion_.SetDeterministicSceneTime(true);
+
+    ConfigureInitialProjection(setup.cs2FovDeg, setup.aspect);
+    screenshotCrosshairOnly_ = setup.crosshairOnly;
+    state_.targetLock.enabled = false;
+    if (motion_.IsTargetLockActive()) motion_.Apply(state_, {}, 0.0);
+    motion_.Apply(state_, {.stopScore = true, .stopFlick = true}, 0.0);
+    state_.flick = {};
+    state_.targetLock.target = setup.lockTarget.value_or(core::MovingTargetId::Near5m);
+    ConfigureInitialTargetLock(setup.lockTarget, setup.targetSpeedScale);
+    if (setup.landedFlickTarget) {
+        state_.flick.target = *setup.landedFlickTarget;
+        const core::FlickDemoParams params;
+        motion_.Apply(state_, {.triggerFlick = true}, -(params.preHoldSec + params.durationSec + params.postHoldSec));
+        motion_.Advance(state_, 0.0);
+    } else if (setup.playback) {
+        motion_.Apply(state_, {.playScore = true}, 0.0);
+    }
+}
+
 bool InteractiveLab::LoadBuiltinSample(size_t index) {
+    if (index >= std::size(kBuiltinCaptureSamples)) {
+        state_.wave.status = "内置样本索引无效。";
+        return false;
+    }
     const auto& sample = kBuiltinCaptureSamples[index];
     const auto path = ResolveSamplePath(sample.filename);
     if (path.empty()) {
@@ -271,6 +322,10 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
     if (actions.capture) StartCapture();
     if (actions.exportCsv) ExportCapture(false);
     if (actions.exportJson) ExportCapture(true);
+    if ((actions.exportBlindCsv || actions.exportBlindJson) && !motion_.ActivePreset() &&
+        state_.blind.result.has_value()) {
+        ExportBlindSession(actions.exportBlindJson);
+    }
     if (actions.startBlind && state_.blind.preset == 4 && !calibratedGpu_) {
         state_.blind.status = "此预设需要已校准的 GPU 负载，无法开始实验。";
         actions.startBlind = false;
@@ -370,6 +425,17 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
     }
 
     if (!activeBlind && !motion_.ActivePreset()) {
+        if (!console_.WantsKeyboard() && !motion_.IsScorePlaying()) {
+            if (window_.WasKeyPressed('K')) {
+                const bool stop = motion_.IsFlickActive();
+                ApplyActions({.triggerFlick = !stop, .stopFlick = stop}, timeSec);
+            } else if (window_.WasKeyPressed('L')) {
+                state_.targetLock.enabled = !state_.targetLock.enabled;
+                ApplyActions({}, timeSec);
+            } else if (motion_.IsFlickActive() && window_.WasKeyPressed(VK_SPACE)) {
+                ApplyActions({.playScore = true}, timeSec);
+            }
+        }
         if (!console_.WantsKeyboard()) {
             if (window_.WasKeyPressed('1')) state_.osltt.lighting = render::LightingPreset::BrightNeutral;
             if (window_.WasKeyPressed('2')) state_.osltt.lighting = render::LightingPreset::DarkStress;
@@ -380,6 +446,7 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
                                 console_.ActiveTab() == ui::ConsoleTab::Score;
         motion_.ReadInput(state_.score, timeSec, input, keyboard ? HeldMovementKeys(window_) : uint8_t{0},
                           mouse, scoreClick || (keyboard && window_.WasKeyPressed(VK_SPACE)));
+        state_.targetLock.enabled = motion_.IsTargetLockActive();
     }
     if (motion_.SuppressesConsole()) console_.SkipFrame();
     window_.SetClientCursorHidden(motion_.SuppressesConsole() || (!visible_ && !motion_.AwaitsVote()));
@@ -391,11 +458,19 @@ void InteractiveLab::RenderConsole() { console_.Render(ctx_); }
 bool InteractiveLab::IsBlack() const { return interactive_ && motion_.MasksScene(); }
 
 bool InteractiveLab::AllowsOpticalOverlay() const {
-    return motion_.ActivePreset() == nullptr && !motion_.SuppressesConsole();
+    return motion_.ActivePreset() == nullptr && (!motion_.SuppressesConsole() || motion_.IsFlickActive());
+}
+
+bool InteractiveLab::AllowsFlashTrigger() const {
+    return AllowsOpticalOverlay() && !motion_.IsFlickActive() && !screenshotCrosshairOnly_;
 }
 
 double InteractiveLab::SceneTime(double normalTimeSec) const {
     return motion_.SceneTime(normalTimeSec);
+}
+
+render::SceneCameraInput InteractiveLab::Camera(double sceneTimeSec) const {
+    return motion_.Camera(sceneTimeSec);
 }
 
 render::SceneCameraInput InteractiveLab::Camera() const { return motion_.Camera(); }
@@ -406,6 +481,11 @@ void InteractiveLab::Pace() {
 
 void InteractiveLab::UpdateStimulus(double timeSec) {
     const auto* preset = motion_.ActivePreset();
+    if (preset) {
+        scene_.SetProjection(motion_.LastBlindMeta().cs2FovDeg, motion_.BlindAspectPreset());
+    } else {
+        scene_.SetProjection(state_.projection.cs2FovDeg, state_.projection.aspect);
+    }
     const auto epoch = motion_.StimulusEpoch();
     const bool black = motion_.MasksScene();
     const bool playBlind = motion_.PlaysBlind();
@@ -441,7 +521,7 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
         return;
     }
 
-    const auto pose = motion_.Camera();
+    const auto pose = motion_.Camera(SceneTime(timeSec));
     auto& tab = state_.wave;
     double interval = 0.0;
     if (playBlind) {
@@ -557,6 +637,26 @@ void InteractiveLab::CollectCapture() {
     tab.untilDisplayedMs = result.displayLatency;
     tab.captureAvailable = true;
     tab.status = "采集完成，原始数据已写入 reports/presentmon-5s.csv。";
+}
+
+void InteractiveLab::ExportBlindSession(bool json) {
+    auto& tab = state_.blind;
+    if (!tab.result) return;
+    const char* file = json ? "blind-session.json" : "blind-session.csv";
+    const auto dir = std::filesystem::path(VRR_REPORT_DIR);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        tab.status = "无法创建报告目录：" + ec.message();
+        return;
+    }
+    const auto& trials = motion_.BlindTrials();
+    const std::string payload = json ? core::FormatBlindSessionJson(trials, *tab.result, motion_.LastBlindMeta())
+                                     : core::FormatBlindSessionCsv(trials, *tab.result, motion_.LastBlindMeta());
+    std::ofstream out(dir / file, std::ios::binary);
+    out << payload;
+    out.close();
+    tab.status = out ? std::string("盲测结果已导出至 reports/") + file : "无法写出盲测结果文件。";
 }
 
 void InteractiveLab::ExportCapture(bool json) {

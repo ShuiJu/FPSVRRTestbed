@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "vrr/core/InputScore.hpp"
+#include "vrr/core/TargetTracking.hpp"
 #include "vrr/render/Dx12Context.hpp"
 
 namespace vrr::render {
@@ -32,6 +33,12 @@ public:
     uint32_t GetMsaaSampleCount() const { return msaaSampleCount_; }
     LightingPreset GetLightingPreset() const { return lightingPreset_; }
     void SetLightingPreset(LightingPreset p) { lightingPreset_ = p; }
+    void SetProjection(double cs2FovDeg, core::AspectRatioPreset aspect) {
+        cs2FovDeg_ = core::Clamp(cs2FovDeg, core::kCs2MinFovDeg, core::kCs2MaxFovDeg);
+        aspectPreset_ = aspect;
+    }
+    double GetCs2FovDeg() const { return cs2FovDeg_; }
+    core::AspectRatioPreset GetAspectRatioPreset() const { return aspectPreset_; }
     std::string GetLastError() const { return lastError_; }
 
     // Records the whole visible pass into ctx's current command list. The back buffer is
@@ -70,6 +77,8 @@ private:
     MsaaResources* msaa_ = nullptr;
     uint32_t msaaSampleCount_ = 4;
     LightingPreset lightingPreset_ = LightingPreset::BrightNeutral;
+    double cs2FovDeg_ = core::kCs2DefaultFovDeg;
+    core::AspectRatioPreset aspectPreset_ = core::AspectRatioPreset::Ratio16_9;
     std::vector<Vertex> vertices_;
     std::string lastError_;
     bool initialized_ = false;

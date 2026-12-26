@@ -128,10 +128,13 @@ void OslttFlashOverlay::DrawQuad(Dx12Context& ctx, float x0px, float y0px, float
     cmd->DrawInstanced(6, 1, 0, 0);
 }
 
-void OslttFlashOverlay::Render(Dx12Context& ctx, bool showIdlePatch) {
-    const bool white = IsFlashWhite();
-    const bool drawFlash = white || showIdlePatch;
-    if (!initialized_ || !config_.enabled || (!drawFlash && !config_.drawCrosshair)) return;
+void OslttFlashOverlay::Render(Dx12Context& ctx, DrawMode mode) {
+    const bool crosshairOnly = mode == DrawMode::CrosshairOnly;
+    if (!initialized_ || (!crosshairOnly && !config_.enabled)) return;
+    const bool white = !crosshairOnly && IsFlashWhite();
+    const bool drawFlash = white || mode == DrawMode::IdlePatch;
+    const bool drawCrosshair = crosshairOnly || config_.drawCrosshair;
+    if (!drawFlash && !drawCrosshair) return;
     ID3D12GraphicsCommandList* cmd = ctx.GetCommandList();
     const uint32_t w = ctx.GetWidth();
     const uint32_t h = ctx.GetHeight();
@@ -156,7 +159,7 @@ void OslttFlashOverlay::Render(Dx12Context& ctx, bool showIdlePatch) {
                  static_cast<float>(config_.x + config_.width), static_cast<float>(fy + config_.height), color);
     }
 
-    if (config_.drawCrosshair) {
+    if (drawCrosshair) {
         const float cx = static_cast<float>(w) * 0.5f;
         const float cy = static_cast<float>(h) * 0.5f;
         const float th = static_cast<float>(config_.crosshairThickness);

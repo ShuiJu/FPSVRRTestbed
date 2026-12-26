@@ -280,11 +280,33 @@ void WaveformSource(WaveformTabState& s, ConsoleActions& actions) {
     const auto& samples = core::kBuiltinCaptureSamples;
     {
         float labelWidth = 0.0f;
-        for (const auto& sample : samples) labelWidth = std::max(labelWidth, ImGui::CalcTextSize(sample.label).x);
+        for (size_t i = 0; i < core::kQuickBuiltinSampleCount; ++i) {
+            labelWidth = std::max(labelWidth, ImGui::CalcTextSize(samples[i].label).x);
+        }
         const float buttonWidth = labelWidth + 2.0f * ImGui::GetStyle().FramePadding.x + 1.0f;
-        ButtonRow row(buttonWidth / ImGui::GetFontSize(), IM_ARRAYSIZE(samples));
-        for (int i = 0; i < IM_ARRAYSIZE(samples); ++i) {
-            if (row.Button(samples[i].label, s.sourceLabel == samples[i].label)) actions.loadBuiltinSample = i;
+        ButtonRow row(buttonWidth / ImGui::GetFontSize(), static_cast<int>(core::kQuickBuiltinSampleCount));
+        for (size_t i = 0; i < core::kQuickBuiltinSampleCount; ++i) {
+            if (row.Button(samples[i].label, s.sourceLabel == samples[i].label)) {
+                actions.loadBuiltinSample = static_cast<int>(i);
+            }
+        }
+    }
+    {
+        const char* preview = "选择内置样本…";
+        for (const auto& sample : samples) {
+            if (s.sourceLabel == sample.label) {
+                preview = sample.label;
+                break;
+            }
+        }
+        Field("全部内置实测样本（16 份）");
+        if (ImGui::BeginCombo("##allBuiltinSamples", preview)) {
+            for (int i = 0; i < static_cast<int>(std::size(samples)); ++i) {
+                const bool selected = (s.sourceLabel == samples[i].label);
+                if (ImGui::Selectable(samples[i].label, selected)) actions.loadBuiltinSample = i;
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
         }
     }
     if (s.sourceFrames > 0) ImGui::TextWrapped("%s · %zu 帧", s.sourceLabel.c_str(), s.sourceFrames);
@@ -534,37 +556,118 @@ void LatencyTab(LatencyTabState& s) {
     }
 }
 
-void SceneTab(OsLttTabState& s, ConsoleActions& actions, int viewportWidth) {
+void SceneTab(OsLttTabState& s, DisplayProjectionState& projection, TargetLockState& targetLock,
+              FlickDemoState& flick, ConsoleActions& actions, int viewportWidth) {
     Section("靶场照明");
     const char* const lighting[] = {"中性明亮主场景", "暗部压力子场景"};
     EnumCombo("##lighting", "照明预设", s.lighting, lighting);
 
-    Section("OSLTT 光敏触发");
-    ImGui::Checkbox("启用闪光与准星叠层", &s.flash.enabled);
-    ImGui::BeginDisabled(!s.flash.enabled);
-    actions.flash = ImGui::Button("手动触发闪光测试", {-FLT_MIN, 0});
-    Notice("使用光敏探头测量时，请勿让控制台覆盖闪光块。");
-    auto& f = s.flash;
-    const int width = std::max(viewportWidth, 1);
-    const int height = std::max(s.viewportHeight, 1);
-    ImGui::Checkbox("绘制准星", &f.drawCrosshair);
-    if (ImGui::CollapsingHeader("闪光块与准星设置")) {
-        Notice("数值输入按 Enter 应用，坐标以画面左上角为原点。");
-        IntegerField("##flashX", "闪光块 X（px）", f.x, 0, std::max(width - f.width, 0));
-        IntegerField("##flashY", "闪光块 Y（px，-1 居中）", f.y, -1, std::max(height - f.height, 0));
-        const int roomX = std::min(240, width - std::clamp(f.x, 0, width - 1));
-        const int roomY = std::min(240, height - std::clamp(f.y, 0, height - 1));
-        IntegerField("##flashW", "闪光块宽度（px）", f.width, std::min(80, roomX), roomX);
-        IntegerField("##flashH", "闪光块高度（px）", f.height, std::min(80, roomY), roomY);
-        DoubleSlider("##cooldown", "触发冷却", f.cooldownMs, 150.0, 300.0, "%.0f ms");
-        ImGui::BeginDisabled(!f.drawCrosshair);
-        IntegerField("##crosshairSize", "准星外半径（px）", f.crosshairSize,
-                     std::max(f.crosshairGap + 1, 2), 128);
-        IntegerField("##crosshairGap", "准星中心间隙（px）", f.crosshairGap, 0, f.crosshairSize - 1);
-        IntegerField("##crosshairThickness", "准星线宽（px）", f.crosshairThickness, 1, 16);
+    Section("画面与 FOV（CS2）");
+    DoubleSlider("##cs2Fov", "CS2 FOV（4:3 基准）", projection.cs2FovDeg, core::kCs2MinFovDeg, core::kCs2MaxFovDeg,
+                 "%.1f°");
+    Field("画面比例（锁定垂直 FOV，原生 16:9）");
+    {
+        ButtonRow aspectRow(4.2f, core::kAspectRatioPresetCount);
+        for (int i = 0; i < core::kAspectRatioPresetCount; ++i) {
+            const auto presetId = core::kAspectRatios[i].id;
+            if (aspectRow.Button(core::kAspectRatios[i].shortLabel, projection.aspect == presetId)) {
+                projection.aspect = presetId;
+            }
+        }
+        const double displayAspect = projection.viewportHeight > 0
+            ? static_cast<double>(projection.viewportWidth) / static_cast<double>(projection.viewportHeight)
+            : core::kNativeMonitorAspect;
+        const auto info = core::ComputeCs2ProjectionInfo(projection.cs2FovDeg, projection.aspect, displayAspect);
+        ImGui::TextWrapped("垂直 FOV %.2f°（锁定） · 水平 FOV %.2f° · 当前拉伸 %.2f×", info.verticalFovDeg,
+                           info.horizontalFovDeg, info.horizontalStretch);
+    }
+
+    Section("移动靶视角锁定");
+    ImGui::Checkbox("视角锁定跟随移动靶中心点（快捷键 L）", &targetLock.enabled);
+    {
+        int index = static_cast<int>(targetLock.target);
+        index = std::clamp(index, 0, core::kVisibleMovingTargetCount - 1);
+        const char* labels[core::kVisibleMovingTargetCount] = {core::kMovingTargets[0].label,
+                                                              core::kMovingTargets[1].label};
+        Field("锁定目标");
+        if (ImGui::BeginCombo("##targetLockTarget", labels[index])) {
+            for (int i = 0; i < core::kVisibleMovingTargetCount; ++i) {
+                if (ImGui::Selectable(labels[i], index == i)) index = i;
+            }
+            ImGui::EndCombo();
+        }
+        targetLock.target = static_cast<core::MovingTargetId>(index);
+    }
+    DoubleSlider("##targetSpeed", "移动靶速度倍率", targetLock.speedScale, 0.25, 4.0, "%.2fx");
+    if (targetLock.enabled) {
+        ImGui::TextWrapped("目标 X %.2f m · Yaw %.2f° · Pitch %.2f°", targetLock.liveTargetX, targetLock.liveYawDeg,
+                           targetLock.livePitchDeg);
+        Notice("锁定期间准星始终对准靶心；可用 WASD 平移观察视差。");
+    }
+
+    Section("固定靶一次定位演示");
+    {
+        int index = static_cast<int>(flick.target);
+        index = std::clamp(index, 0, core::kVisibleMovingTargetCount - 1);
+        const char* labels[core::kVisibleMovingTargetCount] = {core::kStaticTargets[0].label,
+                                                              core::kStaticTargets[1].label};
+        Field("目标固定靶");
+        if (ImGui::BeginCombo("##flickTarget", labels[index])) {
+            for (int i = 0; i < core::kVisibleMovingTargetCount; ++i) {
+                if (ImGui::Selectable(labels[i], index == i)) index = i;
+            }
+            ImGui::EndCombo();
+        }
+        flick.target = static_cast<core::MovingTargetId>(index);
+    }
+    DoubleSlider("##flickDuration", "一次定位时间（s）", flick.durationSec, 0.10, 3.00, "%.2f s");
+    DoubleSlider("##flickAccel", "加速倍率", flick.accelWeight, 0.25, 10.0, "%.2f×");
+    DoubleSlider("##flickDecel", "减速倍率", flick.decelWeight, 0.25, 10.0, "%.2f×");
+    ImGui::Checkbox("循环播放（复位、定位、停顿）", &flick.loop);
+    {
+        const auto k = core::ComputeFlickKinematics(
+            {flick.target, flick.durationSec, flick.accelWeight, flick.decelWeight, 0.5, 1.0});
+        ImGui::TextWrapped("位移 %.2f°（Yaw %.2f° / Pitch %.2f°） · 峰值 %.1f°/s", k.totalAngleDeg, k.targetYawDeg,
+                           k.targetPitchDeg, k.peakSpeedDegPerSec);
+        ImGui::TextWrapped("加速 %.0f°/s²（%.0f ms） / 减速 %.0f°/s²（%.0f ms） · 比例 %.2f:1", k.accelDegPerSec2,
+                           k.accelTimeSec * 1000.0, k.decelDegPerSec2, k.decelTimeSec * 1000.0,
+                           flick.accelWeight / std::max(flick.decelWeight, 1e-4));
+    }
+    Notice("加/减速倍率控制两段加速度比值，总移动时间严格按设定值执行。");
+    {
+        ButtonRow flickRow(9.0f, 2);
+        actions.triggerFlick = flickRow.Button(flick.running ? "重新触发定位（K）" : "触发一次定位（K）");
+        actions.stopFlick = flickRow.Button("停止并复位");
+    }
+    Status(flick.status);
+
+    if (ImGui::CollapsingHeader("OSLTT 光敏触发")) {
+        ImGui::Checkbox("启用闪光与准星叠层", &s.flash.enabled);
+        ImGui::BeginDisabled(!s.flash.enabled);
+        actions.flash = ImGui::Button("手动触发闪光测试", {-FLT_MIN, 0});
+        Notice("使用光敏探头测量时，请勿让控制台覆盖闪光块。");
+        auto& f = s.flash;
+        const int width = std::max(viewportWidth, 1);
+        const int height = std::max(s.viewportHeight, 1);
+        ImGui::Checkbox("绘制准星", &f.drawCrosshair);
+        if (ImGui::CollapsingHeader("闪光块与准星设置")) {
+            Notice("数值输入按 Enter 应用，坐标以画面左上角为原点。");
+            IntegerField("##flashX", "闪光块 X（px）", f.x, 0, std::max(width - f.width, 0));
+            IntegerField("##flashY", "闪光块 Y（px，-1 居中）", f.y, -1, std::max(height - f.height, 0));
+            const int roomX = std::min(240, width - std::clamp(f.x, 0, width - 1));
+            const int roomY = std::min(240, height - std::clamp(f.y, 0, height - 1));
+            IntegerField("##flashW", "闪光块宽度（px）", f.width, std::min(80, roomX), roomX);
+            IntegerField("##flashH", "闪光块高度（px）", f.height, std::min(80, roomY), roomY);
+            DoubleSlider("##cooldown", "触发冷却", f.cooldownMs, 150.0, 300.0, "%.0f ms");
+            ImGui::BeginDisabled(!f.drawCrosshair);
+            IntegerField("##crosshairSize", "准星外半径（px）", f.crosshairSize,
+                         std::max(f.crosshairGap + 1, 2), 128);
+            IntegerField("##crosshairGap", "准星中心间隙（px）", f.crosshairGap, 0, f.crosshairSize - 1);
+            IntegerField("##crosshairThickness", "准星线宽（px）", f.crosshairThickness, 1, 16);
+            ImGui::EndDisabled();
+        }
         ImGui::EndDisabled();
     }
-    ImGui::EndDisabled();
 
     Section("PresentMon 采集与导出");
     ImGui::BeginDisabled(s.captureRunning);
@@ -583,8 +686,14 @@ void SceneTab(OsLttTabState& s, ConsoleActions& actions, int viewportWidth) {
     Status(s.status);
 }
 
-void ScoreTab(ScoreTabState& s, ConsoleActions& actions) {
+void ScoreTab(ScoreTabState& s, ConsoleActions& actions, bool targetLockEnabled, bool flickRunning) {
     Section("输入乐谱回放");
+    if (targetLockEnabled) {
+        Notice("当前处于「移动靶视角锁定」（按 L 退出）；开始回放或录制将自动退出锁定。");
+    }
+    if (flickRunning) {
+        Notice("当前正在执行「固定靶一次定位演示」（按 K 停止）；开始回放或录制将自动停止定位。");
+    }
     const char* const builtins[] = {
         "Score01_SteadyTrack", "Score02_EntryClear",
         "Score03_StrafeMirror", "Score04_LoadSectorSweep",
@@ -648,9 +757,37 @@ bool BlindInProgress(core::BlindPhase phase) {
     return phase != core::BlindPhase::Idle && phase != core::BlindPhase::Complete;
 }
 
-void BlindTab(BlindTabState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets) {
+void BlindTab(BlindTabState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets,
+              const TargetLockState& targetLock, const FlickDemoState& flick, const DisplayProjectionState& projection) {
     if (BlindInProgress(s.phase)) return;
     Section("试验设置");
+    {
+        const char* const viewModes[] = {"内建乐谱横扫（默认）", "锁定移动靶中心点", "固定靶一次定位"};
+        int viewIndex = static_cast<int>(s.cameraMode);
+        viewIndex = std::clamp(viewIndex, 0, static_cast<int>(std::size(viewModes)) - 1);
+        Field("盲测视角模式");
+        if (ImGui::Combo("##blindViewMode", &viewIndex, viewModes, IM_ARRAYSIZE(viewModes))) {
+            s.cameraMode = static_cast<core::BlindCameraMode>(viewIndex);
+        }
+        const auto& aspect = core::GetAspectRatioDesc(projection.aspect);
+        const char* modeText = "内建乐谱横扫";
+        if (s.cameraMode == core::BlindCameraMode::TargetLock) {
+            modeText = "锁定移动靶中心点";
+        } else if (s.cameraMode == core::BlindCameraMode::SingleFlick) {
+            modeText = "固定靶一次定位";
+        }
+        if (s.cameraMode == core::BlindCameraMode::TargetLock) {
+            ImGui::TextWrapped("视角：%s · 锁定 %s · %.2fx 速度 · CS2 FOV %.1f° · 比例 %s",
+                               modeText, core::GetMovingTargetDesc(targetLock.target).label, targetLock.speedScale,
+                               projection.cs2FovDeg, aspect.cliName);
+        } else if (s.cameraMode == core::BlindCameraMode::SingleFlick) {
+            ImGui::TextWrapped("视角：%s · 目标 %s · %.2f s · 加/减 %.2f:%.2f · CS2 FOV %.1f° · 比例 %s",
+                               modeText, core::GetStaticTargetDesc(flick.target).label, flick.durationSec,
+                               flick.accelWeight, flick.decelWeight, projection.cs2FovDeg, aspect.cliName);
+        } else {
+            ImGui::TextWrapped("视角：%s · CS2 FOV %.1f° · 比例 %s", modeText, projection.cs2FovDeg, aspect.cliName);
+        }
+    }
     const char* const protocols[] = {"2AFC · 双选偏好", "ABX · 匹配辨别"};
     EnumCombo("##protocol", "试验协议", s.protocol, protocols);
     const char* const rounds[] = {"24 轮", "30 轮"};
@@ -716,6 +853,9 @@ void BlindTab(BlindTabState& s, ConsoleActions& actions, std::span<const core::E
         } else {
             Notice("线性回归不可用：待采集动画误差关联数据。");
         }
+        ButtonRow exports(8.0f);
+        actions.exportBlindCsv = exports.Button("导出盲测 CSV");
+        actions.exportBlindJson = exports.Button("导出盲测 JSON");
     } else {
         Notice("完成试验后显示统计；作答期间不显示结果。");
     }
@@ -999,9 +1139,17 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, bool voteOnly) {
                 switch (ui.tab) {
                 case ConsoleTab::Waveform: WaveformTab(state.wave, actions); break;
                 case ConsoleTab::Latency: LatencyTab(state.latency); break;
-                case ConsoleTab::Scene: SceneTab(state.osltt, actions, static_cast<int>(ui.dx->GetWidth())); break;
-                case ConsoleTab::Score: ScoreTab(state.score, actions); break;
-                case ConsoleTab::Blind: BlindTab(state.blind, actions, ui.blindPresets); break;
+                case ConsoleTab::Scene:
+                    SceneTab(state.osltt, state.projection, state.targetLock, state.flick, actions,
+                             static_cast<int>(ui.dx->GetWidth()));
+                    break;
+                case ConsoleTab::Score:
+                    ScoreTab(state.score, actions, state.targetLock.enabled, state.flick.running);
+                    break;
+                case ConsoleTab::Blind:
+                    BlindTab(state.blind, actions, ui.blindPresets, state.targetLock, state.flick,
+                             state.projection);
+                    break;
                 }
             }
             ImGui::EndChild();

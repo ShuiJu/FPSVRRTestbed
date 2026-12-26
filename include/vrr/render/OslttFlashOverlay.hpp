@@ -50,7 +50,8 @@ public:
 
     // Draws the overlay quads into ctx's current command list on the resolved back buffer.
     // The back buffer must be in RENDER_TARGET state (from ShootingRangeScene::Render).
-    void Render(Dx12Context& ctx, bool showIdlePatch);
+    enum class DrawMode { CrosshairOnly, FlashOnTrigger, IdlePatch };
+    void Render(Dx12Context& ctx, DrawMode mode);
 
 private:
     struct QuadConstants {

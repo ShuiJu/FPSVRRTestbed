@@ -9,12 +9,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include <nlohmann/json.hpp>
 
 #include "vrr/app/InteractiveLab.hpp"
 #include "vrr/app/Win32Window.hpp"
+#include "vrr/core/TargetTracking.hpp"
 #include "vrr/core/FramePacer.hpp"
 #include "vrr/core/TelemetryAnalyzer.hpp"
 #include "vrr/latency/ILowLatencyBackend.hpp"
@@ -43,12 +45,31 @@ struct Options {
     double runSeconds = 0.0;
     double gpuLoadMs = 0.0;
     double flashIntervalMs = 0.0;
+    double hitchMs = 0.0;
+    double hitchIntervalSec = 0.0;
+    std::optional<vrr::core::MovingTargetId> lockTarget;
+    double targetSpeed = 1.0;
+    double cs2FovDeg = vrr::core::kCs2DefaultFovDeg;
+    vrr::core::AspectRatioPreset aspectPreset = vrr::core::AspectRatioPreset::Ratio16_9;
+    std::optional<vrr::core::MovingTargetId> flickTarget;
+    double flickDurationSec = 0.50;
+    double flickAccelWeight = 3.0;
+    double flickDecelWeight = 1.0;
     SyncMode syncMode = SyncMode::VRR_VSyncOn;
     LightingPreset lighting = LightingPreset::BrightNeutral;
     LowLatencyMode latencyMode = LowLatencyMode::Off;
     int width = 0;
     int height = 0;
 };
+
+vrr::core::AspectRatioPreset ParseAspectRatio(std::wstring_view value) {
+    for (const auto& desc : vrr::core::kAspectRatios) {
+        const std::string_view name(desc.cliName);
+        if (std::equal(value.begin(), value.end(), name.begin(), name.end())) return desc.id;
+    }
+    std::fprintf(stderr, "--aspect expects 16:9, 16:10, 3:2, 4:3, or 5:4 (got %ls)\n", value.data());
+    std::exit(2);
+}
 
 SyncMode ParseSyncMode(std::wstring_view value) {
     if (value == L"vsync_off" || value == L"tearing") return SyncMode::Fixed_VSyncOff_Tearing;
@@ -97,7 +118,37 @@ Options ParseArgs(int argc, wchar_t** argv) {
         else if (arg == L"--presentmon-csv") o.presentMonCsv = needValue();
         else if (arg == L"--trigger-flash-interval-ms") o.flashIntervalMs = number(false);
         else if (arg == L"--run-seconds") o.runSeconds = number(false);
-        else if (arg == L"--gpu-load-ms") o.gpuLoadMs = number(true);
+        else if (arg == L"--hitch-ms") o.hitchMs = number(false);
+        else if (arg == L"--hitch-interval") o.hitchIntervalSec = number(false);
+        else if (arg == L"--lock-target") {
+            const std::wstring_view mode = needValue();
+            if (mode == L"near") o.lockTarget = vrr::core::MovingTargetId::Near5m;
+            else if (mode == L"mid") o.lockTarget = vrr::core::MovingTargetId::Mid15m;
+            else {
+                std::fprintf(stderr, "--lock-target expects near or mid (got %ls)\n", mode.data());
+                std::exit(2);
+            }
+        } else if (arg == L"--target-speed") {
+            o.targetSpeed = std::clamp(number(false), 0.25, 4.0);
+        } else if (arg == L"--fov") {
+            o.cs2FovDeg = std::clamp(number(false), vrr::core::kCs2MinFovDeg, vrr::core::kCs2MaxFovDeg);
+        } else if (arg == L"--aspect") {
+            o.aspectPreset = ParseAspectRatio(needValue());
+        } else if (arg == L"--flick-target") {
+            const std::wstring_view mode = needValue();
+            if (mode == L"near") o.flickTarget = vrr::core::MovingTargetId::Near5m;
+            else if (mode == L"mid") o.flickTarget = vrr::core::MovingTargetId::Mid15m;
+            else {
+                std::fprintf(stderr, "--flick-target expects near or mid (got %ls)\n", mode.data());
+                std::exit(2);
+            }
+        } else if (arg == L"--flick-duration") {
+            o.flickDurationSec = std::clamp(number(false), 0.10, 3.00);
+        } else if (arg == L"--flick-accel") {
+            o.flickAccelWeight = std::clamp(number(false), 0.25, 10.0);
+        } else if (arg == L"--flick-decel") {
+            o.flickDecelWeight = std::clamp(number(false), 0.25, 10.0);
+        } else if (arg == L"--gpu-load-ms") o.gpuLoadMs = number(true);
         else if (arg == L"--sync-mode") o.syncMode = ParseSyncMode(needValue());
         else if (arg == L"--lighting") {
             o.lighting = std::wstring_view(needValue()) == L"dark" ? LightingPreset::DarkStress : LightingPreset::BrightNeutral;
@@ -117,6 +168,14 @@ Options ParseArgs(int argc, wchar_t** argv) {
             std::exit(2);
         }
     }
+    if ((o.hitchMs > 0.0) != (o.hitchIntervalSec > 0.0)) {
+        std::fprintf(stderr, "--hitch-ms and --hitch-interval must be used together\n");
+        std::exit(2);
+    }
+    if (o.lockTarget.has_value() && o.flickTarget.has_value()) {
+        std::fprintf(stderr, "--lock-target and --flick-target cannot be combined\n");
+        std::exit(2);
+    }
     return o;
 }
 
@@ -129,9 +188,11 @@ class FrameRenderer {
 public:
     FrameRenderer(Dx12Context& ctx, Win32Window& window, ShootingRangeScene& scene,
                   OslttFlashOverlay& overlay, SyntheticGpuLoad& load, ILowLatencyBackend& backend,
-                  double flashIntervalMs)
+                  double flashIntervalMs, std::optional<vrr::core::MovingTargetId> lockTarget,
+                  double targetSpeed, std::optional<vrr::core::FlickDemoParams> flickParams = std::nullopt)
         : ctx_(ctx), window_(window), scene_(scene), overlay_(overlay), load_(load), backend_(backend),
-          flashIntervalMs_(flashIntervalMs) {}
+          flashIntervalMs_(flashIntervalMs), lockTarget_(lockTarget), targetSpeed_(targetSpeed),
+          flickParams_(flickParams) {}
 
     uint32_t Render(double timeSec, InteractiveLab* lab = nullptr, bool forceFlash = false) {
         const uint32_t slot = RecordAndSubmit(timeSec, FrameOutput::Present, forceFlash, lab);
@@ -173,9 +234,11 @@ private:
             timeSec += std::chrono::duration<double>(now - started).count();
             lab->PrepareFrame(timeSec, input);
         }
+        const double sceneTime = lab ? lab->SceneTime(timeSec) : timeSec * targetSpeed_;
         const bool optical = !lab || lab->AllowsOpticalOverlay();
+        const bool flashAllowed = optical && (lab ? lab->AllowsFlashTrigger() : !flickParams_);
         overlay_.BeginFrame(nowMs);
-        if (optical) {
+        if (flashAllowed) {
             const bool periodicFlash = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
             const bool click = input.leftButtonClicked && (!lab || !lab->IsMouseClaimed());
             const bool flashKey = window_.WasKeyPressed('F') && (!lab || !lab->IsKeyboardClaimed());
@@ -188,9 +251,11 @@ private:
 
         backend_.MarkSimulationStart(frameId_);
         if (!lab) {
-            constexpr double degreesPerCount = 0.05;
-            camera_.yawDeg = std::remainder(camera_.yawDeg + input.dx * degreesPerCount, 360.0);
-            camera_.pitchDeg = std::clamp(camera_.pitchDeg - input.dy * degreesPerCount, -85.0, 85.0);
+            if (!flickParams_ && !lockTarget_) {
+                constexpr double degreesPerCount = 0.05;
+                camera_.yawDeg = std::remainder(camera_.yawDeg + input.dx * degreesPerCount, 360.0);
+                camera_.pitchDeg = std::clamp(camera_.pitchDeg - input.dy * degreesPerCount, -85.0, 85.0);
+            }
             if (window_.WasKeyPressed('1')) scene_.SetLightingPreset(LightingPreset::BrightNeutral);
             if (window_.WasKeyPressed('2')) scene_.SetLightingPreset(LightingPreset::DarkStress);
         }
@@ -202,9 +267,26 @@ private:
         if (lab && lab->IsBlack()) {
             ctx_.ClearBackBufferBlack();
         } else {
-            scene_.Render(ctx_, lab ? lab->Camera() : camera_, lab ? lab->SceneTime(timeSec) : timeSec);
+            SceneCameraInput cam = camera_;
+            if (lab) {
+                cam = lab->Camera(sceneTime);
+            } else if (flickParams_) {
+                cam = {};
+                if (timeSec > flickParams_->preHoldSec) {
+                    const auto sample = vrr::core::EvaluateFlickAtMoveTime(*flickParams_, timeSec - flickParams_->preHoldSec);
+                    cam = {sample.yawDeg, sample.pitchDeg, 0.0, 0.0};
+                }
+            } else if (lockTarget_) {
+                const auto lock = vrr::core::ComputeCameraLookAtTarget(0.0, 0.0, *lockTarget_, sceneTime);
+                cam = {lock.yawDeg, lock.pitchDeg, 0.0, 0.0};
+            }
+            scene_.Render(ctx_, cam, sceneTime);
             if (load_.IsEnabled()) load_.RecordLoadPass(ctx_, slot);
-            if (optical) overlay_.Render(ctx_, !lab || lab->ShowsIdleFlashPatch());
+            if (optical) {
+                using DrawMode = OslttFlashOverlay::DrawMode;
+                overlay_.Render(ctx_, !flashAllowed ? DrawMode::CrosshairOnly
+                    : (!lab || lab->ShowsIdleFlashPatch()) ? DrawMode::IdlePatch : DrawMode::FlashOnTrigger);
+            }
         }
         if (lab) lab->RenderConsole();
         ctx_.SubmitFrame(output);
@@ -226,6 +308,9 @@ private:
     SyntheticGpuLoad& load_;
     ILowLatencyBackend& backend_;
     const double flashIntervalMs_;
+    const std::optional<vrr::core::MovingTargetId> lockTarget_;
+    const double targetSpeed_;
+    const std::optional<vrr::core::FlickDemoParams> flickParams_;
     const Clock::time_point start_ = Clock::now();
     SceneCameraInput camera_;
     double nextFlashMs_ = 0.0;
@@ -339,20 +424,24 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
     struct Shot {
         const char* name;
         LightingPreset preset;
-        std::optional<ConsoleTab> tab;
-        double timeSec;
+        InteractiveLab::ScreenshotSetup setup;
         bool flash = false;
-        bool playback = false;
     };
+    constexpr auto nearTarget = vrr::core::MovingTargetId::Near5m;
     const Shot shots[] = {
-        {"m4_console_overview.png", LightingPreset::BrightNeutral, ConsoleTab::Waveform, 0.35},
-        {"m4_playback_clean.png", LightingPreset::BrightNeutral, std::nullopt, 1.23, false, true},
-        {"m4_dark_stress.png", LightingPreset::DarkStress, std::nullopt, 1.65},
-        {"m4_osltt_flash.png", LightingPreset::BrightNeutral, std::nullopt, 1.65, true},
-        {"m4_console_latency_tab.png", LightingPreset::BrightNeutral, ConsoleTab::Latency, 0.35},
-        {"m4_blind_test_ui.png", LightingPreset::BrightNeutral, ConsoleTab::Blind, 0.35},
+        {"m4_console_overview.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Waveform}},
+        {"m4_playback_clean.png", LightingPreset::BrightNeutral, {.playback = true}},
+        {"m4_dark_stress.png", LightingPreset::DarkStress, {}},
+        {"m4_osltt_flash.png", LightingPreset::BrightNeutral, {}, true},
+        {"m4_console_latency_tab.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Latency}},
+        {"m4_blind_test_ui.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Blind}},
+        {"m5_console_scene_tab.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Scene, .lockTarget = nearTarget}},
+        {"m5_target_lock.png", LightingPreset::BrightNeutral, {.lockTarget = nearTarget}},
+        {"m5_flick_landed.png", LightingPreset::BrightNeutral, {.landedFlickTarget = nearTarget, .crosshairOnly = true}},
+        {"m5_aspect_4_3.png", LightingPreset::BrightNeutral,
+         {.aspect = vrr::core::AspectRatioPreset::Ratio4_3, .crosshairOnly = true}},
     };
-    lab.SelectScreenshot(std::nullopt);
+    lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {
         if (!window.ProcessMessages()) return false;
         frames.Render(i * 0.003, &lab);
@@ -361,14 +450,14 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
     bool allOk = true;
     for (const auto& shot : shots) {
         scene.SetLightingPreset(shot.preset);
-        lab.SelectScreenshot(shot.tab, shot.playback);
+        lab.SelectScreenshot(shot.setup);
         for (int i = 0; i < 3; ++i) {
             if (!window.ProcessMessages()) return false;
-            frames.Render(shot.timeSec + i * 0.001, &lab, shot.flash);
+            frames.Render(1.23 + i * 0.001, &lab, shot.flash);
         }
         const auto path = opt.screenshotDir / shot.name;
         std::string error;
-        if (!frames.Capture(shot.timeSec + 0.003, shot.flash, path, &error, lab)) {
+        if (!frames.Capture(1.233, shot.flash, path, &error, lab)) {
             std::fprintf(stderr, "Capture %s failed: %s\n", shot.name, error.c_str());
             allOk = false;
             continue;
@@ -434,15 +523,28 @@ bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, Synt
 
     const auto start = Clock::now();
     const auto elapsed = [&] { return std::chrono::duration<double>(Clock::now() - start).count(); };
+    double nextHitchSec = opt.hitchMs > 0.0 ? opt.hitchIntervalSec : 0.0;
+    uint64_t hitchCount = 0;
     uint64_t count = 0;
     while (elapsed() < opt.runSeconds && window.ProcessMessages()) {
         if (pacer) pacer->WaitFrame(1000.0 / refreshHz);
         const double timeSec = elapsed();
         if (timeSec >= opt.runSeconds) break;
-        frames.Render(timeSec);
+        if (opt.hitchMs > 0.0 && timeSec >= nextHitchSec) {
+            const auto hitch = std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double, std::milli>(opt.hitchMs));
+            std::this_thread::sleep_for(hitch);
+            while (nextHitchSec <= elapsed()) nextHitchSec += opt.hitchIntervalSec;
+            ++hitchCount;
+        }
+        frames.Render(elapsed());
         ++count;
     }
     const double duration = elapsed();
+    if (hitchCount > 0) {
+        std::fprintf(log, "Injected %llu hitches of %.3f ms every %.3f s\n",
+                     static_cast<unsigned long long>(hitchCount), opt.hitchMs, opt.hitchIntervalSec);
+    }
     ctx.WaitForGpuIdle();
     if (!opt.presentMonCsv.empty()) captureSummary = FinishPresentMon(presentMon, opt.presentMonCsv, std::move(error));
     std::fprintf(log, "Ran %llu frames in %.3f s\n", static_cast<unsigned long long>(count), duration);
@@ -490,6 +592,10 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--presentmon-csv requires --run-seconds\n");
         return 2;
     }
+    if (opt.hitchMs > 0.0 && opt.runSeconds <= 0.0) {
+        std::fprintf(stderr, "--hitch-ms requires --run-seconds\n");
+        return 2;
+    }
 
     AdapterInfo desktop;
     std::string error;
@@ -528,6 +634,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     scene.SetLightingPreset(opt.lighting);
+    scene.SetProjection(opt.cs2FovDeg, opt.aspectPreset);
 
     OslttFlashOverlay overlay;
     if (!overlay.Initialize(ctx, &error)) {
@@ -540,7 +647,12 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    FrameRenderer frames(ctx, window, scene, overlay, load, *backend, opt.flashIntervalMs);
+    FrameRenderer frames(ctx, window, scene, overlay, load, *backend, opt.flashIntervalMs, opt.lockTarget,
+                         opt.targetSpeed, opt.flickTarget ? std::optional<vrr::core::FlickDemoParams>(
+                                                               vrr::core::FlickDemoParams{
+                                                                   *opt.flickTarget, opt.flickDurationSec,
+                                                                   opt.flickAccelWeight, opt.flickDecelWeight})
+                                                         : std::nullopt);
     FILE* log = opt.selfTest ? stderr : stdout;
     bool passed = true;
     Json captureSummary;
@@ -555,6 +667,12 @@ int wmain(int argc, wchar_t** argv) {
             const bool calibrated = CalibrateGpuLoad(ctx, window, frames, load, opt.gpuLoadMs > 0.0 ? opt.gpuLoadMs : 4.0);
             load.SetEnabled(false);
             if (!window.ShouldQuit()) {
+                lab.ConfigureInitialProjection(opt.cs2FovDeg, opt.aspectPreset);
+                lab.ConfigureInitialTargetLock(opt.lockTarget, opt.targetSpeed);
+                if (opt.flickTarget) {
+                    lab.ConfigureInitialFlick(opt.flickTarget, opt.flickDurationSec, opt.flickAccelWeight,
+                                              opt.flickDecelWeight);
+                }
                 lab.StartInteraction(calibrated, opt.gpuLoadMs);
                 RunInteractive(window, frames, lab);
             }
@@ -562,8 +680,10 @@ int wmain(int argc, wchar_t** argv) {
             passed = false;
         }
     }
-    if (opt.runSeconds > 0.0 && !window.ShouldQuit() && !RunTimed(ctx, window, frames, load, *backend, opt, log, captureSummary)) {
-        passed = false;
+    if (opt.runSeconds > 0.0 && !window.ShouldQuit()) {
+        scene.SetLightingPreset(opt.lighting);
+        scene.SetProjection(opt.cs2FovDeg, opt.aspectPreset);
+        if (!RunTimed(ctx, window, frames, load, *backend, opt, log, captureSummary)) passed = false;
     }
 
     ctx.WaitForGpuIdle();

@@ -25,7 +25,9 @@ ctest --test-dir build -C Release --output-on-failure
 ```powershell
 .\build\Release\FPSVRRTestbed.exe
 .\build\Release\FPSVRRTestbed.exe --self-test --low-latency on --trigger-flash-interval-ms 250
-.\build\Release\FPSVRRTestbed.exe --capture-screenshots .\build\screenshots_m4
+.\build\Release\FPSVRRTestbed.exe --capture-screenshots .\build\screenshots_m5
+.\build\Release\FPSVRRTestbed.exe --headless --run-seconds 5 --lock-target near --target-speed 1.5
+.\build\Release\FPSVRRTestbed.exe --headless --run-seconds 3 --flick-target near --fov 90 --aspect 4:3
 .\build\Release\FPSVRRTestbed.exe --run-seconds 5 --presentmon-csv .\build\capture.csv --capture-latency-report .\build\latency.json
 .\build\Release\FPSVRRTestbed.exe --headless --run-seconds 5
 ```
@@ -33,7 +35,7 @@ ctest --test-dir build -C Release --output-on-failure
 | CLI 参数 | 用途 |
 |---|---|
 | `--self-test` | 在无焦点隐藏窗口校准 GPU 负载、验证帧标记并报告实测数据，自动退出。 |
-| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出六张 DX12 后缓冲 PNG，自动退出。 |
+| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出十张 DX12 后缓冲 PNG：六张 `m4_*.png`，以及场景页、移动靶锁定、固定靶落点 `m5_flick_landed.png` 和 4:3 拉伸 `m5_aspect_4_3.png`，自动退出。 |
 | `--run-seconds <秒>` | 限时渲染、不绘制控制台，默认显示窗口。 |
 | `--headless` | 以无焦点隐藏窗口执行 CLI 任务；须与限时、自测或截图参数同用。隐藏窗口不用于验证实际显示翻转或光学时延。 |
 | `--sync-mode <vrr\|vsync_off\|vsync_on\|fastsync>` | 选择初始同步模式，默认 `vrr`。 |
@@ -42,6 +44,16 @@ ctest --test-dir build -C Release --output-on-failure
 | `--capture-latency-report <JSON>` | 退出前写入适配器、同步模式、帧标记、PCL 和 Reflex 上限估计。 |
 | `--presentmon-csv <CSV>` | 随 `--run-seconds` 采集本进程，失败告警并继续。 |
 | `--trigger-flash-interval-ms <ms>` | 自动触发光斑；每次仍受冷却窗口限制。 |
+| `--hitch-ms <ms>` | 限时运行时按间隔注入一次卡顿；须与 `--hitch-interval` 同用。 |
+| `--hitch-interval <sec>` | 卡顿注入间隔，首次在运行后一个间隔处触发。 |
+| `--lock-target <near\|mid>` | 交互或限时模式启动时锁定近距（5 m）或中距（15 m）移动靶中心点；不能与 `--flick-target` 同用。 |
+| `--target-speed <倍率>` | 移动靶动画速度倍率，限幅到 `0.25–4.0`，默认 `1.0`。 |
+| `--fov <度>` | CS2 的 4:3 基准水平视野，默认 `90`，限幅到 `60–120`。 |
+| `--aspect <16:9\|16:10\|3:2\|4:3\|5:4>` | 游戏画面比例，默认 `16:9`；切换时保持垂直 FOV，画面横向铺满窗口。 |
+| `--flick-target <near\|mid>` | 交互或限时模式启动时向近距（5 m）或中距（15 m）固定靶执行一次定位。 |
+| `--flick-duration <秒>` | 定位移动时间，默认 `0.50`，限幅到 `0.10–3.00`；不计起止停留时间。 |
+| `--flick-accel <倍率>` | 加速权重，默认 `3.0`，限幅到 `0.25–10.0`。 |
+| `--flick-decel <倍率>` | 减速权重，默认 `1.0`，限幅到 `0.25–10.0`。 |
 
 | 快捷键 | 功能 |
 |---|---|
@@ -50,7 +62,26 @@ ctest --test-dir build -C Release --output-on-failure
 | `1` / `2` | 切换明亮／暗部靶场。 |
 | `F` / 左键 | 手动闪光（控制台不接管输入时）。 |
 | `W` / `A` / `S` / `D`、鼠标 | 开启自由瞄准后移动与转向；录制使用真实缓冲相对计数及微秒 QPC 采样时间。 |
+| `L` | 开关「移动靶视角锁定」：准星与镜头持续对准所选移动靶中心点，忽略鼠标，`WASD` 平移视点观察视差。 |
+| `K` | 触发「固定靶一次定位演示」；演示中再次按下会停止并复位。 |
 | `Esc` | 退出。 |
+
+### 移动靶视角锁定
+
+- 在「场景与 OSLTT」页勾选视角锁定（或按 `L`），可选近距（5 m）/中距（15 m）目标并调整 `0.25–4.0x` 速度倍率；远距靶位于关闭的门板之后，不提供选择。
+- 锁定角度复用与 HLSL 相同的行向量视图投影矩阵；窗口尺寸或位置改变不会漂移。
+- 开始回放、录制或进入双盲测试前锁定会自动关闭，并把当前锁定视角无跳变地交接给自由瞄准/回放相机。
+- 双盲测试页可选择「锁定移动靶中心点」作为视角模式，A/B/X 每段均从同一目标相位（时间 0）开始，倍率与目标写入导出元数据。
+
+### CS2 FOV 与固定靶一次定位
+
+- 在「场景与 OSLTT → 画面与 FOV（CS2）」选择 16:9（原生）、16:10、3:2、4:3 或 5:4。基准 FOV 为 90° 时，五种比例的垂直 FOV 均为 73.74°，水平 FOV 从 16:9 的 106.26° 变为 4:3 的 90°。拉伸倍率依据实际窗口尺寸计算：4:3 在 16:9 窗口是 1.33×，在 640×480 窗口是 1.00×。
+- 在「固定靶一次定位演示」选择近距或中距固定靶，按 `K` 或点击触发。默认在初始视角停留 0.50 秒，以 3:1 加减速比移动 0.50 秒，再在靶心停留 1.00 秒。演示期间只绘制绿色准星，不闪光、不响应鼠标转向或 `WASD`；结束后恢复控制台并保持视角对准靶心。可调整时长与权重，也可循环。
+- 双盲视角可选「内建乐谱横扫」「锁定移动靶中心点」或「固定靶一次定位」。一次定位的 A/B/X 均从同一初始视角按同一时序播放，不绘制准星或光斑；CSV/JSON 保存开始时选定的视角模式、定位目标和参数，以及 FOV 和画面比例。
+
+### 盲测结果导出
+
+盲测完成后，「盲测」页的统计区提供「导出盲测 CSV」「导出盲测 JSON」。文件写入构建目录 `reports/blind-session.csv` / `reports/blind-session.json`：CSV 为单张扁平表（每轮一行，含元数据与汇总列，RFC-4180 转义）；JSON 分 `meta`、`summary`、`trials`。非有限数值在 CSV 中留空、在 JSON 中写为 `null`。
 
 ## 内置实测样本
 
@@ -68,7 +99,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 - 在「波形 → 波形来源」点击任一样本，默认进入 **原样 1:1 回放**，按采集顺序逐帧使用原始间隔，不做重映射或负载注入。实时曲线是本机调度结果，仍受显示同步和系统调度影响。切换为 **保序映射至目标** 后，可调整平均和分位帧率，再以相同的采集顺序播放。点击「生成 AR(1)」会清除外部波形，并取消盲测的外部波形选项。
 - 要做**真实波形双盲测试**，先选好样本和回放方式，再到「盲测」页勾选「使用当前已导入波形」，选预设并开始。每段从该波形首帧开始；预设仍决定对照同步、负载和卡顿。映射模式下，非刻意撞顶的预设会在需要时向下缩放帧率。播放与作答期间不会显示来源或条件。
-- 搬移构建产物时，请保留可执行文件旁的 `samples/` 子目录。原有 `cs2_rtss_async_100_235556.json` 和 `cs2_rtss_async_100_235621.json` 仍随程序打包，可用「导入采集」打开。
+- 搬移构建产物时，请保留可执行文件旁的 `samples/` 子目录。全部 16 份归档样本随程序打包：控制台默认显示 3 个快捷按钮，下方「全部内置实测样本（16 份）」下拉可选其余样本（含 240 / 392 / 457 / 470 / 490 / 740 FPS 等），均可用「导入采集」或内置下拉载入。
 
 ## PresentMon 和 OSLTT 实测
 

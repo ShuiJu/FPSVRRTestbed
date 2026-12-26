@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "RangeScenePS.h"
+#include "vrr/core/TargetTracking.hpp"
 #include "vrr/render/D3D12Helpers.hpp"
 #include "RangeSceneVS.h"
 
@@ -14,94 +15,10 @@ namespace vrr::render {
 
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
-
 std::string HrToString(HRESULT hr) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(hr));
     return buf;
-}
-
-struct Mat4 {
-    float m[16]; // row-major
-};
-
-Mat4 Identity() {
-    Mat4 r{};
-    r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1.0f;
-    return r;
-}
-
-Mat4 Multiply(const Mat4& a, const Mat4& b) {
-    Mat4 r{};
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            double s = 0.0;
-            for (int k = 0; k < 4; ++k) s += static_cast<double>(a.m[i * 4 + k]) * b.m[k * 4 + j];
-            r.m[i * 4 + j] = static_cast<float>(s);
-        }
-    }
-    return r;
-}
-
-Mat4 BuildViewProj(double yawDeg, double pitchDeg, double moveX, double moveZ, double aspect) {
-    const double yaw = yawDeg * kPi / 180.0;
-    const double pitch = pitchDeg * kPi / 180.0;
-    const double cy = std::cos(yaw), sy = std::sin(yaw);
-    const double cp = std::cos(pitch), sp = std::sin(pitch);
-
-    // Left-handed look-at with +Z forward.
-    double fx = cp * sy, fy = sp, fz = cp * cy;
-    // right = normalize(cross(up=(0,1,0), f))
-    double rx = fz, ry = 0.0, rz = -fx;
-    double rl = std::sqrt(rx * rx + rz * rz);
-    if (rl < 1e-6) {
-        rx = 1.0;
-        rz = 0.0;
-        rl = 1.0;
-    }
-    rx /= rl;
-    rz /= rl;
-    // up = cross(f, right)
-    double ux = fy * rz - fz * ry;
-    double uy = fz * rx - fx * rz;
-    double uz = fx * ry - fy * rx;
-
-    const double ex = moveX;
-    const double ey = 1.65;
-    const double ez = moveZ;
-
-    Mat4 v = Identity();
-    v.m[0] = static_cast<float>(rx);
-    v.m[1] = static_cast<float>(ry);
-    v.m[2] = static_cast<float>(rz);
-    v.m[3] = 0.0f;
-    v.m[4] = static_cast<float>(ux);
-    v.m[5] = static_cast<float>(uy);
-    v.m[6] = static_cast<float>(uz);
-    v.m[7] = 0.0f;
-    v.m[8] = static_cast<float>(fx);
-    v.m[9] = static_cast<float>(fy);
-    v.m[10] = static_cast<float>(fz);
-    v.m[11] = 0.0f;
-    v.m[12] = static_cast<float>(-(ex * rx + ey * ry + ez * rz));
-    v.m[13] = static_cast<float>(-(ex * ux + ey * uy + ez * uz));
-    v.m[14] = static_cast<float>(-(ex * fx + ey * fy + ez * fz));
-    v.m[15] = 1.0f;
-
-    const double hfov = 106.260205 * kPi / 180.0;
-    const double t = std::tan(hfov * 0.5);
-    const double zn = 0.05;
-    const double zf = 200.0;
-    Mat4 p{};
-    p.m[0] = static_cast<float>(1.0 / (aspect * t));
-    p.m[5] = static_cast<float>(1.0 / t);
-    p.m[10] = static_cast<float>(zf / (zf - zn));
-    p.m[11] = 1.0f;
-    p.m[14] = static_cast<float>(-zn * zf / (zf - zn));
-    p.m[15] = 0.0f;
-
-    return Multiply(v, p);
 }
 
 } // namespace
@@ -430,18 +347,11 @@ void ShootingRangeScene::BuildCorridor() {
     }
 
     // Targets at 5 m, 15 m, 40 m: static + horizontally moving.
-    struct TargetSpec {
-        float z;
-        float cy;
-        float size;
-        float moveCz; // z used for moving target (slightly in front of static)
-    };
-    const TargetSpec specs[3] = {{5.0f, 1.55f, 0.85f, 4.95f}, {14.6f, 1.60f, 1.00f, 14.55f}, {40.0f, 1.65f, 1.75f, 39.95f}};
-    for (int i = 0; i < 3; ++i) {
-        const TargetSpec& s = specs[i];
-        AddTargetQuad(-1.7f, s.cy, s.z, s.size, s.size, 0.0f, 0.0f, 0.0f);
-        AddTargetQuad(1.7f, s.cy, s.moveCz, s.size, s.size, 1.5f, 1.1f + 0.25f * static_cast<float>(i),
-                      static_cast<float>(i) * 1.7f);
+    for (const auto& t : vrr::core::kStaticTargets) {
+        AddTargetQuad(t.x, t.y, t.z, t.size, t.size, 0.0f, 0.0f, 0.0f);
+    }
+    for (const auto& t : vrr::core::kMovingTargets) {
+        AddTargetQuad(t.baseX, t.centerY, t.centerZ, t.size, t.size, t.amplitudeX, t.angularSpeed, t.phase);
     }
 }
 
@@ -521,11 +431,11 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
         float reserved[4];
     } cb{};
 
-    const Mat4 vp = BuildViewProj(cam.yawDeg, cam.pitchDeg, cam.moveOffsetX, cam.moveOffsetZ,
-                                  static_cast<double>(w) / static_cast<double>(h));
+    const vrr::core::Mat4 vp = vrr::core::BuildViewProj(cam.yawDeg, cam.pitchDeg, cam.moveOffsetX, cam.moveOffsetZ,
+                                                       cs2FovDeg_, aspectPreset_);
     std::memcpy(cb.m, vp.m, sizeof(cb.m));
     cb.camTime[0] = static_cast<float>(cam.moveOffsetX);
-    cb.camTime[1] = 1.65f;
+    cb.camTime[1] = static_cast<float>(vrr::core::kCameraEyeY);
     cb.camTime[2] = static_cast<float>(cam.moveOffsetZ);
     cb.camTime[3] = static_cast<float>(timeSec);
     cb.params[0] = lightingPreset_ == LightingPreset::DarkStress ? 1.0f : 0.0f;
