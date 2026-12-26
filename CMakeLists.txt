@@ -13,6 +13,8 @@ option(VRR_ENABLE_ANTILAG2 "Enable AMD Anti-Lag 2 header-only DX12 SDK" ON)
 include(cmake/Dependencies.cmake)
 
 add_library(vrr_core STATIC
+    src/core/QueuePolicy.cpp
+    src/core/FrameTrace.cpp
     src/core/FrametimeStats.cpp
     src/core/CapFrameXImporter.cpp
     src/core/QuantileWarper.cpp
@@ -71,6 +73,8 @@ if(VRR_BUILD_TESTS)
         tests/test_input_timeline.cpp
         tests/test_score_v2.cpp
         tests/test_telemetry.cpp
+        tests/test_queue_policy.cpp
+        tests/test_frame_trace.cpp
         tests/test_blind_controller.cpp
         tests/test_low_latency.cpp
         tests/test_human_lock.cpp
@@ -116,6 +120,7 @@ if(VRR_BUILD_TESTS)
         target_link_libraries(vrr_tests PRIVATE user32 ole32)
         list(APPEND VRR_TEST_SUITES motion_experiment raw_input report_paths session_controller input_router)
     endif()
+    list(APPEND VRR_TEST_SUITES queue_policy frame_trace)
     foreach(suite IN LISTS VRR_TEST_SUITES)
         add_test(NAME ${suite} COMMAND vrr_tests --suite ${suite})
     endforeach()

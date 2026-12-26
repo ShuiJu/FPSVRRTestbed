@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <map>
+#include <tuple>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -54,6 +56,9 @@ struct Options {
     std::filesystem::path presentMonCsv;
     double runSeconds = 0.0;
     double gpuLoadMs = 0.0;
+    std::optional<uint32_t> gpuIterations;
+    core::QueuePolicy queuePolicy;
+    std::optional<bool> keepAlive; // Existing legacy repeat behavior, or explicitly off.
     double flashIntervalMs = 0.0;
     double hitchMs = 0.0;
     double hitchIntervalSec = 0.0;
@@ -193,6 +198,32 @@ Options ParseArgs(int argc, wchar_t** argv) {
         };
         if (arg == L"--human-lock") o.humanLock = true;
         else if (arg == L"--motion-seed") o.motionSeed = ParseUnsigned(arg, needValue());
+        else if (arg == L"--queue-policy") {
+            const std::wstring_view value = needValue();
+            const auto policy = core::ParseQueuePolicy(value);
+            if (!policy) {
+                std::fprintf(stderr, "--queue-policy expects legacy, early1, deep2 or deep3 (got %.*ls)\n",
+                             PrintLength(value), value.data());
+                std::exit(2);
+            }
+            o.queuePolicy = *policy;
+        } else if (arg == L"--gpu-iterations") {
+            const auto n = ParseUnsigned(arg, needValue());
+            if (n == 0 || n > core::kMaxGpuIterations) {
+                std::fprintf(stderr, "--gpu-iterations expects [1, %u]\n", core::kMaxGpuIterations);
+                std::exit(2);
+            }
+            o.gpuIterations = static_cast<uint32_t>(n);
+        } else if (arg == L"--keepalive") {
+            const std::wstring_view value = needValue();
+            if (value == L"off") o.keepAlive = false;
+            else if (value == L"legacy") o.keepAlive = true;
+            else {
+                std::fprintf(stderr, "--keepalive expects off or legacy (got %.*ls)\n",
+                             PrintLength(value), value.data());
+                std::exit(2);
+            }
+        }
         else if (arg == L"--self-test") o.selfTest = true;
         else if (arg == L"--headless") o.headless = true;
         else if (arg == L"--hide-console") o.hideConsole = true;
@@ -323,6 +354,34 @@ Options ParseArgs(int argc, wchar_t** argv) {
         std::exit(2);
     }
 
+    if (o.gpuIterations && (o.runSeconds <= 0.0 || seen.contains(L"--gpu-load-ms") ||
+            seen.contains(L"--hitch-ms") || o.targetFps || o.fluctuation || o.keepAlive.value_or(false) ||
+            o.selfTest || !o.screenshotDir.empty())) {
+        std::fprintf(stderr, "--gpu-iterations requires --run-seconds and excludes --gpu-load-ms, --hitch-ms, "
+                             "--target-fps, --fluctuation, non-off --keepalive, --self-test and --capture-screenshots\n");
+        std::exit(2);
+    }
+    if (o.queuePolicy.gate == core::Gate::NoExplicitWait && (o.runSeconds <= 0.0 ||
+            (!o.gpuIterations && o.gpuLoadMs <= 0.0) || o.targetFps || seen.contains(L"--hitch-ms") ||
+            o.keepAlive.value_or(false) || o.selfTest || !o.screenshotDir.empty())) {
+        std::fprintf(stderr, "--queue-policy deep2/deep3 require --run-seconds and positive --gpu-load-ms or "
+                             "--gpu-iterations; no --target-fps, --hitch-ms, non-off --keepalive, self-test or screenshots\n");
+        std::exit(2);
+    }
+    const bool interactive = tasks == 0;
+    if (o.keepAlive.value_or(false) && ((!interactive && !o.selfTest) ||
+            o.queuePolicy.gate != core::Gate::EarlyWait || o.syncMode != SyncMode::Fixed_VSyncOff_Tearing ||
+            o.latencyMode != LowLatencyMode::Off || o.gpuLoadMs > 0.0)) {
+        std::fprintf(stderr, "--keepalive legacy requires interactive or --self-test, early1, tearing, "
+                             "--low-latency off and no --gpu-load-ms\n");
+        std::exit(2);
+    }
+    o.queuePolicy.repeats = o.keepAlive.value_or(true) && o.queuePolicy.gate == core::Gate::EarlyWait &&
+        o.latencyMode == LowLatencyMode::Off && o.gpuLoadMs <= 0.0 && (interactive || o.selfTest);
+    if (o.latencyMode != LowLatencyMode::Off) o.queuePolicy.owner = core::PacerOwner::Driver;
+    else if (interactive || (o.runSeconds > 0.0 && !o.gpuIterations && o.gpuLoadMs <= 0.0 &&
+             (o.syncMode == SyncMode::VRR_VSyncOn || o.syncMode == SyncMode::Fixed_VSyncOn)))
+        o.queuePolicy.owner = core::PacerOwner::Cpu;
     return o;
 }
 
@@ -353,112 +412,155 @@ public:
             core::LockPhaseName(s.phase).data(), s.yawDeg, s.pitchDeg, s.yawError, s.pitchError);
     }
 
-    uint32_t Render(double timeSec, InteractiveLab* lab = nullptr, bool forceFlash = false) {
-        const uint32_t slot = RecordAndSubmit(timeSec, FrameOutput::Present, forceFlash, lab);
-        Present();
-        return slot;
+    void BeginLiveEpoch() {
+        liveEpoch_ = Dx12Context::QpcNow();
+        ctx_.SetTraceEpoch(liveEpoch_);
+    }
+
+    void Render(double timeSec, InteractiveLab* lab = nullptr, bool forceFlash = false,
+                bool deterministicPreview = false) {
+        RunFrame(timeSec, core::FrameKind::Content, forceFlash, lab, deterministicPreview);
     }
 
     double MeasureGpuLoad(double timeSec) {
-        const uint32_t slot = RecordAndSubmit(timeSec, FrameOutput::Present, false, nullptr);
+        const auto result = RunFrame(timeSec, core::FrameKind::Calibration, false, nullptr, true);
         ctx_.WaitForGpuIdle();
-        const double ms = load_.GetLastMeasuredGpuMs(slot);
-        Present();
-        return ms;
+        return load_.CollectCompleted(ctx_, result.trace.presentId);
     }
 
     bool Capture(double timeSec, bool forceFlash, const std::filesystem::path& path, std::string* outError,
                  InteractiveLab& lab, std::optional<DemoLockProbe>* probe = nullptr) {
-        RecordAndSubmit(timeSec, FrameOutput::Readback, forceFlash, &lab, probe);
-        ctx_.WaitForGpuIdle();
-        const bool ok = FrameReadbackExporter::ExportBackBufferToPng(ctx_, PathUtf8(path), outError);
-        ctx_.PrepareReadbackForPresent();
-        Present();
+        bool ok = false;
+        RunFrame(timeSec, core::FrameKind::Readback, forceFlash, &lab, true, probe, [&] {
+            ok = FrameReadbackExporter::ExportBackBufferToPng(ctx_, PathUtf8(path), outError);
+        });
         return ok;
     }
 
 private:
-    uint32_t RecordAndSubmit(double timeSec, FrameOutput output, bool forceFlash, InteractiveLab* lab,
-                             std::optional<DemoLockProbe>* probe = nullptr) {
+    FrameResult RunFrame(double timeSec, core::FrameKind kind, bool forceFlash, InteractiveLab* lab,
+                         bool preview, std::optional<DemoLockProbe>* probe = nullptr,
+                         std::function<void()> readback = {}) {
         ++frameId_;
-        const auto started = lab ? Clock::now() : Clock::time_point{};
-        backend_.BeginFrameSleep(frameId_);
-
-        if (lab) lab->SampleInput();
-        backend_.MarkInputSample(frameId_);
-
-        const auto now = Clock::now();
-        const double nowMs = std::chrono::duration<double, std::milli>(now - start_).count();
-        if (lab) {
-            if (output != FrameOutput::Readback) timeSec += std::chrono::duration<double>(now - started).count();
-            lab->PrepareFrame(timeSec);
-        }
-        const double sceneTime = lab ? lab->SceneTime(timeSec) : timeSec * targetSpeed_;
-        const bool optical = !lab || lab->AllowsOpticalOverlay();
-        const bool flashAllowed = optical && (lab ? lab->AllowsFlashTrigger() : !flickParams_ && (!lockPlan_ || lockPlan_->style == core::LockStyle::Perfect));
-        overlay_.BeginFrame(nowMs);
-        if (flashAllowed) {
-            const bool periodicFlash = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
-            const bool flashKey = !lab && window_.WasKeyPressed('F');
-            if (forceFlash) overlay_.ForceFlashForCapture();
-            else if (periodicFlash || flashKey || (lab && lab->WantsFlash())) {
-                if (overlay_.Trigger(nowMs) && periodicFlash) nextFlashMs_ = nowMs + flashIntervalMs_;
+        load_.CollectCompleted(ctx_);
+        double sceneTime = 0.0;
+        bool optical = false, flashAllowed = false, black = false;
+        SceneCameraInput cam = camera_;
+        core::SceneSample sample;
+        core::LoadTicket loadTicket;
+        // Calibration presents for GPU timing only; keep it out of the SDK frame stream.
+        const bool markFrame = kind != core::FrameKind::Calibration;
+        FrameWork work;
+        if (markFrame) work.markerId = frameId_;
+        work.simulate = [&](core::FrameTrace& trace) {
+            if (markFrame) {
+                trace.sleepStart = Dx12Context::QpcNow();
+                backend_.BeginFrameSleep(frameId_);
+                trace.sleepEnd = Dx12Context::QpcNow();
             }
-            if (overlay_.WasTriggeredThisFrame()) backend_.MarkTriggerFlash(frameId_);
-        }
-
-        backend_.MarkSimulationStart(frameId_);
-        if (!lab) {
-            if (window_.WasKeyPressed('1')) scene_.SetLightingPreset(LightingPreset::BrightNeutral);
-            if (window_.WasKeyPressed('2')) scene_.SetLightingPreset(LightingPreset::DarkStress);
-        }
-        backend_.MarkSimulationEnd(frameId_);
-
-        backend_.MarkRenderSubmitStart(frameId_);
-        ctx_.BeginFrame();
-        const auto slot = static_cast<uint32_t>((frameId_ - 1) % ctx_.GetBufferCount());
-        if (lab && lab->IsBlack()) {
-            ctx_.ClearBackBufferBlack();
-        } else {
-            SceneCameraInput cam = camera_;
-            std::optional<core::LockedTarget> locked;
-            if (lab) {
-                cam = lab->Camera(timeSec, &locked, probe);
-            } else if (flickParams_) {
-                cam = {};
-                if (timeSec > flickParams_->preHoldSec) {
-                    const auto sample = vrr::core::EvaluateFlickAtMoveTime(*flickParams_, timeSec - flickParams_->preHoldSec);
-                    cam = {sample.yawDeg, sample.pitchDeg, 0.0, 0.0};
+            trace.cut = lab ? lab->SampleInput(trace.lastInputSeq) : Dx12Context::QpcNow();
+            if (markFrame) backend_.MarkInputSample(frameId_);
+            trace.simulationStart = Dx12Context::QpcNow();
+            if (markFrame) backend_.MarkSimulationStart(frameId_);
+            if (!preview && liveEpoch_)
+                timeSec = core::Seconds(core::TickToNs(trace.cut - liveEpoch_, ctx_.GetQpcFrequency()));
+            if (lab) lab->PrepareFrame(timeSec);
+            black = window_.ShouldQuit() || (lab && (lab->IsBlack() || lab->IsCancellationMask()));
+            if (black && kind == core::FrameKind::Content) trace.kind = core::FrameKind::Mask;
+            const double nowMs = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+            if (markFrame) overlay_.BeginFrame(nowMs);
+            if (!black) {
+                sceneTime = lab ? lab->SceneTime(timeSec) : timeSec * targetSpeed_;
+                optical = !lab || lab->AllowsOpticalOverlay();
+                flashAllowed = markFrame && optical && (lab ? lab->AllowsFlashTrigger() :
+                    !flickParams_ && (!lockPlan_ || lockPlan_->style == core::LockStyle::Perfect));
+                if (flashAllowed) {
+                    const bool periodic = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
+                    if (forceFlash) overlay_.ForceFlashForCapture();
+                    else if (periodic || (!lab && window_.WasKeyPressed('F')) || (lab && lab->WantsFlash())) {
+                        if (overlay_.Trigger(nowMs) && periodic) nextFlashMs_ = nowMs + flashIntervalMs_;
+                    }
+                    if (overlay_.WasTriggeredThisFrame()) backend_.MarkTriggerFlash(frameId_);
                 }
-            } else if (lockPlan_) {
-                const auto lock = core::QueryLock(*lockPlan_, core::ToTimeNs(timeSec));
-                cam = {lock.yawDeg, lock.pitchDeg, 0.0, 0.0};
-                locked = core::LockedTarget{lockPlan_->track.spec.id, lock.target};
+                std::optional<core::LockedTarget> locked;
+                if (lab) cam = lab->Camera(timeSec, &locked, probe);
+                else {
+                    if (window_.WasKeyPressed('1')) scene_.SetLightingPreset(LightingPreset::BrightNeutral);
+                    if (window_.WasKeyPressed('2')) scene_.SetLightingPreset(LightingPreset::DarkStress);
+                    if (flickParams_) {
+                        cam = {};
+                        if (timeSec > flickParams_->preHoldSec) {
+                            const auto f = core::EvaluateFlickAtMoveTime(*flickParams_, timeSec - flickParams_->preHoldSec);
+                            cam = {f.yawDeg, f.pitchDeg, 0.0, 0.0};
+                        }
+                    } else if (lockPlan_) {
+                        const auto lock = core::QueryLock(*lockPlan_, core::ToTimeNs(timeSec));
+                        cam = {lock.yawDeg, lock.pitchDeg, 0.0, 0.0};
+                        locked = core::LockedTarget{lockPlan_->track.spec.id, lock.target};
+                    }
+                }
+                scenePlan_.eyeY = cam.eyeY;
+                scenePlan_.eyeX = cam.moveOffsetX;
+                scenePlan_.eyeZ = cam.moveOffsetZ;
+                scenePlan_.meshHeadCenterY = scene_.GetMeshHeadCenterY();
+                sample = core::SampleScene(scenePlan_, core::ToTimeNs(sceneTime), {}, locked ? &*locked : nullptr);
             }
-            scenePlan_.eyeY = cam.eyeY;
-            scenePlan_.eyeX = cam.moveOffsetX;
-            scenePlan_.eyeZ = cam.moveOffsetZ;
-            scenePlan_.meshHeadCenterY = scene_.GetMeshHeadCenterY();
-            const auto sample = core::SampleScene(scenePlan_, core::ToTimeNs(sceneTime), {}, locked ? &*locked : nullptr);
-            scene_.Render(ctx_, cam, sceneTime, sample);
-            if (load_.IsEnabled()) load_.RecordLoadPass(ctx_, slot);
-            if (optical) {
-                using DrawMode = OslttFlashOverlay::DrawMode;
-                overlay_.Render(ctx_, !flashAllowed ? DrawMode::CrosshairOnly
-                    : (!lab || lab->ShowsIdleFlashPatch()) ? DrawMode::IdlePatch : DrawMode::FlashOnTrigger);
+            trace.simulationEnd = Dx12Context::QpcNow();
+            if (markFrame) backend_.MarkSimulationEnd(frameId_);
+        };
+        if (markFrame) work.submitStart = [&] { backend_.MarkRenderSubmitStart(frameId_); };
+        work.record = [&](core::FrameTrace& trace) {
+            if (black) ctx_.ClearBackBufferBlack();
+            else {
+                const bool dispatchLoad = load_.IsEnabled() && load_.GetCurrentIterations() != 0;
+                if (dispatchLoad) {
+                    load_.CollectCompleted(ctx_);
+                    loadTicket = load_.ReserveLoadSlot(loadSerial_++);
+                    if (loadTicket) {
+                        trace.loadSerial = loadTicket.loadSerial;
+                        trace.loadRingSlot = loadTicket.slot;
+                        trace.loadGeneration = loadTicket.generation;
+                    }
+                }
+                const bool measureStages = loadTicket && kind != core::FrameKind::Calibration;
+                if (measureStages) {
+                    load_.StampStage(ctx_, trace, loadTicket, core::GpuStage::Scene, true);
+                    scene_.Render(ctx_, cam, sceneTime, sample, [&] {
+                        load_.StampStage(ctx_, trace, loadTicket, core::GpuStage::Scene, false);
+                        load_.StampStage(ctx_, trace, loadTicket, core::GpuStage::Resolve, true);
+                    });
+                    load_.StampStage(ctx_, trace, loadTicket, core::GpuStage::Resolve, false);
+                } else scene_.Render(ctx_, cam, sceneTime, sample);
+                if (dispatchLoad) load_.RecordLoadPass(ctx_, trace, loadTicket);
+                if (measureStages) load_.StampStage(ctx_, trace, loadTicket, core::GpuStage::OverlayUi, true);
+                if (optical) {
+                    using DrawMode = OslttFlashOverlay::DrawMode;
+                    overlay_.Render(ctx_, !flashAllowed ? DrawMode::CrosshairOnly :
+                        (!lab || lab->ShowsIdleFlashPatch()) ? DrawMode::IdlePatch : DrawMode::FlashOnTrigger);
+                }
             }
+            if (lab && !lab->IsCancellationMask() && !window_.ShouldQuit()) lab->RenderConsole();
+            if (loadTicket && kind != core::FrameKind::Calibration)
+                load_.StampStage(ctx_, trace, loadTicket, core::GpuStage::OverlayUi, false);
+        };
+        work.cacheTimestamp = [&](core::FrameTrace& trace, bool begin) {
+            if (kind != core::FrameKind::Calibration)
+                load_.StampStage(ctx_, trace, loadTicket, core::GpuStage::Cache, begin);
+        };
+        work.finishRecording = [&](core::FrameTrace& trace) { load_.ResolveStages(ctx_, trace, loadTicket); };
+        if (markFrame) {
+            work.submitted = [&] {
+                backend_.MarkRenderSubmitEnd(frameId_);
+                backend_.MarkEndOfFrameRendering(frameId_);
+            };
+            work.presentStart = [&] { backend_.MarkPresentStart(frameId_); };
+            work.presentEnd = [&] { backend_.MarkPresentEnd(frameId_); };
         }
-        if (lab) lab->RenderConsole();
-        ctx_.SubmitFrame(output);
-        backend_.MarkRenderSubmitEnd(frameId_);
-        backend_.MarkEndOfFrameRendering(frameId_);
-        return slot;
-    }
-
-    void Present() {
-        backend_.MarkPresentStart(frameId_);
-        ctx_.PresentSubmittedFrame();
-        backend_.MarkPresentEnd(frameId_);
+        work.readback = std::move(readback);
+        const auto result = ctx_.ExecutePresentTransaction(kind, work);
+        load_.CommitLoad(loadTicket, result.trace);
+        if (ctx_.HasFailed()) throw std::runtime_error("Present failed or occluded; see dxgiHr in the trace");
+        return result;
     }
 
     Dx12Context& ctx_;
@@ -475,11 +577,13 @@ private:
     const Clock::time_point start_ = Clock::now();
     SceneCameraInput camera_;
     double nextFlashMs_ = 0.0;
-    uint64_t frameId_ = 0;
+    uint64_t frameId_ = 0, loadSerial_ = 0;
+    int64_t liveEpoch_ = 0;
 };
 
 Json AdapterJson(const AdapterInfo& adapter) {
     return {{"description", adapter.description}, {"vendorId", adapter.vendorId}, {"deviceId", adapter.deviceId},
+            {"adapterLuid", {{"high", adapter.adapterLuid.HighPart}, {"low", adapter.adapterLuid.LowPart}}},
             {"dedicatedVideoMemoryMb", adapter.dedicatedVideoMemoryMb}, {"outputName", adapter.outputName},
             {"refreshHz", adapter.refreshHz}, {"width", adapter.desktopWidth}, {"height", adapter.desktopHeight},
             {"desktopLeft", adapter.desktopLeft}, {"desktopTop", adapter.desktopTop}};
@@ -550,21 +654,30 @@ bool RunSelfTest(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, S
     ctx.WaitForGpuIdle();
     const auto snapshot = backend.PollTelemetry();
     const uint64_t presents = ctx.GetPresentCallCount();
+    const auto markedFrames = static_cast<uint64_t>(smokeFrames);
     const bool markersPassed = !snapshot.supported ||
-        (snapshot.calledSleepCount == presents && snapshot.completedMarkerFrames == presents &&
+        (snapshot.calledSleepCount == markedFrames && snapshot.completedMarkerFrames == markedFrames &&
          snapshot.pairingViolationCount == 0 && (opt.flashIntervalMs <= 0.0 || snapshot.flashMarkerCount > 0));
     bool keepAlivePassed = true;
-    if (opt.syncMode == SyncMode::Fixed_VSyncOff_Tearing) {
+    if (ctx.GetQueuePolicy().repeats && opt.syncMode == SyncMode::Fixed_VSyncOff_Tearing) {
         keepAlivePassed = ctx.HasCachedBackBuffer();
-        for (int i = 0; i < 3; ++i) {
-            const bool presented = ctx.PresentCachedFrame();
-            keepAlivePassed = presented && keepAlivePassed;
+        const auto deadline = Clock::now() + std::chrono::seconds(1);
+        while (ctx.GetKeepAlivePresentCount() < 3 && Clock::now() < deadline) {
+            if (!ctx.PresentCachedFrame()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         keepAlivePassed = keepAlivePassed && ctx.GetKeepAlivePresentCount() >= 3;
     }
-    const bool passed = adapterOk && calibOk && loadPassed && smokeFrames == 120 && markersPassed && keepAlivePassed;
+    // Every presenting transaction including calibration and repeat admitted exactly once.
+    // The pure-compute calibration submitted work without admitting a Present.
+    const bool admissionPassed = ctx.GetWaitableAdmissions() == ctx.GetPresentCallCount() &&
+                                 ctx.GetComputeSubmissions() > 0;
+    const bool passed = adapterOk && calibOk && loadPassed && smokeFrames == 120 && markersPassed &&
+                        keepAlivePassed && admissionPassed;
     auto json = LatencyJson(snapshot, cap, opt.latencyMode);
     json["keepAlivePresents"] = ctx.GetKeepAlivePresentCount();
+    json["admission"] = {{"waitable_admissions", ctx.GetWaitableAdmissions()},
+                         {"present_count", ctx.GetPresentCallCount()},
+                         {"compute_submissions", ctx.GetComputeSubmissions()}, {"passed", admissionPassed}};
     json["adapter"] = AdapterJson(adapter);
     json["adapter"]["physical"] = adapterOk;
     json["tearingSupported"] = ctx.IsTearingSupported();
@@ -616,6 +729,9 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         {"m4_dark_stress.png", LightingPreset::DarkStress, {}},
         {"m4_osltt_flash.png", LightingPreset::BrightNeutral, {}, true},
         {"m4_console_latency_tab.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Latency}},
+        {"m64_early.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Latency}},
+        {"m64_deep.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Latency,
+          .queueFixture = QueueEvidenceFixture::SimulatedDeep}},
         {"m4_blind_test_ui.png", LightingPreset::BrightNeutral,
          {.tab = ConsoleTab::Blind, .fluctuationMode = FluctuationMode::Async, .targetAvgFps = 300.0}},
         {"m5_console_scene_tab.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Scene}},
@@ -645,7 +761,7 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {
         if (!window.ProcessMessages()) return false;
-        frames.Render(i * 0.003, &lab);
+        frames.Render(i * 0.003, &lab, false, true);
     }
     bool allOk = true;
     for (const auto& shot : shots) {
@@ -653,7 +769,7 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         lab.SelectScreenshot(shot.setup);
         for (int i = 0; i < 3; ++i) {
             if (!window.ProcessMessages()) return false;
-            frames.Render(1.23 + i * 0.001, &lab, shot.flash);
+            frames.Render(1.23 + i * 0.001, &lab, shot.flash, true);
         }
         const auto path = opt.screenshotDir / shot.name;
         std::string error;
@@ -687,21 +803,30 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
     return allOk;
 }
 
-Json FinishPresentMon(vrr::core::PresentMonSession& session, const std::filesystem::path& path, std::string error) {
+struct CaptureEvidence {
+    Json summary;
+    std::vector<core::PresentMonRow> pmRows;
+    core::GpuClockSample gpuBefore, gpuAfter;
+    std::string runError;
+};
+
+Json FinishPresentMon(core::PresentMonSession& session, const std::filesystem::path& path, std::string error,
+                      std::vector<core::PresentMonRow>& pmRows) {
     auto warn = [&](const std::string& reason) -> Json {
         std::fprintf(stderr, "PresentMon warning: %s (check installation and ETW permissions).\n", reason.c_str());
         return {{"captured", false}, {"csv_path", PathUtf8(path)}, {"error", reason}};
     };
     if (!error.empty() || !session.Stop(5000, &error)) return warn(error);
-    const auto capture = session.ReadCapturedCsv();
+    auto capture = session.ReadCapturedCsv();
     if (!capture.ok) return warn(capture.error);
 
-    const auto summary = vrr::core::BuildLatencySummary(capture.data);
+    const auto summary = core::BuildLatencySummary(capture.data);
+    pmRows = std::move(capture.data.presentRows);
     std::fprintf(stderr, "PresentMon: %zu frame intervals, %.3f ms mean / %.3f ms p99, %.1f%% independent flip\n",
                  summary.presentStats.count, summary.presentStats.avgMs, summary.presentStats.p99Ms,
                  100.0 * summary.independentFlipRatio);
     return {{"captured", true}, {"csv_path", PathUtf8(path)}, {"frame_interval_samples", summary.presentStats.count},
-            {"frame_interval_definition", "presentmon_v2_cpu_frame_time"},
+            {"frame_interval_definition", "presentmon_v1_ms_between_presents"},
             {"frame_interval_mean_ms", summary.presentStats.avgMs}, {"frame_interval_p99_ms", summary.presentStats.p99Ms},
             {"display_interval_samples", summary.displayStats.count}, {"display_mean_ms", summary.displayStats.avgMs},
             {"display_p99_ms", summary.displayStats.p99Ms}, {"ms_until_displayed_mean", summary.msUntilDisplayedMeanMs},
@@ -710,17 +835,20 @@ Json FinishPresentMon(vrr::core::PresentMonSession& session, const std::filesyst
 }
 
 bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, SyntheticGpuLoad& load,
-              ILowLatencyBackend& backend, const Options& opt, FILE* log, Json& captureSummary) {
+              ILowLatencyBackend& backend, const Options& opt, FILE* log, CaptureEvidence& evidence) {
     frames.LogLockProbe(log, opt.motionSeed.value_or(core::kDemoMotionSeed));
-    const bool loadReady = opt.gpuLoadMs <= 0.0 || CalibrateGpuLoad(ctx, window, frames, load, opt.gpuLoadMs);
-    load.SetEnabled(opt.gpuLoadMs > 0.0 && loadReady);
-    if (window.ShouldQuit()) return loadReady;
+    if (opt.gpuIterations) load.SetFixedIterations(*opt.gpuIterations);
+    else if (opt.gpuLoadMs > 0.0) {
+        if (!CalibrateGpuLoad(ctx, window, frames, load, opt.gpuLoadMs) || !load.GetCurrentIterations()) return false;
+        load.SetEnabled(true);
+    }
+    if (window.ShouldQuit()) return false;
 
     // CPU-paced vsync baseline only. Don't layer a sleep over active driver pacing,
     // uncapped tearing modes, or a run intentionally saturating the GPU.
     std::optional<vrr::core::FramePacer> pacer;
     const double refreshHz = ctx.GetAdapterInfo().refreshHz;
-    if (!ShouldBypassExternalFramePacer(backend.GetMode(), opt.gpuLoadMs) &&
+    if (!load.IsEnabled() &&
         backend.GetMode() == LowLatencyMode::Off && refreshHz > 0.0 &&
         (opt.syncMode == SyncMode::VRR_VSyncOn || opt.syncMode == SyncMode::Fixed_VSyncOn)) {
         pacer.emplace();
@@ -732,9 +860,12 @@ bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, Synt
         cfg.processId = GetCurrentProcessId();
         cfg.outputCsvPath = PathUtf8(opt.presentMonCsv);
         cfg.stopAfterSec = opt.runSeconds;
+        cfg.presentQpc = true;
         presentMon.Start(cfg, &error);
     }
 
+    evidence.gpuBefore = load.SampleClock(ctx);
+    frames.BeginLiveEpoch();
     const auto start = Clock::now();
     const auto elapsed = [&] { return std::chrono::duration<double>(Clock::now() - start).count(); };
     double nextHitchSec = opt.hitchMs > 0.0 ? opt.hitchIntervalSec : 0.0;
@@ -751,7 +882,7 @@ bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, Synt
             while (nextHitchSec <= elapsed()) nextHitchSec += opt.hitchIntervalSec;
             ++hitchCount;
         }
-        frames.Render(elapsed());
+        frames.Render(0.0);
         ++count;
     }
     const double duration = elapsed();
@@ -760,32 +891,213 @@ bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, Synt
                      static_cast<unsigned long long>(hitchCount), opt.hitchMs, opt.hitchIntervalSec);
     }
     ctx.WaitForGpuIdle();
-    if (!opt.presentMonCsv.empty()) captureSummary = FinishPresentMon(presentMon, opt.presentMonCsv, std::move(error));
+    evidence.gpuAfter = load.SampleClock(ctx);
+    load.CollectCompleted(ctx);
+    if (!opt.presentMonCsv.empty())
+        evidence.summary = FinishPresentMon(presentMon, opt.presentMonCsv, std::move(error), evidence.pmRows);
     std::fprintf(log, "Ran %llu frames in %.3f s\n", static_cast<unsigned long long>(count), duration);
-    return loadReady;
+    return count > 0;
 }
 
 void RunInteractive(Win32Window& window, FrameRenderer& frames, InteractiveLab& lab, double maxSeconds) {
+    frames.BeginLiveEpoch();
     const auto started = Clock::now();
     while (window.ProcessMessages()) {
         lab.Pace();
         const double elapsed = std::chrono::duration<double>(Clock::now() - started).count();
         if (maxSeconds > 0.0 && elapsed >= maxSeconds) break;
-        frames.Render(elapsed, &lab);
+        frames.Render(0.0, &lab);
     }
 }
 
+Json Quantiles(std::vector<double>& values) {
+    if (values.empty()) return {{"samples", 0}, {"p50", nullptr}, {"p95", nullptr}, {"p99", nullptr}};
+    std::sort(values.begin(), values.end());
+    const auto at = [&](size_t pct) { return values[(values.size() * pct + 99) / 100 - 1]; };
+    return {{"samples", values.size()}, {"p50", at(50)}, {"p95", at(95)}, {"p99", at(99)}};
+}
+
+template<class T>
+Json Nullable(const std::optional<T>& value) {
+    return value ? Json(*value) : Json(nullptr);
+}
+
+std::string HexHr(int32_t hr) {
+    char text[11]{};
+    std::snprintf(text, sizeof(text), "0x%08X", static_cast<unsigned>(hr));
+    return text;
+}
+
+void AppendQueueEvidence(Json& report, const Options& opt, const Dx12Context& ctx,
+                         const SyntheticGpuLoad& load, LowLatencyMode actualMode, const CaptureEvidence& evidence) {
+    const auto& policy = ctx.GetQueuePolicy();
+    auto readbackPolicy = policy;
+    readbackPolicy.maxLatency = ctx.GetMaximumLatencyReadback();
+    report["queue_policy"] = core::QueuePolicyName(readbackPolicy);
+    report["queue_policy_requested"] = core::QueuePolicyName(opt.queuePolicy);
+    report["queue_gate"] = core::GateName(policy.gate);
+    report["max_latency_requested"] = policy.maxLatency;
+    report["max_latency_readback"] = readbackPolicy.maxLatency;
+    report["queue_pacer_owner"] = policy.owner == core::PacerOwner::Driver ? "driver_requested" :
+                                  policy.owner == core::PacerOwner::Cpu ? "cpu" : "none";
+    report["queue_repeats_enabled"] = policy.repeats && ctx.IsTearingSupported() &&
+        ctx.GetSyncMode() == SyncMode::Fixed_VSyncOff_Tearing && !load.IsEnabled() && actualMode == LowLatencyMode::Off;
+    report["chain_epoch"] = ctx.GetChainEpoch();
+    report["last_present_hr"] = HexHr(ctx.GetLastPresentHr());
+    report["admission_failure"] = ctx.GetAdmissionFailure() ? Json(ctx.GetAdmissionFailure()) : Json(nullptr);
+    report["run_error"] = evidence.runError.empty() ? Json(nullptr) : Json(evidence.runError);
+    report["trace_definition"] = "m64.transaction.v1";
+    report["present_count"] = ctx.GetPresentCallCount();
+    report["waitable_admissions"] = ctx.GetWaitableAdmissions();
+    report["compute_submissions"] = ctx.GetComputeSubmissions();
+    report["repeat_count"] = ctx.GetKeepAlivePresentCount();
+    report["repeat_skipped"] = ctx.GetRepeatSkipped();
+    report["trace_overwritten"] = ctx.GetPresentTrace().Dropped();
+    const auto hz = ctx.GetQpcFrequency(), gpuHz = load.GetTimestampFrequency();
+    const auto ticksMs = [=](int64_t ticks) { return core::TickToNs(ticks, hz) / 1e6; };
+    report["qpc_freq"] = hz;
+    report["gpu_timestamp_freq"] = gpuHz;
+    const auto clockSample = [](core::GpuClockSample sample) -> Json {
+        return sample.valid ? Json{{"gpu", sample.gpu}, {"qpc", sample.qpc}} : Json(nullptr);
+    };
+    report["gpu_clock_calibration"] = {{"before", clockSample(evidence.gpuBefore)},
+                                      {"after", clockSample(evidence.gpuAfter)}};
+    report["gpu_workload"] = {{"fixed", opt.gpuIterations.has_value()}, {"shader", SyntheticGpuLoad::ShaderId},
+                              {"dispatch_groups", SyntheticGpuLoad::DispatchGroups},
+                              {"threads_per_group", SyntheticGpuLoad::ThreadsPerGroup},
+                              {"load_query_slots", core::kQuerySlots}, {"backbuffer_count", ctx.GetBufferCount()}};
+
+    const auto frames = ctx.GetPresentTrace().Snapshot();
+    const auto tolerance = static_cast<int64_t>(hz / 10000); // ±0.1 ms, no unbounded nearest-neighbor match
+    const auto matches = core::MatchPresentRows(frames, evidence.pmRows, tolerance);
+    report["pm_match_tolerance_qpc_ticks"] = tolerance;
+    report["pm_rows"] = evidence.pmRows.size();
+    Json records = Json::array();
+    const auto phase = [](int64_t tick) { return tick ? Json(tick) : Json(nullptr); };
+    struct Group {
+        Json histogram = {{"app_intervals", Json::object()}, {"sync_intervals", Json::object()}};
+        uint64_t count = 0, missing = 0, ambiguous = 0, mismatch = 0, dropped = 0, failed = 0, occluded = 0;
+        std::vector<double> fence, waitable, sleep, present, cutSubmit, gpuQueue, drift, inflight;
+        std::array<std::vector<double>, core::kGpuStageCount> stageMs;
+    };
+    const auto add = [](Json& object, uint32_t interval) {
+        auto& value = object[std::to_string(interval)];
+        value = value.is_null() ? 1u : value.get<uint64_t>() + 1;
+    };
+    using GroupKey = std::tuple<uint64_t, uint64_t, core::FrameKind>;
+    std::map<GroupKey, Group> groups;
+    uint32_t iterations = 0;
+    uint64_t timestampMissing = 0, dispatchCount = 0;
+    double measuredSum = 0.0;
+    std::vector<double> gpuTimes;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const auto& f = frames[i];
+        const auto& pm = matches[i];
+        auto& group = groups[{f.chainEpoch, f.epoch, f.kind}];
+        ++group.count;
+        add(group.histogram["app_intervals"], f.interval);
+        if (pm.status == core::PresentMatchStatus::Ambiguous) ++group.ambiguous;
+        else if (!pm.pmSyncInterval) ++group.missing;
+        else {
+            add(group.histogram["sync_intervals"], *pm.pmSyncInterval);
+            if (*pm.pmSyncInterval != f.interval) ++group.mismatch;
+        }
+        if (pm.dropped.value_or(false)) ++group.dropped;
+        if (FAILED(f.hr)) ++group.failed;
+        if (f.hr == DXGI_STATUS_OCCLUDED) ++group.occluded;
+        const bool dispatchLoad = f.gpuIterations != 0;
+        const bool hasLoadSlot = f.loadRingSlot != core::kNoLoadSlot;
+        const bool timedContent = f.epoch > 0 && f.kind == core::FrameKind::Content;
+        const bool haveGpu = hasLoadSlot && f.gpuEnd > f.gpuBegin && gpuHz > 0;
+        const auto gpuMs = haveGpu ? std::optional((f.gpuEnd - f.gpuBegin) * 1000.0 / gpuHz) : std::nullopt;
+        if (timedContent && dispatchLoad) {
+            ++dispatchCount;
+            iterations = f.gpuIterations;
+            if (gpuMs) { gpuTimes.push_back(*gpuMs); measuredSum += *gpuMs; }
+            else ++timestampMissing;
+        }
+        const auto alignment = haveGpu ? core::AlignGpuTick(f.gpuBegin, gpuHz, hz, evidence.gpuBefore,
+                                                          evidence.gpuAfter) : core::GpuClockAlignment{};
+        Json stagesMs = Json::object();
+        for (uint32_t j = 0; j < core::kGpuStageCount; ++j) {
+            const auto [begin, end] = f.gpuStages[j];
+            const std::optional<double> ms = begin && end >= begin && gpuHz ?
+                std::optional(static_cast<double>(end - begin) * 1000.0 / static_cast<double>(gpuHz)) : std::nullopt;
+            stagesMs[core::GpuStageName(static_cast<core::GpuStage>(j))] = Nullable(ms);
+            if (ms) group.stageMs[j].push_back(*ms);
+        }
+        if (alignment.calibrationDriftMs) group.drift.push_back(*alignment.calibrationDriftMs);
+        const auto sceneGpu = f.gpuStages[static_cast<uint32_t>(core::GpuStage::Scene)].begin;
+        const auto sceneAlignment = core::AlignGpuTick(sceneGpu, gpuHz, hz, evidence.gpuBefore, evidence.gpuAfter);
+        if (sceneAlignment.qpc && f.submit > 0) group.gpuQueue.push_back(ticksMs(*sceneAlignment.qpc - f.submit));
+        if (f.kind != core::FrameKind::Repeat) group.fence.push_back(ticksMs(f.fenceWaitTicks));
+        if (f.waitedOnWaitable) group.waitable.push_back(ticksMs(f.waitableTicks));
+        if (f.sleepStart) group.sleep.push_back(ticksMs(f.sleepEnd - f.sleepStart));
+        if (f.cut && f.submit) group.cutSubmit.push_back(ticksMs(f.submit - f.cut));
+        group.present.push_back(ticksMs(f.presentOut - f.presentIn));
+        group.inflight.push_back(f.inflightContent);
+        records.push_back({{"presentId", f.presentId}, {"chainEpoch", f.chainEpoch}, {"epoch", f.epoch},
+            {"contentId", f.contentId}, {"markerId", f.markerId ? Json(f.markerId) : Json(nullptr)},
+            {"kind", core::FrameKindName(f.kind)}, {"swapChainAddress", f.swapChainAddress}, {"pid", f.pid}, {"tid", f.tid},
+            {"QPC_in", f.presentIn}, {"QPC_out", f.presentOut}, {"dxgiHr", HexHr(f.hr)},
+            {"appInterval", f.interval}, {"appFlags", f.flags}, {"pmSyncInterval", Nullable(pm.pmSyncInterval)},
+            {"pm_match", pm.status == core::PresentMatchStatus::Ambiguous ? "ambiguous" :
+                         pm.status == core::PresentMatchStatus::Matched ? "matched" : "missing"},
+            {"pm_dropped", Nullable(pm.dropped)}, {"backbufferIndex", f.backbufferIndex}, {"fence", f.fence},
+            {"loadRingSlot", hasLoadSlot ? Json(f.loadRingSlot) : Json(nullptr)},
+            {"loadSerial", hasLoadSlot ? Json(f.loadSerial) : Json(nullptr)},
+            {"loadGeneration", hasLoadSlot ? Json(f.loadGeneration) : Json(nullptr)},
+            {"load_timestamp_reserved", f.loadTimestampReserved}, {"gpu_iterations", f.gpuIterations},
+            {"gpuBegin", haveGpu ? Json(f.gpuBegin) : Json(nullptr)}, {"gpuEnd", haveGpu ? Json(f.gpuEnd) : Json(nullptr)},
+            {"gpuBegin_qpc", Nullable(alignment.qpc)}, {"gpuSceneStart_qpc", Nullable(sceneAlignment.qpc)}, {"gpu_clock_drift_ms", Nullable(alignment.calibrationDriftMs)},
+            {"gpu_ms", Nullable(gpuMs)}, {"gpu_stage_ms", std::move(stagesMs)}, {"epochQpc", f.epochQpc}, {"wake", f.wake}, {"fenceReady", f.fenceReady},
+            {"slotReady", f.slotReady}, {"waitable_ticks", f.waitedOnWaitable ? Json(f.waitableTicks) : Json(nullptr)},
+            {"slot_fence_ticks", f.kind == core::FrameKind::Repeat ? Json(nullptr) : Json(f.fenceWaitTicks)},
+            {"sleepStart", phase(f.sleepStart)}, {"sleepEnd", phase(f.sleepEnd)}, {"cut", phase(f.cut)},
+            {"lastInputSeq", f.lastInputSeq != UINT64_MAX ? Json(f.lastInputSeq) : Json(nullptr)},
+            {"simulationStart", phase(f.simulationStart)}, {"simulationEnd", phase(f.simulationEnd)},
+            {"submitStart", phase(f.submitStart)}, {"submit", phase(f.submit)}, {"submitEnd", phase(f.submitEnd)},
+            {"inflight_content_fence_proxy", f.inflightContent}});
+    }
+    report["gpu_iterations"] = iterations;
+    report["gpu_dispatch_count"] = dispatchCount;
+    report["load_timestamp_missing"] = timestampMissing;
+    report["load_missing_slots"] = load.GetMissingLoadSlots();
+    report["gpu_measured_ms"] = gpuTimes.empty() ? Json(nullptr) : Json(measuredSum / gpuTimes.size());
+    report["gpu_dispatch_ms"] = Quantiles(gpuTimes);
+    report["present_trace"] = std::move(records);
+    Json grouped = Json::array();
+    for (auto& [key, g] : groups) {
+        auto& [chain, epoch, kind] = key;
+        Json stages = Json::object();
+        for (uint32_t j = 0; j < core::kGpuStageCount; ++j)
+            stages[core::GpuStageName(static_cast<core::GpuStage>(j))] = Quantiles(g.stageMs[j]);
+        g.histogram.update({{"chainEpoch", chain}, {"epoch", epoch}, {"kind", core::FrameKindName(kind)},
+            {"count", g.count}, {"missing", g.missing}, {"ambiguous", g.ambiguous}, {"mismatch", g.mismatch},
+            {"pm_dropped", g.dropped}, {"failed", g.failed}, {"occluded", g.occluded},
+            {"slot_fence_ms", Quantiles(g.fence)}, {"waitable_ms", Quantiles(g.waitable)},
+            {"sdk_sleep_ms", Quantiles(g.sleep)}, {"present_ms", Quantiles(g.present)},
+            {"cut_to_submit_ms", Quantiles(g.cutSubmit)}, {"gpu_stage_ms", std::move(stages)},
+            {"gpu_start_from_submit_ms", Quantiles(g.gpuQueue)}, {"gpu_clock_drift_ms", Quantiles(g.drift)},
+            {"inflight_content_fence_proxy", Quantiles(g.inflight)}});
+        grouped.push_back(std::move(g.histogram));
+    }
+    report["present_by_chain_epoch_kind"] = std::move(grouped);
+}
+
 bool WriteLatencyReport(const Options& opt, const Dx12Context& ctx, ILowLatencyBackend& backend,
-                        const ReflexAutoCapEstimate& cap, Json captureSummary) {
-    auto report = LatencyJson(backend.PollTelemetry(), cap, opt.latencyMode);
+                        const ReflexAutoCapEstimate& cap, const SyntheticGpuLoad& load, const CaptureEvidence& evidence) {
+    const auto snapshot = backend.PollTelemetry();
+    auto report = LatencyJson(snapshot, cap, opt.latencyMode);
     report["adapter"] = AdapterJson(ctx.GetAdapterInfo());
     report["sync_mode"] = SyncModeName(ctx.GetSyncMode());
-    report["gpu_load_ms"] = opt.gpuLoadMs;
+    report["gpu_load_ms"] = opt.gpuIterations ? Json(nullptr) : Json(opt.gpuLoadMs);
     report["reflex_auto_cap"] = {{"refresh_hz", cap.refreshHz}, {"formula_3600_fps", cap.formula3600Fps},
                                  {"formula_4096_fps", cap.formula4096Fps}, {"margin_3600_ms", cap.margin3600Ms},
                                  {"margin_4096_ms", cap.margin4096Ms}};
-    if (!captureSummary.is_null()) report["presentmon"] = std::move(captureSummary);
-    std::ofstream out(opt.latencyReport);
+    if (!evidence.summary.is_null()) report["presentmon"] = evidence.summary;
+    AppendQueueEvidence(report, opt, ctx, load, snapshot.mode, evidence);
+    std::ofstream out(NativeReportPath(opt.latencyReport));
     out << report.dump(2) << '\n';
     out.close();
     if (out) return true;
@@ -855,7 +1167,7 @@ int wmain(int argc, wchar_t** argv) {
 
     Dx12Context ctx;
     const Dx12InitOptions io{window.GetHwnd(), static_cast<uint32_t>(winW), static_cast<uint32_t>(winH)};
-    if (!ctx.Initialize(io, &error)) {
+    if (!ctx.Initialize(io, desktop, opt.queuePolicy, &error)) {
         std::fprintf(stderr, "DX12 init failed: %s\n", error.c_str());
         return 1;
     }
@@ -865,9 +1177,11 @@ int wmain(int argc, wchar_t** argv) {
     auto backend = CreateLowLatencyBackendForVendor(adapter.vendorId);
     if (!backend->Initialize(ctx.GetDevice(), &error)) {
         std::fprintf(stderr, "%s\n", error.c_str());
+        if (opt.latencyMode != LowLatencyMode::Off) return 1;
     } else if (!backend->SetMode(opt.latencyMode)) {
         std::fprintf(stderr, "%s mode switch failed: %s\n", backend->GetName(),
                      backend->PollTelemetry().statusMessage.c_str());
+        return 1;
     }
 
     ShootingRangeScene scene;
@@ -898,45 +1212,54 @@ int wmain(int argc, wchar_t** argv) {
                                                          : std::nullopt);
     FILE* log = opt.selfTest ? stderr : stdout;
     bool passed = true;
-    Json captureSummary;
-    if (opt.selfTest && !RunSelfTest(ctx, window, frames, scene, load, *backend, opt, cap)) passed = false;
-    if (interactive || !opt.screenshotDir.empty()) {
-        InteractiveLab lab(ctx, window, scene, overlay, load, *backend, opt.reportDir);
-        if (!lab.Initialize(&error)) {
-            std::fprintf(stderr, "Console initialization failed: %s\n", error.c_str());
-            return 1;
-        }
-        if (interactive) {
-            const bool calibrated = CalibrateGpuLoad(ctx, window, frames, load, opt.gpuLoadMs > 0.0 ? opt.gpuLoadMs : 4.0);
-            load.SetEnabled(false);
-            if (!window.ShouldQuit()) {
-                lab.ConfigureInitialProjection(opt.cs2FovDeg, opt.aspectPreset);
-                lab.ConfigureInitialTargetFaction(opt.targetFaction);
-                lab.ConfigureInitialTargetLock(opt.lockTarget, opt.targetSpeed, opt.humanLock, opt.motionSeed);
-                if (opt.flickTarget) {
-                    lab.ConfigureInitialFlick(opt.flickTarget, opt.flickDurationSec, opt.flickAccelWeight,
-                                              opt.flickDecelWeight);
-                }
-                if (opt.fluctuation || opt.targetFps) {
-                    lab.ConfigureInitialFluctuation(opt.fluctuation.value_or(vrr::core::FluctuationMode::Async),
-                                                    opt.targetFps.value_or(300.0));
-                }
-                lab.StartInteraction(calibrated, opt.gpuLoadMs);
-                if (opt.hideConsole) lab.SetConsoleVisible(false);
-                RunInteractive(window, frames, lab, opt.interactiveSeconds);
+    CaptureEvidence evidence;
+    try {
+        if (opt.selfTest && !RunSelfTest(ctx, window, frames, scene, load, *backend, opt, cap)) passed = false;
+        if (interactive || !opt.screenshotDir.empty()) {
+            InteractiveLab lab(ctx, window, scene, overlay, load, *backend, opt.reportDir);
+            if (!lab.Initialize(&error)) {
+                std::fprintf(stderr, "Console initialization failed: %s\n", error.c_str());
+                return 1;
             }
-        } else if (!CaptureScreenshots(ctx, window, frames, scene, lab, opt, log)) {
-            passed = false;
+            if (interactive) {
+                const bool calibrated = CalibrateGpuLoad(ctx, window, frames, load, opt.gpuLoadMs > 0.0 ? opt.gpuLoadMs : 4.0);
+                load.SetEnabled(false);
+                if (!window.ShouldQuit()) {
+                    lab.ConfigureInitialProjection(opt.cs2FovDeg, opt.aspectPreset);
+                    lab.ConfigureInitialTargetFaction(opt.targetFaction);
+                    lab.ConfigureInitialTargetLock(opt.lockTarget, opt.targetSpeed, opt.humanLock, opt.motionSeed);
+                    if (opt.flickTarget) {
+                        lab.ConfigureInitialFlick(opt.flickTarget, opt.flickDurationSec, opt.flickAccelWeight,
+                                                  opt.flickDecelWeight);
+                    }
+                    if (opt.fluctuation || opt.targetFps) {
+                        lab.ConfigureInitialFluctuation(opt.fluctuation.value_or(vrr::core::FluctuationMode::Async),
+                                                        opt.targetFps.value_or(300.0));
+                    }
+                    lab.StartInteraction(calibrated, opt.gpuLoadMs);
+                    if (opt.hideConsole) lab.SetConsoleVisible(false);
+                    RunInteractive(window, frames, lab, opt.interactiveSeconds);
+                }
+            } else if (!CaptureScreenshots(ctx, window, frames, scene, lab, opt, log)) {
+                passed = false;
+            }
         }
-    }
-    if (opt.runSeconds > 0.0 && !window.ShouldQuit()) {
-        scene.SetLightingPreset(opt.lighting);
-        scene.SetProjection(opt.cs2FovDeg, opt.aspectPreset);
-        scene.SetTargetFaction(opt.targetFaction);
-        if (!RunTimed(ctx, window, frames, load, *backend, opt, log, captureSummary)) passed = false;
-    }
+        if (opt.runSeconds > 0.0 && !window.ShouldQuit()) {
+            scene.SetLightingPreset(opt.lighting);
+            scene.SetProjection(opt.cs2FovDeg, opt.aspectPreset);
+            scene.SetTargetFaction(opt.targetFaction);
+            if (!RunTimed(ctx, window, frames, load, *backend, opt, log, evidence)) passed = false;
+        }
 
-    ctx.WaitForGpuIdle();
-    if (!opt.latencyReport.empty() && !WriteLatencyReport(opt, ctx, *backend, cap, std::move(captureSummary))) passed = false;
+        ctx.WaitForGpuIdle();
+        load.CollectCompleted(ctx);
+    } catch (const std::exception& ex) {
+        evidence.runError = ex.what();
+        std::fprintf(stderr, "Frame execution failed: %s\n", ex.what());
+        passed = false;
+        // Drain already-submitted work before resources are destroyed, even on a poisoned chain.
+        try { ctx.WaitForGpuIdle(); load.CollectCompleted(ctx); } catch (const std::exception&) {}
+    }
+    if (!opt.latencyReport.empty() && !WriteLatencyReport(opt, ctx, *backend, cap, load, evidence)) passed = false;
     return passed ? 0 : 1;
 }

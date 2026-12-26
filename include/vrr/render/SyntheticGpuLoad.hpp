@@ -44,12 +44,21 @@ public:
     void SetEnabled(bool on) { enabled_ = on; }
     bool IsEnabled() const { return enabled_; }
 
-    // Records the compute dispatch + timestamps into the command list for the given slot.
-    void RecordLoadPass(Dx12Context& ctx, uint32_t frameSlot = 0);
+    void SetFixedIterations(uint32_t n);
+    static constexpr uint32_t DispatchGroups = 1024, ThreadsPerGroup = 256;
+    static constexpr auto ShaderId = "SyntheticLoadCS.hlsl:CSMain/cs_5_0";
+    uint64_t GetMissingLoadSlots() const { return ring_.Missing(); }
+    uint64_t GetTimestampFrequency() const { return timestampFreq_; }
+    core::GpuClockSample SampleClock(Dx12Context& ctx) const;
 
-    // Reads back timestamp query results for the given slot after the GPU has finished it.
-    // Returns the measured dispatch ms, or <= 0 if not yet available.
-    double GetLastMeasuredGpuMs(uint32_t frameSlot = 0);
+    void StampStage(Dx12Context& ctx, core::FrameTrace& frame, const core::LoadTicket& ticket,
+                    core::GpuStage stage, bool begin);
+    void ResolveStages(Dx12Context& ctx, const core::FrameTrace& frame, const core::LoadTicket& ticket);
+    void RecordLoadPass(Dx12Context& ctx, core::FrameTrace& frame, const core::LoadTicket& ticket);
+    core::LoadTicket ReserveLoadSlot(uint64_t loadSerial) { return ring_.ReserveLoadSlot(loadSerial); }
+    void CommitLoad(const core::LoadTicket& ticket, const core::FrameTrace& frame);
+    // Only read completed fences. No wait and no read of an in-flight slot.
+    double CollectCompleted(Dx12Context& ctx, uint64_t measurePresent = 0);
 
     const GpuLoadCalibrationReport& GetCalibrationReport() const { return report_; }
 
@@ -73,7 +82,8 @@ private:
     uint32_t currentIterations_ = 0;
     bool enabled_ = false;
     bool initialized_ = false;
-    uint64_t readbackFence_ = 0;
+    bool fixedIterations_ = false;
+    core::LoadTraceRing ring_;
     GpuLoadCalibrationReport report_;
 };
 

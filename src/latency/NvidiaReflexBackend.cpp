@@ -179,6 +179,8 @@ void NvidiaReflexBackend::RecordAndSendMarker(uint64_t frameId, LatencyMarkerTyp
 }
 
 void NvidiaReflexBackend::MarkInputSample(uint64_t frameId) {
+    // A CPU input cut may precede the SDK SimulationStart marker. Keep it in
+    // the application trace; only send the SDK marker once that frame is open.
     QueueOrSendMarker(frameId, LatencyMarkerType::InputSample);
 }
 

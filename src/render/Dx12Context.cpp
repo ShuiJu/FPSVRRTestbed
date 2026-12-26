@@ -1,4 +1,8 @@
 #include "vrr/render/Dx12Context.hpp"
+#include "vrr/core/InputTimeline.hpp"
+
+#include <limits>
+#include <stdexcept>
 #include "vrr/render/D3D12Helpers.hpp"
 
 #include <algorithm>
@@ -85,6 +89,7 @@ bool Dx12Context::QueryBestPhysicalAdapter(AdapterInfo& outInfo, std::string& ou
 
         Candidate c;
         c.adapter = ad;
+        c.info.adapterLuid = desc.AdapterLuid;
         c.info.vendorId = desc.VendorId;
         c.info.deviceId = desc.DeviceId;
         c.info.description = std::move(description);
@@ -156,7 +161,7 @@ bool Dx12Context::CreateSwapChain(const Dx12InitOptions& options, std::string* o
     scd.SampleDesc.Count = 1;
     scd.SampleDesc.Quality = 0;
     scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scd.BufferCount = options.bufferCount;
+    scd.BufferCount = bufferCount_;
     scd.Scaling = DXGI_SCALING_STRETCH;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
@@ -178,9 +183,16 @@ bool Dx12Context::CreateSwapChain(const Dx12InitOptions& options, std::string* o
 
     factory_->MakeWindowAssociation(options.hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-    swapChain_->SetMaximumFrameLatency(options.maxFrameLatency);
-    frameLatencyWaitable_ = swapChain_->GetFrameLatencyWaitableObject();
-    (void)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    const HRESULT setHr = swapChain_->SetMaximumFrameLatency(policy_.maxLatency);
+    const HRESULT getHr = SUCCEEDED(setHr) ? swapChain_->GetMaximumFrameLatency(&latencyReadback_) : setHr;
+    if (SUCCEEDED(getHr)) frameLatencyWaitable_ = swapChain_->GetFrameLatencyWaitableObject();
+    if (!core::CheckQueueReadback(policy_, setHr, getHr, latencyReadback_, frameLatencyWaitable_ != nullptr)) {
+        if (outError) *outError = "DXGI latency setup failed (Set=" + HrToString(setHr) + ", Get=" +
+            HrToString(getHr) + ", requested=" + std::to_string(policy_.maxLatency) +
+            ", readback=" + std::to_string(latencyReadback_) + ", waitable=" +
+            (frameLatencyWaitable_ ? "present)" : "missing)");
+        return false;
+    }
     return true;
 }
 
@@ -208,51 +220,60 @@ bool Dx12Context::CreateBackBufferViews(std::string* outError) {
     return true;
 }
 
-bool Dx12Context::Initialize(const Dx12InitOptions& options, std::string* outError) {
-    Shutdown();
-    if (!options.hwnd || options.width == 0 || options.height == 0) {
-        if (outError) *outError = "invalid window handle or size";
+bool Dx12Context::Initialize(const Dx12InitOptions& options, const AdapterInfo& desktop,
+                             const core::QueuePolicy& policy, std::string* outError) {
+    if (factory_ || initialized_ || !options.hwnd || options.width == 0 || options.height == 0) {
+        if (outError) *outError = "invalid window/size or context already in use";
         return false;
     }
-    if (options.bufferCount < 2 || options.bufferCount > 3) {
-        if (outError) *outError = "bufferCount must be 2 or 3";
+    options_ = options;
+    adapterInfo_ = desktop;
+    std::string error;
+    const bool ready = CreateChain(policy, desktop.adapterLuid, error);
+    if (!ready && outError) *outError = std::move(error);
+    return ready;
+}
+
+bool Dx12Context::CreateChain(const core::QueuePolicy& policy, LUID adapterLuid, std::string& error) {
+    if (!options_.hwnd || !core::CanCreateChain(policy, factory_ != nullptr || initialized_)) {
+        error = "queue policy is startup-only; invalid policy or existing chain";
         return false;
     }
+    const auto& options = options_;
+    auto* outError = &error;
     width_ = options.width;
     height_ = options.height;
-    bufferCount_ = options.bufferCount;
-
-    std::string err;
-    if (!QueryBestPhysicalAdapter(adapterInfo_, err)) {
-        if (outError) *outError = err;
-        return false;
-    }
-
+    policy_ = policy;
     HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_));
     if (FAILED(hr)) {
-        if (outError) *outError = "CreateDXGIFactory2 failed: " + HrToString(hr);
+        error = "CreateDXGIFactory2 failed: " + HrToString(hr);
         return false;
     }
-    ComPtr<IDXGIFactory6> f6;
-    ComPtr<IDXGIAdapter1> chosen;
-    if (SUCCEEDED(factory_.As(&f6)) && f6) {
-        for (UINT i = 0;; ++i) {
-            ComPtr<IDXGIAdapter1> ad;
-            if (FAILED(f6->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&ad))))
-                break;
-            DXGI_ADAPTER_DESC1 d{};
-            if (FAILED(ad->GetDesc1(&d))) continue;
-            if (d.VendorId == adapterInfo_.vendorId && d.DeviceId == adapterInfo_.deviceId) {
-                chosen = ad;
-                break;
-            }
+    auto matches = [adapterLuid](LUID candidate) {
+        return core::SameAdapterLuid(adapterLuid.LowPart, adapterLuid.HighPart,
+                                     candidate.LowPart, candidate.HighPart);
+    };
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> ad;
+        if (FAILED(factory_->EnumAdapters1(i, &ad))) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(ad->GetDesc1(&desc)) && matches(desc.AdapterLuid)) {
+            adapter_ = std::move(ad);
+            break;
         }
     }
-    if (!chosen) {
-        if (outError) *outError = "failed to re-acquire selected adapter";
+    if (!adapter_) {
+        error = "failed to re-acquire selected AdapterLuid";
         return false;
     }
-    adapter_ = chosen;
+    ComPtr<IDXGIOutput> boundOutput;
+    DXGI_OUTPUT_DESC outputDesc{};
+    if (!adapterInfo_.outputName.empty() &&
+        (FAILED(adapter_->EnumOutputs(0, &boundOutput)) || FAILED(boundOutput->GetDesc(&outputDesc)) ||
+         Utf8(outputDesc.DeviceName) != adapterInfo_.outputName)) {
+        error = "output no longer matches adapter probe";
+        return false;
+    }
 
     if (options.enableDebugLayer) {
         ComPtr<ID3D12Debug> dbg;
@@ -262,6 +283,11 @@ bool Dx12Context::Initialize(const Dx12InitOptions& options, std::string* outErr
     hr = D3D12CreateDevice(adapter_.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_));
     if (FAILED(hr)) {
         if (outError) *outError = "D3D12CreateDevice failed: " + HrToString(hr);
+        return false;
+    }
+
+    if (!matches(device_->GetAdapterLuid())) {
+        error = "D3D12 device LUID does not match adapter probe";
         return false;
     }
 
@@ -302,7 +328,12 @@ bool Dx12Context::Initialize(const Dx12InitOptions& options, std::string* outErr
         Shutdown();
         return false;
     }
-    commandList_->Close();
+    hr = commandList_->Close();
+    if (FAILED(hr)) {
+        error = "initial command list Close failed: " + HrToString(hr);
+        Shutdown();
+        return false;
+    }
 
     // Fence + event.
     hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
@@ -373,6 +404,16 @@ bool Dx12Context::Initialize(const Dx12InitOptions& options, std::string* outErr
     lastPresentHr_ = S_OK;
     frameBegun_ = false;
     frameListClosed_ = false;
+    LARGE_INTEGER hz{};
+    if (!QueryPerformanceFrequency(&hz) || hz.QuadPart <= 0) {
+        error = "QueryPerformanceFrequency failed";
+        Shutdown();
+        return false;
+    }
+    qpcFreq_ = static_cast<uint64_t>(hz.QuadPart);
+    trace_.Clear();
+    ++chainEpoch_;
+    SetTraceEpoch(QpcNow());
     initialized_ = true;
     return true;
 }
@@ -390,7 +431,8 @@ void Dx12Context::ReleaseSyncObjects() {
 
 void Dx12Context::Shutdown() {
     if (initialized_ || device_) {
-        WaitForGpuIdle();
+        // Destruction is best-effort; do not throw from Shutdown on a removed device.
+        try { WaitForGpuIdle(); } catch (const std::exception&) {}
     }
     ReleaseSyncObjects();
     for (auto& bb : backBuffers_) bb.Reset();
@@ -402,6 +444,7 @@ void Dx12Context::Shutdown() {
     hasCachedBackBuffer_ = false;
     frameClearedBlack_ = false;
     keepAlivePresentCount_ = 0;
+    latencyReadback_ = 0;
     rtvHeap_.Reset();
     swapChain_.Reset();
     fence_.Reset();
@@ -411,43 +454,77 @@ void Dx12Context::Shutdown() {
     factory_.Reset();
     initialized_ = false;
     frameBegun_ = false;
+    inTransaction_ = false;
+    poisoned_ = false;
+    admissionFailure_ = nullptr;
+    contentId_ = cachedContentId_ = repeatSkipped_ = waitableAdmissions_ = computeSubmissions_ = 0;
+    std::fill(std::begin(fenceValues_), std::end(fenceValues_), 0);
+    contentInFlight_.fill(false);
+    nextFenceValue_ = 1;
+}
+
+int64_t Dx12Context::QpcNow() {
+    LARGE_INTEGER tick{};
+    QueryPerformanceCounter(&tick);
+    return tick.QuadPart;
+}
+
+void Dx12Context::Require(HRESULT hr, const char* operation) {
+    if (SUCCEEDED(hr)) return;
+    poisoned_ = true;
+    throw std::runtime_error(std::string(operation) + ": " + HrToString(hr));
+}
+
+uint64_t Dx12Context::GetCompletedFence() const {
+    const auto completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX) throw std::runtime_error("D3D12 fence reports device removal");
+    return completed;
+}
+
+void Dx12Context::WaitForFence(uint64_t value) {
+    if (GetCompletedFence() >= value) return;
+    Require(fence_->SetEventOnCompletion(value, fenceEvent_), "SetEventOnCompletion");
+    const DWORD res = WaitForSingleObject(fenceEvent_, 5000);
+    if (res != WAIT_OBJECT_0) {
+        admissionFailure_ = res == WAIT_TIMEOUT ? "slot_fence_timeout" : "slot_fence_failed";
+        Require(res == WAIT_TIMEOUT ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : E_FAIL, admissionFailure_);
+    }
+    if (GetCompletedFence() < value) Require(E_FAIL, "incomplete allocator fence");
 }
 
 void Dx12Context::WaitForGpuIdle() {
     if (!commandQueue_ || !fence_) return;
     const uint64_t value = nextFenceValue_++;
-    if (FAILED(commandQueue_->Signal(fence_.Get(), value))) return;
-    if (fence_->GetCompletedValue() < value) {
-        if (fenceEvent_ && SUCCEEDED(fence_->SetEventOnCompletion(value, fenceEvent_))) {
-            WaitForSingleObject(fenceEvent_, INFINITE);
-        } else {
-            while (fence_->GetCompletedValue() < value) {
-                SwitchToThread();
-            }
-        }
-    }
+    Require(commandQueue_->Signal(fence_.Get(), value), "idle Signal");
+    WaitForFence(value);
 }
 
 ID3D12Resource* Dx12Context::GetCurrentBackBuffer() const {
     if (!swapChain_) return nullptr;
-    uint32_t idx = swapChain_->GetCurrentBackBufferIndex();
+    const uint32_t idx = frameBegun_ ? frameIndex_ : swapChain_->GetCurrentBackBufferIndex();
     return backBuffers_[idx].Get();
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE Dx12Context::GetCurrentBackBufferRtv() const {
     D3D12_CPU_DESCRIPTOR_HANDLE h = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
     if (!swapChain_) return h;
-    uint32_t idx = swapChain_->GetCurrentBackBufferIndex();
+    const uint32_t idx = frameBegun_ ? frameIndex_ : swapChain_->GetCurrentBackBufferIndex();
     h.ptr += static_cast<SIZE_T>(idx) * rtvDescriptorSize_;
     return h;
 }
 
-void Dx12Context::BeginFrame() {
-    BeginFrameCommands(true);
+void Dx12Context::BeginComputeFrame() {
+    if (!initialized_ || poisoned_ || inTransaction_ || frameBegun_)
+        Require(E_UNEXPECTED, "BeginComputeFrame");
+    frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
+    WaitForFence(fenceValues_[frameIndex_]);
+    ResetFrameCommands();
 }
 
-void Dx12Context::BeginComputeFrame() {
-    BeginFrameCommands(false);
+void Dx12Context::SubmitComputeFrame() {
+    if (!frameBegun_ || inTransaction_) Require(E_UNEXPECTED, "SubmitComputeFrame");
+    SubmitFrame(FrameOutput::ComputeOnly);
+    ++computeSubmissions_;
 }
 
 void Dx12Context::ClearBackBufferBlack() {
@@ -460,33 +537,29 @@ void Dx12Context::ClearBackBufferBlack() {
     commandList_->ClearRenderTargetView(GetCurrentBackBufferRtv(), black, 0, nullptr);
 }
 
-void Dx12Context::BeginFrameCommands(bool waitForSwapChain) {
-    if (!initialized_ || frameBegun_) return;
+void Dx12Context::ResetFrameCommands() {
     frameClearedBlack_ = false;
-    // frameIndex_ keeps in sync with swapchain back buffer index.
-    frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
-    // Wait if the allocator for this frame slot is still in flight.
-    if (fenceValues_[frameIndex_] != 0 && fence_->GetCompletedValue() < fenceValues_[frameIndex_]) {
-        if (fenceEvent_ && SUCCEEDED(fence_->SetEventOnCompletion(fenceValues_[frameIndex_], fenceEvent_))) {
-            WaitForSingleObject(fenceEvent_, INFINITE);
-        }
-    }
-    // Wait for swapchain frame latency object to avoid DXGI queueing growth.
-    if (waitForSwapChain && frameLatencyWaitable_) {
-        WaitForSingleObjectEx(frameLatencyWaitable_, 1000, TRUE);
-    }
-    commandAllocators_[frameIndex_]->Reset();
-    commandList_->Reset(commandAllocators_[frameIndex_].Get(), nullptr);
+    Require(commandAllocators_[frameIndex_]->Reset(), "allocator Reset");
+    Require(commandList_->Reset(commandAllocators_[frameIndex_].Get(), nullptr), "command list Reset");
     frameBegun_ = true;
     frameListClosed_ = false;
 }
 
-void Dx12Context::SubmitFrame(FrameOutput output) {
+void Dx12Context::SubmitCommands(core::FrameTrace* trace) {
+    Require(commandList_->Close(), "command list Close");
+    ID3D12CommandList* lists[] = {commandList_.Get()};
+    if (trace) trace->submit = QpcNow();
+    commandQueue_->ExecuteCommandLists(1, lists);
+    frameListClosed_ = true;
+}
+
+void Dx12Context::SubmitFrame(FrameOutput output, core::FrameTrace* trace, const FrameWork* work) {
     if (!initialized_ || !frameBegun_ || frameListClosed_) return;
-    const bool cacheFrame = output == FrameOutput::Present &&
+    const bool cacheFrame = policy_.repeats && tearingSupported_ && output == FrameOutput::Present &&
         syncMode_ == vrr::core::SyncMode::Fixed_VSyncOff_Tearing &&
         !frameClearedBlack_ && cachedBackBuffer_;
     if (cacheFrame) {
+        if (trace && work && work->cacheTimestamp) work->cacheTimestamp(*trace, true);
         auto* backBuffer = GetCurrentBackBuffer();
         const D3D12_RESOURCE_BARRIER toCopy[] = {
             d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -503,37 +576,30 @@ void Dx12Context::SubmitFrame(FrameOutput output) {
                                 D3D12_RESOURCE_STATE_COPY_SOURCE),
         };
         commandList_->ResourceBarrier(2, afterCopy);
+        if (trace && work && work->cacheTimestamp) work->cacheTimestamp(*trace, false);
     } else if (output == FrameOutput::Present) {
         const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                  D3D12_RESOURCE_STATE_PRESENT);
         commandList_->ResourceBarrier(1, &barrier);
     }
-    const HRESULT hr = commandList_->Close();
-    if (SUCCEEDED(hr)) {
-        ID3D12CommandList* lists[] = {commandList_.Get()};
-        commandQueue_->ExecuteCommandLists(1, lists);
-        if (cacheFrame) hasCachedBackBuffer_ = true;
-    }
-    frameListClosed_ = true;
+    if (trace && work && work->finishRecording) work->finishRecording(*trace);
+    SubmitCommands(trace);
+    if (cacheFrame) hasCachedBackBuffer_ = true;
     if (output == FrameOutput::ComputeOnly) FinishFrame();
 }
 
 void Dx12Context::PrepareReadbackForPresent() {
     if (!frameBegun_ || !frameListClosed_) return;
     // The readback is done and the GPU is idle, so the frame's allocator can be reused.
-    commandAllocators_[frameIndex_]->Reset();
-    commandList_->Reset(commandAllocators_[frameIndex_].Get(), nullptr);
+    Require(commandAllocators_[frameIndex_]->Reset(), "readback allocator Reset");
+    Require(commandList_->Reset(commandAllocators_[frameIndex_].Get(), nullptr), "readback command list Reset");
     const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                              D3D12_RESOURCE_STATE_PRESENT);
     commandList_->ResourceBarrier(1, &barrier);
-    if (SUCCEEDED(commandList_->Close())) {
-        ID3D12CommandList* lists[] = {commandList_.Get()};
-        commandQueue_->ExecuteCommandLists(1, lists);
-    }
+    SubmitCommands();
 }
 
-void Dx12Context::PresentSubmittedFrame() {
-    if (!frameBegun_ || !frameListClosed_) return;
+HRESULT Dx12Context::CallPresent(core::FrameTrace& trace) {
     UINT presentFlags = 0;
     UINT syncInterval = 1;
     switch (syncMode_) {
@@ -550,23 +616,25 @@ void Dx12Context::PresentSubmittedFrame() {
         presentFlags = 0;
         break;
     case vrr::core::SyncMode::Fixed_FastSync_Sim:
-        // Queue the newest complete frame without explicitly allowing tearing. The driver
-        // still owns the hardware Fast Sync policy.
+        // Zero sync interval, no tearing requested. Not Mailbox or native Fast Sync.
         syncInterval = 0;
         presentFlags = 0;
         break;
     }
+    trace.presentId = ++presentCallCount_;
+    trace.interval = syncInterval;
+    trace.flags = presentFlags;
+    trace.swapChainAddress = reinterpret_cast<uintptr_t>(swapChain_.Get());
+    trace.pid = GetCurrentProcessId();
+    trace.tid = GetCurrentThreadId();
+    trace.presentIn = QpcNow();
     lastPresentHr_ = swapChain_->Present(syncInterval, presentFlags);
-    ++presentCallCount_;
-    FinishFrame();
+    trace.presentOut = QpcNow();
+    trace.hr = lastPresentHr_;
+    return lastPresentHr_;
 }
 
-bool Dx12Context::PresentCachedFrame() {
-    if (!initialized_ || frameBegun_ || !hasCachedBackBuffer_ || !cachedBackBuffer_ ||
-        syncMode_ != vrr::core::SyncMode::Fixed_VSyncOff_Tearing) return false;
-    BeginFrameCommands(true);
-    if (!frameBegun_) return false;
-
+void Dx12Context::RecordCachedCopy() {
     auto* backBuffer = GetCurrentBackBuffer();
     const auto toDest = d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT,
                                              D3D12_RESOURCE_STATE_COPY_DEST);
@@ -575,28 +643,164 @@ bool Dx12Context::PresentCachedFrame() {
     const auto toPresent = d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_COPY_DEST,
                                                 D3D12_RESOURCE_STATE_PRESENT);
     commandList_->ResourceBarrier(1, &toPresent);
-    const HRESULT closeHr = commandList_->Close();
-    frameListClosed_ = true;
-    if (FAILED(closeHr)) {
-        FinishFrame();
-        return false;
-    }
-    ID3D12CommandList* lists[] = {commandList_.Get()};
-    commandQueue_->ExecuteCommandLists(1, lists);
-    lastPresentHr_ = swapChain_->Present(0, tearingSupported_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
-    ++presentCallCount_;
-    ++keepAlivePresentCount_;
-    FinishFrame();
-    return SUCCEEDED(lastPresentHr_);
 }
 
-void Dx12Context::FinishFrame() {
+bool Dx12Context::PresentCachedFrame() {
+    const auto result = ExecutePresentTransaction(core::FrameKind::Repeat, {});
+    return result.attempted && result.hr == S_OK;
+}
+
+namespace {
+core::WaitResult WaitForAdmission(HANDLE handle, uint32_t timeout, bool alertable) {
+    switch (WaitForSingleObjectEx(handle, timeout, alertable ? TRUE : FALSE)) {
+    case WAIT_OBJECT_0: return core::WaitResult::Ready;
+    case WAIT_IO_COMPLETION: return core::WaitResult::Interrupted;
+    case WAIT_TIMEOUT: return core::WaitResult::Timeout;
+    default: return core::WaitResult::Failed;
+    }
+}
+} // namespace
+
+FrameResult Dx12Context::ExecutePresentTransaction(core::FrameKind kind, const FrameWork& work) {
+    using core::FrameKind;
+    using core::WaitResult;
+    const bool repeat = kind == FrameKind::Repeat;
+    if (!initialized_ || poisoned_ || inTransaction_ || frameBegun_)
+        Require(E_UNEXPECTED, "Present transaction unavailable");
+    const auto skipRepeat = [&]() -> FrameResult { ++repeatSkipped_; return {}; };
+    if (repeat && (!policy_.repeats || policy_.gate == core::Gate::NoExplicitWait || !tearingSupported_ ||
+                   !hasCachedBackBuffer_ || syncMode_ != core::SyncMode::Fixed_VSyncOff_Tearing))
+        return skipRepeat();
+
+    FrameResult result;
+    auto& t = result.trace;
+    t.chainEpoch = chainEpoch_;
+    t.epoch = epoch_;
+    t.epochQpc = epochQpc_;
+    t.kind = kind;
+    t.markerId = work.markerId;
+    t.wake = QpcNow();
+    inTransaction_ = true;
+    try {
+        const auto selectSlot = [&] {
+            frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
+            t.backbufferIndex = frameIndex_;
+        };
+        if (repeat) {
+            selectSlot();
+            if (GetCompletedFence() < fenceValues_[frameIndex_]) {
+                inTransaction_ = false;
+                return skipRepeat();
+            }
+            t.fenceReady = QpcNow();
+            const auto admitted = WaitForAdmission(frameLatencyWaitable_, 0, false);
+            if (admitted == WaitResult::Timeout) {
+                inTransaction_ = false;
+                return skipRepeat();
+            }
+            if (admitted != WaitResult::Ready) {
+                admissionFailure_ = "repeat_waitable_failed";
+                Require(E_FAIL, admissionFailure_);
+            }
+            ++waitableAdmissions_;
+            t.slotReady = QpcNow();
+            t.waitedOnWaitable = true;
+            t.waitableTicks = t.slotReady - t.fenceReady;
+        } else {
+            core::RunAdmissionOrder(policy_.gate, [&](bool waitable) {
+                selectSlot();
+                const auto fenceStart = QpcNow();
+                WaitForFence(fenceValues_[frameIndex_]);
+                t.fenceReady = QpcNow();
+                t.fenceWaitTicks = t.fenceReady - fenceStart;
+                if (waitable) {
+                    const auto origin = QpcNow();
+                    const auto nowMs = [&] {
+                        return static_cast<uint64_t>(core::TickToNs(QpcNow() - origin, qpcFreq_) / 1'000'000);
+                    };
+                    const auto admitted = core::WaitWithinBudget(1000, nowMs,
+                        [&](uint32_t remaining) { return WaitForAdmission(frameLatencyWaitable_, remaining, true); });
+                    if (admitted != WaitResult::Ready) {
+                        admissionFailure_ = admitted == WaitResult::Timeout ? "waitable_timeout" : "waitable_failed";
+                        Require(admitted == WaitResult::Timeout ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : E_FAIL,
+                                admissionFailure_);
+                    }
+                    ++waitableAdmissions_;
+                }
+                t.slotReady = QpcNow();
+                t.waitedOnWaitable = waitable;
+                if (waitable) t.waitableTicks = t.slotReady - t.fenceReady;
+            }, [&] {
+                if (work.simulate) work.simulate(t);
+                t.submitStart = QpcNow();
+                if (work.submitStart) work.submitStart();
+            });
+        }
+        ResetFrameCommands();
+        t.contentId = repeat ? cachedContentId_ : ++contentId_;
+        if (repeat) {
+            RecordCachedCopy();
+            SubmitCommands(&t);
+        } else {
+            if (work.record) work.record(t);
+            else ClearBackBufferBlack();
+            const auto output = kind == FrameKind::Readback ? FrameOutput::Readback : FrameOutput::Present;
+            SubmitFrame(output, &t, &work);
+            if (hasCachedBackBuffer_ && output == FrameOutput::Present) cachedContentId_ = t.contentId;
+            t.submitEnd = QpcNow();
+            if (work.submitted) work.submitted();
+            if (output == FrameOutput::Readback) {
+                WaitForGpuIdle();
+                if (work.readback) work.readback();
+                PrepareReadbackForPresent();
+            }
+        }
+        const auto completed = GetCompletedFence();
+        for (size_t i = 0; i < contentInFlight_.size(); ++i)
+            if (contentInFlight_[i] && fenceValues_[i] > completed) ++t.inflightContent;
+        if (t.kind == FrameKind::Content) ++t.inflightContent;
+        if (work.presentStart) work.presentStart();
+        result.hr = CallPresent(t);
+        result.attempted = true;
+        if (work.presentEnd) work.presentEnd();
+        // Even a failed Present must fence the work that has already been submitted.
+        t.fence = FinishFrame(t.kind == FrameKind::Content);
+        trace_.Push(t);
+        if (repeat && result.hr == S_OK) ++keepAlivePresentCount_;
+        if (FAILED(result.hr) || result.hr == DXGI_STATUS_OCCLUDED) poisoned_ = true;
+        inTransaction_ = false;
+        return result;
+    } catch (...) {
+        // If a callback failed after submission, still protect its allocator.
+        if (frameBegun_ && frameListClosed_) {
+            try { t.fence = FinishFrame(t.kind == FrameKind::Content); } catch (...) {}
+        }
+        // If a callback or Signal failed after the call, retain the DXGI evidence.
+        if (result.attempted) trace_.Push(t);
+        poisoned_ = true;
+        inTransaction_ = false;
+        throw;
+    }
+}
+
+uint64_t Dx12Context::FinishFrame(bool content) {
     const uint64_t value = nextFenceValue_++;
-    commandQueue_->Signal(fence_.Get(), value);
-    fenceValues_[frameIndex_] = value;
-    frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
     frameBegun_ = false;
     frameListClosed_ = false;
+    Require(commandQueue_->Signal(fence_.Get(), value), "frame Signal");
+    fenceValues_[frameIndex_] = value;
+    contentInFlight_[frameIndex_] = content;
+    return value;
+}
+
+void Dx12Context::PublishGpuTicks(const core::LoadTicket& ticket, const core::GpuStageTicks& stages) {
+    auto* frame = trace_.Find(ticket.chainEpoch, ticket.presentId);
+    if (!frame || ticket.contentId != frame->contentId || ticket.fence != frame->fence ||
+        ticket.loadSerial != frame->loadSerial || ticket.generation != frame->loadGeneration) return;
+    frame->gpuStages = stages;
+    const auto& dispatch = stages[static_cast<uint32_t>(core::GpuStage::Dispatch)];
+    frame->gpuBegin = dispatch.begin;
+    frame->gpuEnd = dispatch.end;
 }
 
 } // namespace vrr::render

@@ -1,9 +1,19 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace vrr::core {
+
+struct PresentMonRow {
+    std::optional<uint32_t> pid;
+    std::optional<uint64_t> swapChainAddress;
+    std::optional<int64_t> presentStartQpc;
+    std::optional<uint32_t> pmSyncInterval;
+    std::optional<bool> dropped;
+};
 
 struct FrameCaptureData {
     std::string sourcePath;
@@ -18,6 +28,7 @@ struct FrameCaptureData {
     std::vector<double> timeInSeconds;
     std::vector<std::string> presentMode;
     std::vector<bool> dropped;
+    std::vector<PresentMonRow> presentRows; // original row order, independent of cadence samples
     int selectedRunIndex = 0;
 };
 

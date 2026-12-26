@@ -11,6 +11,7 @@
 #include <bit>
 #include <cassert>
 #include <cstdint>
+#include <exception>
 #include <utility>
 #include <vector>
 
@@ -87,7 +88,9 @@ struct DebugConsoleUI::Impl {
 
     ~Impl() {
         if (!imgui) return;
-        if (dx && rendererReady) dx->WaitForGpuIdle();
+        if (dx && rendererReady) {
+            try { dx->WaitForGpuIdle(); } catch (const std::exception&) {} // device lost during teardown
+        }
         CurrentContext current(imgui);
         if (rendererReady) ImGui_ImplDX12_Shutdown();
         if (win32Ready) ImGui_ImplWin32_Shutdown();

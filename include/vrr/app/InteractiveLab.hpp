@@ -52,11 +52,13 @@ public:
         int scoreFixture = 0;
         std::optional<Page> workbenchPage;
         bool cancelPreview = false;
+        QueueEvidenceFixture queueFixture = QueueEvidenceFixture::None;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
     void Pace();
-    void SampleInput();
+    int64_t SampleInput(uint64_t& lastSeq);
+    bool IsCancellationMask() const { return cancelMask_; }
     void PrepareFrame(double timeSec);
     void RenderConsole();
     bool IsBlack() const;
@@ -176,6 +178,9 @@ private:
     std::filesystem::path reportRoot_;
     std::optional<RawInputSource> raw_;
     core::PacketBatch packets_;
+    uint64_t inputGeneration_ = 0, lastInputSeq_ = UINT64_MAX;
+    std::optional<std::pair<FileMode, double>> pendingDialog_;
+    bool cancelMask_ = false;
     std::string lastScorePath_;
     core::FramePacer pacer_;
     Waveform wave_;

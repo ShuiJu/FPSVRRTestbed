@@ -1,4 +1,5 @@
 #include "vrr/app/ReportPaths.hpp"
+#include "vrr/core/NativeReportPath.hpp"
 #include "vrr/core/ScoreV2.hpp"
 #include <windows.h>
 #include <objbase.h>
@@ -78,11 +79,7 @@ bool IsAbsoluteReportDir(std::wstring_view text) {
     return !share.empty() && !Sep(share[0]) && share.substr(0,share.find_first_of(L"/\\")) != L"." && SafeParts(rest);
 }
 fs::path NativeReportPath(const fs::path& path) {
-    if (path.native().size() < MAX_PATH - 12 || !IsAbsoluteReportDir(path.native())) return path;
-    const auto normalized = path.lexically_normal().make_preferred();
-    const auto& text = normalized.native();
-    if (text.starts_with(LR"(\\)")) return fs::path(LR"(\\?\UNC\)" + text.substr(2));
-    return fs::path(LR"(\\?\)" + text);
+    return IsAbsoluteReportDir(path.native()) ? core::NativeReportPath(path) : path;
 }
 fs::path DefaultReportRoot(std::string_view developmentRootUtf8) {
     const auto exe = ExecutableDirectory();

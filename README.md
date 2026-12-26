@@ -36,7 +36,7 @@ ctest --test-dir build -C Release --output-on-failure
 | CLI 参数 | 用途 |
 |---|---|
 | `--self-test` | 在无焦点隐藏窗口校准 GPU 负载、验证帧标记并报告实测数据，自动退出。 |
-| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 21 张 DX12 后缓冲 PNG：保留原 16 张及 `m61_hold.png` / `m61_catch.png`，另用内存 fixture 生成 `m62_legacy.png`、`m62_bound.png`、`m62_overlay.png`。 |
+| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 DX12 后缓冲 PNG：保留原有截图（含 `m4_osltt_flash.png`），新增 `m64_early.png` 和 `m64_deep.png`；后者是明确标注的深档模拟，不切换实际队列。 |
 | `--hide-console` | 交互启动时隐藏控制台；仍可按 `F1` / `Tab` 切换。 |
 | `--target-fps <fps>` | 设置交互初始目标平均帧率，限制为 30–1000 FPS。 |
 | `--fluctuation <perfect\|async\|reflex>` | 设置交互初始波动模式，默认 `async`。 |
@@ -46,6 +46,9 @@ ctest --test-dir build -C Release --output-on-failure
 | `--sync-mode <vrr\|vsync_off\|tearing\|vsync_on\|fastsync>` | 选择初始同步模式，默认 `vrr`。 |
 | `--low-latency <off\|on\|boost>` | 设置初始低延迟模式，默认 `off`。 |
 | `--gpu-load-ms <ms>` | 指定合成 GPU 负载，GPU 工况绕过外部步调器。 |
+| `--queue-policy <legacy\|early1\|deep2\|deep3>` | 启动时固定；默认 `early1`（首帧起早等待），`legacy` 用于旧顺序诊断，`deep2/3` 不等 DXGI waitable 但仍等待 allocator fence。深档只允许带正 `--gpu-load-ms` 或固定迭代的 `--run-seconds`，禁保活、目标 FPS、hitch、自检及截图。 |
+| `--gpu-iterations <N>` | 固定每线程迭代数（纯十进制整数 1–4,000,000），仅限 `--run-seconds`。与显式 `--gpu-load-ms`（含 0）、`--hitch-ms`、`--target-fps`、`--fluctuation`、非 off 保活、自检及截图互斥。跳过校准、trim 和外部 CPU 限速。 |
+| `--keepalive <off\|legacy>` | 显式关闭保活，或请求沿用旧保活节拍（仅 `early1`、允许撕裂、低延迟 Off、无额外 GPU 负载的交互/自检）。省略则保持兼容的交互/自检行为；限时运行不保活。 |
 | `--report-dir <绝对目录>` | 报告及乐谱相对路径的根目录；仅接受盘符根绝对路径或完整 UNC 共享路径。拒绝 `reports`、`C:foo`、包含 `..` 的路径和 `\\.\NUL` 等设备路径，建窗前退出 `2`。不影响显式绝对输出或截图目录。 |
 | `--capture-latency-report <JSON>` | 退出前写入适配器、同步模式、帧标记、PCL 和 Reflex 上限估计。 |
 | `--presentmon-csv <CSV>` | 随 `--run-seconds` 采集本进程，失败告警并继续。 |
@@ -132,6 +135,12 @@ ctest --test-dir build -C Release --output-on-failure
 - **设定目标帧率**：可拖动或直接输入 30–1000 FPS。**完美**固定每帧间隔；**Async** 和 **Reflex** 用 2026-12-25 CS2 实测波形保序映射至目标帧率，Reflex 保留更宽的快慢端波动。刷新率触顶时可一键降低目标。
 - **原样回放实测**：按采集顺序逐帧回放，不重映射、不注入负载。可用 Async 240 / Async 457 / Reflex 457 / NV 240 四个快捷按钮，或从「全部内置实测样本（21 份）」选择和导入本地 CSV/JSON。实时曲线受本机同步和调度影响。搬移程序时请保留可执行文件旁的 `samples/` 子目录。
 - **真实波形双盲测试**：在「盲测」勾选「使用当前波形」。每段从该波形首帧开始；实验预设仍决定对照同步、负载和卡顿，非刻意撞顶的映射波形可向下缩放。播放与作答期间不显示来源或条件。
+
+## 帧准入诊断
+
+每档使用一个新进程。先以 `--headless --run-seconds 3 --queue-policy early1 --gpu-load-ms 3.5 --capture-latency-report <文件>` 校准一次，再将报告中的 `gpu_iterations` 原样传给各档 `--gpu-iterations`。CLI 不合法、重复、缺值或互斥会在建窗前报告参数并退出 `2`；运行错误退出 `1`。
+
+报告并排保留应用提交的间隔/flags、DXGI HRESULT 和可空的 PresentMon `pmSyncInterval`；使用 `--presentmon-csv` 才会尝试采集并按 PID、链地址、QPC、顺序关联。缺行或歧义不填 0。队列在途数是 fence 代理，GPU ms 是被时间戳包围的合成工作量，二者都不是显示扫描证据。`fastsync` 只提交 `Present(0,0)`，不请求 tearing，也不是 Mailbox / 原生 Fast Sync。
 
 ## PresentMon 和 OSLTT 实测
 

@@ -3,6 +3,7 @@
 #include "vrr/core/Trajectory.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,8 @@ public:
     // Records the whole visible pass into ctx's current command list. The back buffer is
     // transitioned PRESENT -> RENDER_TARGET, rendered via 4x MSAA, resolved into the back
     // buffer, and left in RENDER_TARGET state for overlay composition and presentation.
-    void Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample);
+    void Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample,
+                const std::function<void()>& beforeResolve = {});
 
 private:
     struct Vertex {

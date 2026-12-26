@@ -1,6 +1,7 @@
 #include "vrr/render/SyntheticGpuLoad.hpp"
 #include "vrr/render/D3D12Helpers.hpp"
 
+#include <stdexcept>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,11 +18,12 @@ namespace vrr::render {
 
 namespace {
 
-constexpr UINT kThreadsPerGroup = 256;
-constexpr UINT kDispatchGroups = 1024;
+constexpr UINT kThreadsPerGroup = SyntheticGpuLoad::ThreadsPerGroup;
+constexpr UINT kDispatchGroups = SyntheticGpuLoad::DispatchGroups;
 constexpr UINT kOutputElements = kThreadsPerGroup * kDispatchGroups;
-constexpr UINT kMaxIterations = 4000000;
-constexpr UINT kQuerySlots = 3;
+constexpr UINT kMaxIterations = core::kMaxGpuIterations;
+constexpr UINT kQuerySlots = core::kQuerySlots;
+constexpr UINT kQueriesPerSlot = 2 * core::kGpuStageCount;
 
 // Must match cbuffer LoadParams in SyntheticLoadCS.hlsl (16 bytes of root 32-bit constants).
 struct LoadConstants {
@@ -101,7 +103,7 @@ bool SyntheticGpuLoad::CreateResources(Dx12Context& ctx, std::string* outError) 
     // are valid on direct queues.
     D3D12_QUERY_HEAP_DESC qhd{};
     qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    qhd.Count = kQuerySlots * 2;
+    qhd.Count = kQuerySlots * kQueriesPerSlot;
     qhd.NodeMask = 0;
     hr = device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&queryHeap_));
     if (FAILED(hr)) {
@@ -112,7 +114,7 @@ bool SyntheticGpuLoad::CreateResources(Dx12Context& ctx, std::string* outError) 
     rhp.Type = D3D12_HEAP_TYPE_READBACK;
     D3D12_RESOURCE_DESC rrd{};
     rrd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rrd.Width = static_cast<UINT64>(kQuerySlots * 2 * sizeof(UINT64));
+    rrd.Width = static_cast<UINT64>(kQuerySlots * kQueriesPerSlot * sizeof(UINT64));
     rrd.Height = 1;
     rrd.DepthOrArraySize = 1;
     rrd.MipLevels = 1;
@@ -197,6 +199,9 @@ void SyntheticGpuLoad::Shutdown() {
     rootSignature_.Reset();
     initialized_ = false;
     enabled_ = false;
+    fixedIterations_ = false;
+    currentIterations_ = 0;
+    ring_ = {};
 }
 
 uint32_t SyntheticGpuLoad::GetIterationsForTarget(double ms) const {
@@ -207,7 +212,16 @@ uint32_t SyntheticGpuLoad::GetIterationsForTarget(double ms) const {
     return static_cast<uint32_t>(iters + 0.5);
 }
 
+void SyntheticGpuLoad::SetFixedIterations(uint32_t n) {
+    if (!initialized_ || fixedIterations_ || n < 1 || n > kMaxIterations)
+        throw std::invalid_argument("invalid fixed GPU iterations");
+    currentIterations_ = n;
+    enabled_ = true;
+    fixedIterations_ = true;
+}
+
 void SyntheticGpuLoad::SetTargetGpuMs(double ms) {
+    if (fixedIterations_) return;
     targetMs_ = std::max(0.0, ms);
     currentIterations_ = GetIterationsForTarget(targetMs_);
     if (targetMs_ > 0.0) enabled_ = true;
@@ -222,7 +236,7 @@ uint32_t SyntheticGpuLoad::MeasureSinglePass(Dx12Context& ctx, uint32_t iteratio
 
     // The output buffer stays in UNORDERED_ACCESS state.
     // Timestamp begin
-    cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+    cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kQueriesPerSlot);
     cl->SetComputeRootSignature(rootSignature_.Get());
     const LoadConstants params{iterations, 1337u, 1.123456f, 0.987654f};
     cl->SetComputeRoot32BitConstants(0, 4, &params, 0);
@@ -232,19 +246,19 @@ uint32_t SyntheticGpuLoad::MeasureSinglePass(Dx12Context& ctx, uint32_t iteratio
     cl->SetPipelineState(pso_.Get());
     // Dispatch a large grid so the arithmetic chain dominates.
     cl->Dispatch(kDispatchGroups, 1, 1);
-    cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
-    cl->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, queryReadback_.Get(),
-                         static_cast<UINT64>(slot * 2) * sizeof(UINT64));
-    ctx.SubmitFrame(FrameOutput::ComputeOnly);
+    cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kQueriesPerSlot + 1);
+    cl->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kQueriesPerSlot, 2, queryReadback_.Get(),
+                         static_cast<UINT64>(slot * kQueriesPerSlot) * sizeof(UINT64));
+    ctx.SubmitComputeFrame();
     ctx.WaitForGpuIdle();
 
     // Read timestamps from mapped readback.
     void* mapped = nullptr;
-    D3D12_RANGE range{static_cast<SIZE_T>(slot * 2) * sizeof(UINT64), static_cast<SIZE_T>(slot * 2 + 2) * sizeof(UINT64)};
+    D3D12_RANGE range{static_cast<SIZE_T>(slot * kQueriesPerSlot) * sizeof(UINT64), static_cast<SIZE_T>(slot * kQueriesPerSlot + 2) * sizeof(UINT64)};
     if (FAILED(queryReadback_->Map(0, &range, &mapped))) return 0;
     const auto* ts = static_cast<const uint64_t*>(mapped);
-    const uint64_t t0 = ts[slot * 2];
-    const uint64_t t1 = ts[slot * 2 + 1];
+    const uint64_t t0 = ts[slot * kQueriesPerSlot];
+    const uint64_t t1 = ts[slot * kQueriesPerSlot + 1];
     queryReadback_->Unmap(0, nullptr);
     if (t1 <= t0) return 0;
     const double ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(timestampFreq_);
@@ -255,6 +269,10 @@ bool SyntheticGpuLoad::Calibrate(Dx12Context& ctx, double targetMs, const std::f
                                  std::string* outError) {
     if (!initialized_) {
         if (outError) *outError = "not initialized";
+        return false;
+    }
+    if (fixedIterations_ || !ring_.Empty()) {
+        if (outError) *outError = "GPU load calibration requires a drained, non-fixed load";
         return false;
     }
     report_ = GpuLoadCalibrationReport{};
@@ -411,12 +429,35 @@ bool SyntheticGpuLoad::Calibrate(Dx12Context& ctx, double targetMs, const std::f
     return true;
 }
 
-void SyntheticGpuLoad::RecordLoadPass(Dx12Context& ctx, uint32_t frameSlot) {
-    if (!initialized_) return;
-    if (!enabled_ || currentIterations_ == 0) return;
+void SyntheticGpuLoad::StampStage(Dx12Context& ctx, core::FrameTrace& frame, const core::LoadTicket& ticket,
+                                  core::GpuStage stage, bool begin) {
+    if (!ticket) return;
+    const auto index = static_cast<uint32_t>(stage);
+    ctx.GetCommandList()->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                   ticket.slot * kQueriesPerSlot + 2 * index + (begin ? 0u : 1u));
+    if (!begin) frame.gpuStageMask |= 1u << index;
+}
+
+void SyntheticGpuLoad::ResolveStages(Dx12Context& ctx, const core::FrameTrace& frame, const core::LoadTicket& ticket) {
+    if (!ticket) return;
+    // Stages form a prefix (cache is optional; calibration can measure dispatch only).
+    UINT stages = 0;
+    while (stages < core::kGpuStageCount && (frame.gpuStageMask & (1u << stages))) ++stages;
+    const UINT base = ticket.slot * kQueriesPerSlot;
+    if (stages) ctx.GetCommandList()->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+        base, 2 * stages, queryReadback_.Get(), static_cast<UINT64>(base) * sizeof(UINT64));
+}
+
+void SyntheticGpuLoad::RecordLoadPass(Dx12Context& ctx, core::FrameTrace& frame,
+                                      const core::LoadTicket& ticket) {
+    frame.gpuIterations = currentIterations_;
+    frame.loadTimestampReserved = static_cast<bool>(ticket);
     ID3D12GraphicsCommandList* cl = ctx.GetCommandList();
-    const uint32_t q = frameSlot % kQuerySlots;
-    cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q * 2);
+    D3D12_RESOURCE_BARRIER uav{};
+    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav.UAV.pResource = outputBuffer_.Get();
+    cl->ResourceBarrier(1, &uav);
+    StampStage(ctx, frame, ticket, core::GpuStage::Dispatch, true);
     cl->SetComputeRootSignature(rootSignature_.Get());
     const LoadConstants params{currentIterations_, 1337u, 1.123456f, 0.987654f};
     cl->SetComputeRoot32BitConstants(0, 4, &params, 0);
@@ -425,23 +466,46 @@ void SyntheticGpuLoad::RecordLoadPass(Dx12Context& ctx, uint32_t frameSlot) {
     cl->SetComputeRootDescriptorTable(1, heap_->GetGPUDescriptorHandleForHeapStart());
     cl->SetPipelineState(pso_.Get());
     cl->Dispatch(kDispatchGroups, 1, 1);
-    cl->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q * 2 + 1);
-    cl->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q * 2, 2, queryReadback_.Get(),
-                         static_cast<UINT64>(q * 2) * sizeof(UINT64));
+    StampStage(ctx, frame, ticket, core::GpuStage::Dispatch, false);
 }
 
-double SyntheticGpuLoad::GetLastMeasuredGpuMs(uint32_t frameSlot) {
-    if (!initialized_) return 0.0;
-    const uint32_t q = frameSlot % kQuerySlots;
-    void* mapped = nullptr;
-    D3D12_RANGE range{static_cast<SIZE_T>(q * 2) * sizeof(UINT64), static_cast<SIZE_T>(q * 2 + 2) * sizeof(UINT64)};
-    if (FAILED(queryReadback_->Map(0, &range, &mapped))) return 0.0;
-    const auto* ts = static_cast<const uint64_t*>(mapped);
-    const uint64_t t0 = ts[q * 2];
-    const uint64_t t1 = ts[q * 2 + 1];
-    queryReadback_->Unmap(0, nullptr);
-    if (t1 <= t0) return 0.0;
-    return static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(timestampFreq_);
+void SyntheticGpuLoad::CommitLoad(const core::LoadTicket& ticket, const core::FrameTrace& frame) {
+    if (ticket && !ring_.Commit(ticket, frame)) throw std::logic_error("invalid GPU load ticket");
+}
+
+double SyntheticGpuLoad::CollectCompleted(Dx12Context& ctx, uint64_t measurePresent) {
+    if (ring_.Empty()) return 0.0;
+    const uint64_t completed = ctx.GetCompletedFence();
+    double measured = 0.0;
+    for (uint32_t q = 0; q < kQuerySlots; ++q) {
+        const auto ticket = ring_.Ready(q, completed);
+        if (!ticket) continue;
+        void* mapped = nullptr;
+        const D3D12_RANGE read{q * kQueriesPerSlot * sizeof(UINT64), (q + 1) * kQueriesPerSlot * sizeof(UINT64)};
+        // If mapping fails, don't release the slot as if its result had been read.
+        if (FAILED(queryReadback_->Map(0, &read, &mapped))) continue;
+        const auto* ts = static_cast<const uint64_t*>(mapped) + q * kQueriesPerSlot;
+        core::GpuStageTicks stages{};
+        for (size_t i = 0; i < stages.size(); ++i) {
+            if (ticket->gpuStageMask & (1u << i)) stages[i] = {ts[2 * i], ts[2 * i + 1]};
+        }
+        const auto [begin, end] = stages[static_cast<uint32_t>(core::GpuStage::Dispatch)];
+        const D3D12_RANGE noWrites{0, 0};
+        queryReadback_->Unmap(0, &noWrites);
+        if (begin == 0 || end <= begin)
+            stages[static_cast<uint32_t>(core::GpuStage::Dispatch)] = {};
+        ctx.PublishGpuTicks(*ticket, stages);
+        if (timestampFreq_ && begin != 0 && end > begin && ticket->presentId == measurePresent)
+            measured = static_cast<double>(end - begin) * 1000.0 / static_cast<double>(timestampFreq_);
+        if (!ring_.Release(*ticket, completed)) throw std::logic_error("invalid completed GPU load ticket");
+    }
+    return measured;
+}
+
+core::GpuClockSample SyntheticGpuLoad::SampleClock(Dx12Context& ctx) const {
+    UINT64 gpu = 0, cpu = 0;
+    const bool valid = SUCCEEDED(ctx.GetCommandQueue()->GetClockCalibration(&gpu, &cpu));
+    return {gpu, static_cast<int64_t>(cpu), valid};
 }
 
 } // namespace vrr::render

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -15,10 +17,13 @@
 #include <wrl/client.h>
 
 #include "vrr/core/Types.hpp"
+#include "vrr/core/QueuePolicy.hpp"
+#include "vrr/core/FrameTrace.hpp"
 
 namespace vrr::render {
 
 struct AdapterInfo {
+    LUID adapterLuid{};
     uint32_t vendorId = 0;
     uint32_t deviceId = 0;
     std::string description;
@@ -35,12 +40,27 @@ struct Dx12InitOptions {
     HWND hwnd = nullptr;
     uint32_t width = 1920;
     uint32_t height = 1080;
-    uint32_t bufferCount = 3;
-    uint32_t maxFrameLatency = 1;
     bool enableDebugLayer = false;
 };
 
 enum class FrameOutput { Present, Readback, ComputeOnly };
+struct FrameWork {
+    uint64_t markerId = 0;
+    std::function<void(core::FrameTrace&)> simulate;
+    std::function<void()> submitStart;
+    std::function<void(core::FrameTrace&)> record;
+    std::function<void(core::FrameTrace&, bool begin)> cacheTimestamp;
+    std::function<void(core::FrameTrace&)> finishRecording;
+    std::function<void()> submitted;
+    std::function<void()> readback;
+    std::function<void()> presentStart;
+    std::function<void()> presentEnd;
+};
+struct FrameResult {
+    bool attempted = false;
+    HRESULT hr = S_OK;
+    core::FrameTrace trace;
+};
 
 class Dx12Context {
 public:
@@ -54,24 +74,32 @@ public:
     // one with a connected physical output. Does not require a window.
     static bool QueryBestPhysicalAdapter(AdapterInfo& outInfo, std::string& outError);
 
-    bool Initialize(const Dx12InitOptions& options, std::string* outError = nullptr);
+    bool Initialize(const Dx12InitOptions& options, const AdapterInfo& desktop,
+                    const core::QueuePolicy& policy, std::string* outError = nullptr);
+    bool CreateChain(const core::QueuePolicy& policy, LUID adapterLuid, std::string& error);
     void Shutdown();
 
-    void BeginFrame();
-    void BeginComputeFrame();
-    // Replaces scene rendering in an already begun frame; leaves the back buffer in RENDER_TARGET.
-    void ClearBackBufferBlack();
-    // Submit before reporting the end of render submission to the latency backend.
-    // Readback leaves the back buffer in RENDER_TARGET; ComputeOnly does not use it.
-    void SubmitFrame(FrameOutput output = FrameOutput::Present);
-    // Transitions a submitted readback frame to PRESENT after capture. Requires GPU idle.
-    void PrepareReadbackForPresent();
-    void PresentSubmittedFrame();
-    // Presents the most recently submitted rendered frame. Returns false if unavailable
-    // or another frame is in progress; does not start a new application frame.
+    FrameResult ExecutePresentTransaction(core::FrameKind kind, const FrameWork& work);
     bool PresentCachedFrame();
-
+    void BeginComputeFrame();
+    void SubmitComputeFrame();
+    void ClearBackBufferBlack();
     void WaitForGpuIdle();
+
+    static int64_t QpcNow();
+    uint64_t GetQpcFrequency() const { return qpcFreq_; }
+    void SetTraceEpoch(int64_t origin) { epochQpc_ = origin; ++epoch_; }
+    const core::QueuePolicy& GetQueuePolicy() const { return policy_; }
+    uint32_t GetMaximumLatencyReadback() const { return latencyReadback_; }
+    uint64_t GetCompletedFence() const;
+    uint64_t GetChainEpoch() const { return chainEpoch_; }
+    bool HasFailed() const { return poisoned_; }
+    const char* GetAdmissionFailure() const { return admissionFailure_; }
+    uint64_t GetRepeatSkipped() const { return repeatSkipped_; }
+    uint64_t GetWaitableAdmissions() const { return waitableAdmissions_; }
+    uint64_t GetComputeSubmissions() const { return computeSubmissions_; }
+    const core::PresentTraceRing& GetPresentTrace() const { return trace_; }
+    void PublishGpuTicks(const core::LoadTicket& ticket, const core::GpuStageTicks& stages);
 
     ID3D12Device* GetDevice() const { return device_.Get(); }
     ID3D12CommandQueue* GetCommandQueue() const { return commandQueue_.Get(); }
@@ -104,8 +132,26 @@ private:
     bool CreateSwapChain(const Dx12InitOptions& options, std::string* outError);
     bool CreateBackBufferViews(std::string* outError);
     void ReleaseSyncObjects();
-    void BeginFrameCommands(bool waitForSwapChain);
-    void FinishFrame();
+    void ResetFrameCommands();
+    void SubmitFrame(FrameOutput output, core::FrameTrace* trace = nullptr, const FrameWork* work = nullptr);
+    void PrepareReadbackForPresent();
+    void RecordCachedCopy();
+    void SubmitCommands(core::FrameTrace* trace = nullptr);
+    HRESULT CallPresent(core::FrameTrace& trace);
+    uint64_t FinishFrame(bool content = false);
+    void WaitForFence(uint64_t value);
+    void Require(HRESULT hr, const char* operation);
+
+    Dx12InitOptions options_{};
+    core::QueuePolicy policy_{};
+    core::PresentTraceRing trace_;
+    uint32_t latencyReadback_ = 0;
+    uint64_t qpcFreq_ = 0, chainEpoch_ = 0, epoch_ = 0, contentId_ = 0, cachedContentId_ = 0;
+    int64_t epochQpc_ = 0;
+    uint64_t repeatSkipped_ = 0, waitableAdmissions_ = 0, computeSubmissions_ = 0;
+    bool poisoned_ = false, inTransaction_ = false;
+    const char* admissionFailure_ = nullptr;
+    std::array<bool, 3> contentInFlight_{};
 
     AdapterInfo adapterInfo_{};
     vrr::core::SyncMode syncMode_ = vrr::core::SyncMode::VRR_VSyncOn;

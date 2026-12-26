@@ -13,11 +13,12 @@ using Mark = LatencyMarkerType;
 constexpr Mark pairs[] = {Mark::SimulationStart, Mark::SimulationEnd, Mark::RenderSubmitStart,
                           Mark::RenderSubmitEnd, Mark::PresentStart, Mark::PresentEnd};
 
-void MarkFrame(ILowLatencyBackend& backend, uint64_t id) {
+void MarkFrame(ILowLatencyBackend& backend, uint64_t id, bool flashAfterSimulationStart = false) {
     backend.BeginFrameSleep(id);
     backend.MarkInputSample(id);
-    backend.MarkTriggerFlash(id);
+    if (!flashAfterSimulationStart) backend.MarkTriggerFlash(id);
     backend.MarkSimulationStart(id);
+    if (flashAfterSimulationStart) backend.MarkTriggerFlash(id);
     backend.MarkSimulationEnd(id);
     backend.MarkRenderSubmitStart(id);
     backend.MarkRenderSubmitEnd(id);
@@ -111,7 +112,7 @@ VRR_TEST(low_latency, antilag2_mock_sequence_and_idempotent_shutdown) {
     VRR_CHECK(backend.SetMode(LowLatencyMode::Off, 4000));
     MarkFrame(backend, 1);
     VRR_CHECK(backend.SetMode(LowLatencyMode::On, 4167));
-    MarkFrame(backend, 2);
+    MarkFrame(backend, 2, true);
     VRR_CHECK(backend.SetMode(LowLatencyMode::OnBoost));
     MarkFrame(backend, 3);
     const auto snap = backend.PollTelemetry();

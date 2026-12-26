@@ -50,6 +50,7 @@ struct WaveformTabState {
 };
 
 struct LatencyTabState {
+    QueueEvidenceView queue;
     core::SyncMode sync = core::SyncMode::VRR_VSyncOn;
     latency::LowLatencyMode mode = latency::LowLatencyMode::Off;
     latency::LatencyTelemetrySnapshot telemetry;

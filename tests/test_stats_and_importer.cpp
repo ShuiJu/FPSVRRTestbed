@@ -461,3 +461,38 @@ VRR_TEST(stats_and_importer, refresh_envelope) {
     VRR_CHECK_NEAR(tight.targetAvgFps, 150.0, 1e-12);
     VRR_CHECK_NEAR(tight.high1Fps, 180.0, 1e-12);
 }
+
+VRR_TEST(stats_and_importer, present_sync_is_independent_of_cadence) {
+    const auto csv = ImportPresentMonCsvString(
+        "Application,ProcessID,SwapChainAddress,QPCTime,MsBetweenPresents,SyncInterval,Dropped\n"
+        "app.exe,42,0xF123456789ABCDEF,9007199254740993,NA,0,1\n"
+        "app.exe,42,0xF123456789ABCDEF,9007199254740996,4.0,NA,0\n");
+    VRR_CHECK(csv.ok && csv.data.msBetweenPresents.size() == 1 && csv.data.presentRows.size() == 2);
+    if (!csv.ok || csv.data.presentRows.size() != 2) return;
+    const auto& a = csv.data.presentRows[0];
+    VRR_CHECK(a.pid == 42u && a.presentStartQpc == 9007199254740993LL);
+    VRR_CHECK(a.swapChainAddress == 0xF123456789ABCDEFULL && a.pmSyncInterval == 0u && a.dropped == true);
+    VRR_CHECK(!csv.data.presentRows[1].pmSyncInterval);
+    const auto v2 = ImportPresentMonCsvString("ProcessID,CPUStartQPC,FrameTime,SyncInterval\n42,12345,1.0,2\n");
+    VRR_CHECK(v2.ok && !v2.data.presentRows[0].presentStartQpc && v2.data.presentRows[0].pmSyncInterval == 2u);
+    const auto bareAddress = ImportPresentMonCsvString(
+        "ProcessID,SwapChainAddress,FrameTime,SyncInterval,Dropped,DisplayedTime\n"
+        "42,F123456789ABCDEF,4.0,1,,NA\n"
+        "42,1234,4.0,0,,3.5\n"
+        "42,0x1234,4.0,0,0,NA\n"
+        "42,not_hex,4.0,0,,\n");
+    VRR_CHECK(bareAddress.ok && bareAddress.data.presentRows.size() == 4);
+    if (!bareAddress.ok || bareAddress.data.presentRows.size() != 4) return;
+    const auto& rows = bareAddress.data.presentRows;
+    VRR_CHECK(rows[0].swapChainAddress == 0xF123456789ABCDEFULL && rows[0].dropped == true);
+    VRR_CHECK(rows[1].swapChainAddress == 0x1234ULL && rows[1].dropped == false);
+    VRR_CHECK(rows[2].swapChainAddress == rows[1].swapChainAddress && rows[2].dropped == false);
+    VRR_CHECK(!rows[3].swapChainAddress && !rows[3].dropped);
+    const auto json = ImportCapFrameXJsonString(R"({"Runs":[{"CaptureData":{
+        "MsBetweenPresents":[2,1],"SyncInterval":[0,null],"PresentStartQPC":[12345,12346],
+        "ProcessID":[42,42],"SwapChainAddress":[300,300]}}]})");
+    VRR_CHECK(json.ok && json.data.presentRows.size() == 2);
+    if (json.data.presentRows.size() != 2) return;
+    VRR_CHECK(json.data.presentRows[0].pmSyncInterval == 0u && json.data.presentRows[0].presentStartQpc == 12345);
+    VRR_CHECK(!json.data.presentRows[1].pmSyncInterval);
+}

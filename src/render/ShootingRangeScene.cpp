@@ -799,7 +799,8 @@ double ShootingRangeScene::GetMeshHeadCenterY() const {
     return agents_[targetFaction_ == core::TargetFaction::T ? 1 : 0].headCenterY;
 }
 
-void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample) {
+void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample,
+                                const std::function<void()>& beforeResolve) {
     if (!initialized_ || !msaa_) return;
     ID3D12GraphicsCommandList* cmd = ctx.GetCommandList();
     ID3D12Resource* backBuffer = ctx.GetCurrentBackBuffer();
@@ -859,6 +860,7 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     for (const auto& target : sample.fixed) drawAgent(target);
     for (const auto& target : sample.moving) drawAgent(target);
 
+    if (beforeResolve) beforeResolve();
     // Resolve MSAA into the back buffer.
     D3D12_RESOURCE_BARRIER barriers[3];
     uint32_t nb = 0;

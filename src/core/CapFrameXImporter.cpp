@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <sstream>
 
@@ -57,6 +59,14 @@ void ExtractNumericArray(const nlohmann::json& arr, std::vector<double>& out) {
             out.push_back(std::nan(""));
         }
     }
+}
+
+template<class T>
+std::optional<T> JsonNonnegativeInteger(const nlohmann::json& j) {
+    if (!j.is_number_unsigned() && (!j.is_number_integer() || j.get<int64_t>() < 0)) return {};
+    const auto value = j.get<uint64_t>();
+    if (value > static_cast<uint64_t>((std::numeric_limits<T>::max)())) return {};
+    return static_cast<T>(value);
 }
 
 } // namespace
@@ -144,6 +154,23 @@ ImportResult ImportCapFrameXJsonString(const std::string& jsonText, int runIndex
             }
         }
     }
+    if (const auto sync = cd.find("SyncInterval"); sync != cd.end() && sync->is_array()) {
+        const auto arrayValue = [&](const char* key, size_t i) -> nlohmann::json {
+            const auto field = cd.find(key);
+            return field != cd.end() && field->is_array() && i < field->size() ? (*field)[i] : nlohmann::json();
+        };
+        for (size_t i = 0; i < sync->size(); ++i) {
+            PresentMonRow row;
+            row.pid = JsonNonnegativeInteger<uint32_t>(arrayValue("ProcessID", i));
+            row.swapChainAddress = JsonNonnegativeInteger<uint64_t>(arrayValue("SwapChainAddress", i));
+            row.presentStartQpc = JsonNonnegativeInteger<int64_t>(arrayValue("PresentStartQPC", i));
+            row.pmSyncInterval = JsonNonnegativeInteger<uint32_t>((*sync)[i]);
+            const auto dropped = arrayValue("Dropped", i);
+            if (dropped.is_boolean()) row.dropped = dropped.get<bool>();
+            else if (const auto b = JsonNonnegativeInteger<unsigned>(dropped); b && *b <= 1) row.dropped = *b != 0;
+            d.presentRows.push_back(row);
+        }
+    }
     res.ok = true;
     return res;
 }
@@ -201,6 +228,17 @@ std::vector<std::string> SplitCsvLine(const std::string& line) {
     }
     fields.push_back(cur);
     return fields;
+}
+
+template<class T>
+std::optional<T> ParseInteger(const std::string& field, int base = 10) {
+    auto s = ToLowerTrim(field);
+    const bool prefixedHex = base == 16 && s.starts_with("0x");
+    T value{};
+    const auto end = s.data() + s.size();
+    const auto parsed = std::from_chars(s.data() + (prefixedHex ? 2 : 0), end, value, base);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value < T{}) return {};
+    return value;
 }
 
 bool ParseDouble(const std::string& s, double& out) {
@@ -276,7 +314,14 @@ ImportResult ImportPresentMonCsvString(const std::string& csvText) {
     const int colTimeMs = findCol({"timeinms", "cpustarttime", "cpustarttimeinms"});
     const int colApp = findCol({"application"});
 
-    if (colPresents < 0) {
+    const int colPid = findCol({"processid"});
+    const int colChain = findCol({"swapchainaddress"});
+    const int colSync = findCol({"syncinterval"});
+    // PresentMon v1 QPCTime is the Present runtime event; v2 CPUStartQPC is not.
+    const int colPresentQpc = findCol({"presentstartqpc", "qpc_in"});
+    const int colLegacyQpc = findCol({"msbetweenpresents"}) >= 0 ? findCol({"qpctime"}) : -1;
+
+    if (colPresents < 0 && colSync < 0 && colPresentQpc < 0) {
         res.error = "missing MsBetweenPresents or FrameTime column";
         return res;
     }
@@ -300,6 +345,25 @@ ImportResult ImportPresentMonCsvString(const std::string& csvText) {
             d.processName = (b == std::string::npos) ? std::string() : orig.substr(b, e - b + 1);
         }
         firstRow = false;
+
+        std::optional<bool> dropped;
+        bool explicitDropped = false;
+        if (ParseBoolField(field(colDropped), explicitDropped)) dropped = explicitDropped;
+        else if (colDisplayedTime >= 0) {
+            const auto time = field(colDisplayedTime);
+            double displayMs = 0.0;
+            if (ParseDouble(time, displayMs)) dropped = false;
+            else if (ToLowerTrim(time) == "na") dropped = true;
+        }
+        if (colPid >= 0 || colChain >= 0 || colSync >= 0 || colPresentQpc >= 0 || colLegacyQpc >= 0) {
+            PresentMonRow row;
+            row.pid = ParseInteger<uint32_t>(field(colPid));
+            row.swapChainAddress = ParseInteger<uint64_t>(field(colChain), 16);
+            row.presentStartQpc = ParseInteger<int64_t>(field(colPresentQpc >= 0 ? colPresentQpc : colLegacyQpc));
+            row.pmSyncInterval = ParseInteger<uint32_t>(field(colSync));
+            row.dropped = dropped;
+            d.presentRows.push_back(row);
+        }
 
         double v = 0.0;
         if (!(ParseDouble(field(colPresents), v) && v > 0.0)) continue;
@@ -330,16 +394,10 @@ ImportResult ImportPresentMonCsvString(const std::string& csvText) {
                 d.presentMode.push_back(pm);
             }
         }
-        if (colDropped >= 0) {
-            bool bval = false;
-            if (ParseBoolField(field(colDropped), bval)) d.dropped.push_back(bval);
-        } else if (colDisplayedTime >= 0) {
-            const auto time = field(colDisplayedTime);
-            if (ParseDouble(time, v)) d.dropped.push_back(false);
-            else if (ToLowerTrim(time) == "na") d.dropped.push_back(true);
-        }
+        if (dropped) d.dropped.push_back(*dropped);
     }
-    if (d.msBetweenPresents.empty()) {
+    if (d.msBetweenPresents.empty() && std::none_of(d.presentRows.begin(), d.presentRows.end(),
+            [](const PresentMonRow& row) { return row.pmSyncInterval || row.presentStartQpc; })) {
         res.error = "no valid rows in CSV";
         return res;
     }

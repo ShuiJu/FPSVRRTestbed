@@ -1,4 +1,5 @@
 #include "vrr/core/TelemetryAnalyzer.hpp"
+#include "vrr/core/NativeReportPath.hpp"
 
 #include <windows.h>
 #include <evntrace.h>
@@ -9,13 +10,69 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
+#include <limits>
 #include <locale>
+#include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string_view>
 
 namespace vrr::core {
+
+std::vector<PresentMatch> MatchPresentRows(const std::vector<FrameTrace>& frames,
+                                          const std::vector<PresentMonRow>& rows, int64_t toleranceTicks) {
+    using Key = std::pair<uint32_t, uint64_t>;
+    using Times = std::vector<std::pair<int64_t, size_t>>;
+    std::map<Key, Times> byChain;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        if (row.pid && *row.pid && row.swapChainAddress && *row.swapChainAddress &&
+            row.presentStartQpc && *row.presentStartQpc > 0) {
+            byChain[{*row.pid, *row.swapChainAddress}].emplace_back(*row.presentStartQpc, i);
+        }
+    }
+    for (auto& entry : byChain) std::sort(entry.second.begin(), entry.second.end());
+    std::vector<PresentMatch> matches(frames.size());
+    std::vector<size_t> candidate(frames.size(), rows.size());
+    std::vector<size_t> used(rows.size());
+    const auto tolerance = std::max<int64_t>(0, toleranceTicks);
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const auto& f = frames[i];
+        const auto chain = byChain.find({f.pid, f.swapChainAddress});
+        if (chain == byChain.end() || f.presentIn <= 0) continue;
+        const auto& times = chain->second;
+        constexpr auto maxTick = (std::numeric_limits<int64_t>::max)();
+        const auto low = f.presentIn > tolerance ? f.presentIn - tolerance : int64_t{1};
+        const auto high = tolerance <= maxTick - f.presentIn ? f.presentIn + tolerance : maxTick;
+        const auto first = std::lower_bound(times.begin(), times.end(), std::pair{low, size_t{0}});
+        if (first == times.end() || first->first > high) continue;
+        const auto next = std::next(first);
+        if (next == times.end() || next->first > high) candidate[i] = first->second;
+        else matches[i].status = PresentMatchStatus::Ambiguous;
+        for (auto it = first; it != times.end() && it->first <= high; ++it) ++used[it->second];
+    }
+    std::map<Key, size_t> last;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const auto c = candidate[i];
+        if (c == rows.size()) continue;
+        if (used[c] != 1) {
+            matches[i].status = PresentMatchStatus::Ambiguous;
+            continue;
+        }
+        const auto& f = frames[i];
+        const auto [it, inserted] = last.try_emplace({f.pid, f.swapChainAddress}, i);
+        if (!inserted && c <= candidate[it->second]) {
+            matches[i].status = PresentMatchStatus::Ambiguous;
+            matches[it->second] = {PresentMatchStatus::Ambiguous, {}, {}};
+        } else {
+            it->second = i;
+            matches[i] = {PresentMatchStatus::Matched, rows[c].pmSyncInterval, rows[c].dropped};
+        }
+    }
+    return matches;
+}
 
 AnimationErrorResult ComputeAnimationError(const std::vector<double>& displayChangeMs,
                                            const std::vector<double>& animationStepMs) {
@@ -98,7 +155,7 @@ LatencyMetricsSummary BuildLatencySummary(const FrameCaptureData& capture,
 }
 
 bool ExportSummaryCsv(const std::filesystem::path& path, const LatencyMetricsSummary& summary) {
-    std::ofstream out(path, std::ios::trunc);
+    std::ofstream out(NativeReportPath(path), std::ios::trunc);
     if (!out) return false;
     out << "metric,value\n";
     out << std::setprecision(10);
@@ -147,7 +204,7 @@ bool ExportSummaryJson(const std::filesystem::path& path, const LatencyMetricsSu
         {"avgFps", summary.displayStats.avgFps},
     };
     j["independentFlipRatio"] = summary.independentFlipRatio;
-    std::ofstream out(path, std::ios::trunc);
+    std::ofstream out(NativeReportPath(path), std::ios::trunc);
     if (!out) return false;
     out << j.dump(2);
     out.close();
@@ -299,7 +356,8 @@ std::string BuildCaptureCommandLine(const PresentMonLaunchConfig& cfg, std::stri
     } else if (!cfg.processName.empty()) {
         oss << " --process_name " << QuoteIfNeeded(cfg.processName);
     }
-    if (cfg.v2Metrics) oss << " --v2_metrics";
+    if (cfg.presentQpc) oss << " --v1_metrics --qpc_time";
+    else if (cfg.v2Metrics) oss << " --v2_metrics";
     if (cfg.noConsoleStats) oss << " --no_console_stats";
     oss << " --session_name " << sessionName;
     if (cfg.stopAfterSec > 0.0 && cfg.stopAfterSec <= kMaxTimedSeconds) {

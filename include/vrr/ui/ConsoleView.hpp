@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vrr/app/InputRouter.hpp"
+#include "vrr/core/QueuePolicy.hpp"
 
 #include <array>
 #include <span>
@@ -9,6 +10,12 @@
 
 namespace vrr::ui {
 
+struct QueueEvidenceView {
+    core::QueuePolicy policy;
+    uint32_t maxLatencyReadback = 0;
+    std::optional<uint32_t> appInterval;
+    app::QueueEvidenceFixture fixture = app::QueueEvidenceFixture::None;
+};
 struct DisplayEvidence {
     unsigned width = 0, height = 0;
     double outputHz = 0, targetFps = 0, actualFps = 0;

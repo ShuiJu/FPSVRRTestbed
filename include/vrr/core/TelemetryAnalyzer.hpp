@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vrr/core/CapFrameXImporter.hpp"
+#include "vrr/core/FrameTrace.hpp"
 #include "vrr/core/FrametimeStats.hpp"
 
 #include <cstdint>
@@ -49,6 +50,17 @@ inline bool ExportSummaryJson(const char* path, const LatencyMetricsSummary& sum
     return path && ExportSummaryJson(std::string(path), summary);
 }
 
+enum class PresentMatchStatus { Missing, Ambiguous, Matched };
+struct PresentMatch {
+    PresentMatchStatus status = PresentMatchStatus::Missing;
+    std::optional<uint32_t> pmSyncInterval;
+    std::optional<bool> dropped;
+};
+// Unique both ways in a QPC window for the same PID and chain address;
+// reject nonmonotone associations instead of taking the nearest row.
+std::vector<PresentMatch> MatchPresentRows(const std::vector<FrameTrace>& frames,
+                                          const std::vector<PresentMonRow>& rows, int64_t toleranceTicks);
+
 struct PresentMonLaunchConfig {
     std::string exePath =
         R"(C:\Program Files\Intel\PresentMon\PresentMonConsoleApplication\PresentMon-2.4.1-x64.exe)";
@@ -56,6 +68,7 @@ struct PresentMonLaunchConfig {
     uint32_t processId = 0;
     std::string outputCsvPath;
     bool v2Metrics = true;
+    bool presentQpc = false; // request raw v1 Present timestamp, not v2 CPU start
     bool noConsoleStats = true;
     double stopAfterSec = 0.0;
 };

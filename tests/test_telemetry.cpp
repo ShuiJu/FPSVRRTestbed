@@ -1,10 +1,14 @@
 #include "TestHarness.hpp"
 #include "vrr/core/TelemetryAnalyzer.hpp"
+#include "vrr/core/NativeReportPath.hpp"
+
+#include <chrono>
 
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <string>
 
@@ -126,6 +130,10 @@ VRR_TEST(telemetry, presentmon_command_line) {
     VRR_CHECK(cmd2.find("--v2_metrics") == std::string::npos);
     VRR_CHECK(cmd2.find("--no_console_stats") == std::string::npos);
     VRR_CHECK(cmd2.find("--timed") == std::string::npos);
+    cfg.presentQpc = true;
+    const auto v1 = PresentMonSession::BuildCommandLine(cfg);
+    VRR_CHECK(v1.find("--v1_metrics --qpc_time") != std::string::npos);
+    VRR_CHECK(v1.find("--v2_metrics") == std::string::npos);
 
     // A failed launch must neither destroy nor import the prior capture at the same path.
     PresentMonSession sess;
@@ -152,4 +160,71 @@ VRR_TEST(telemetry, rejects_invalid_utf8_paths) {
     const vrr::core::LatencyMetricsSummary summary;
     VRR_CHECK(!vrr::core::ExportSummaryCsv(std::string("bad-\xc0\xaf.csv"),summary));
     VRR_CHECK(!vrr::core::ExportSummaryJson(std::string("bad\0path",8),summary));
+}
+
+VRR_TEST(telemetry, present_pm_identity_order_and_nullable_sync) {
+    const std::vector<FrameTrace> frames{
+        {.presentId = 1, .presentIn = 100, .chainEpoch = 1, .swapChainAddress = 0x123, .interval = 1, .pid = 8},
+        {.presentId = 2, .presentIn = 200, .chainEpoch = 1, .swapChainAddress = 0x123, .interval = 1, .pid = 8},
+        {.presentId = 3, .presentIn = 300, .chainEpoch = 1, .swapChainAddress = 0x123, .interval = 1, .pid = 8,
+         .hr = static_cast<int32_t>(0x887A0005u)},
+        {.presentId = 4, .presentIn = 400, .chainEpoch = 1, .swapChainAddress = 0x123, .interval = 1, .pid = 8},
+        {.presentId = 5, .presentIn = 401, .chainEpoch = 2, .swapChainAddress = 0x123, .interval = 0, .pid = 8}
+    };
+    const std::vector<PresentMonRow> pm{
+        {8, 0x123, 102, 0, false}, {9, 0x123, 100, 1, false}, {8, 0x124, 101, 2, false},
+        {8, 0x123, 299, std::nullopt, true}, {8, 0x123, 400, 0, false}
+    };
+    const auto matches = MatchPresentRows(frames, pm, 2);
+    VRR_CHECK(matches.size() == frames.size());
+    VRR_CHECK(matches[0].status == PresentMatchStatus::Matched && matches[0].pmSyncInterval == 0u);
+    VRR_CHECK(matches[0].pmSyncInterval != frames[0].interval);
+    VRR_CHECK(matches[1].status == PresentMatchStatus::Missing && !matches[1].pmSyncInterval);
+    VRR_CHECK(frames[2].hr < 0 && matches[2].status == PresentMatchStatus::Matched);
+    VRR_CHECK(!matches[2].pmSyncInterval && matches[2].dropped == true);
+    VRR_CHECK(matches[3].status == PresentMatchStatus::Ambiguous && !matches[3].pmSyncInterval);
+    VRR_CHECK(matches[4].status == PresentMatchStatus::Ambiguous && !matches[4].pmSyncInterval);
+    const auto reversed = MatchPresentRows(frames, {pm[3], pm[0]}, 2);
+    VRR_CHECK(reversed[0].status == PresentMatchStatus::Ambiguous);
+    VRR_CHECK(reversed[2].status == PresentMatchStatus::Ambiguous);
+    const auto duplicate = MatchPresentRows(frames, {pm[0], pm[0]}, 2);
+    VRR_CHECK(duplicate[0].status == PresentMatchStatus::Ambiguous);
+    for (const auto& m : MatchPresentRows(frames, {}, 2)) {
+        VRR_CHECK(m.status == PresentMatchStatus::Missing && !m.pmSyncInterval);
+    }
+}
+
+VRR_TEST(telemetry, present_pm_matching_saturates_qpc_bounds) {
+    constexpr auto maxTick = (std::numeric_limits<int64_t>::max)();
+    constexpr auto minTick = (std::numeric_limits<int64_t>::min)();
+    const FrameTrace atMax{.presentIn = maxTick, .swapChainAddress = 1, .pid = 8};
+    const PresentMonRow nearMax{8, 1, maxTick - 1, 0, false};
+    const PresentMonRow atOne{8, 1, 1, 1, false};
+    VRR_CHECK(MatchPresentRows({atMax}, {atOne, nearMax}, 1)[0].pmSyncInterval == 0u);
+    VRR_CHECK(MatchPresentRows({atMax}, {nearMax}, minTick)[0].status == PresentMatchStatus::Missing);
+    FrameTrace low = atMax;
+    low.presentIn = 1;
+    VRR_CHECK(MatchPresentRows({low}, {atOne, nearMax}, maxTick)[0].status == PresentMatchStatus::Ambiguous);
+    low.presentIn = minTick;
+    const PresentMonRow invalid{8, 1, minTick, 1, false};
+    VRR_CHECK(MatchPresentRows({low}, {invalid, atOne}, maxTick)[0].status == PresentMatchStatus::Missing);
+}
+
+VRR_TEST(telemetry, writes_summary_to_long_native_path) {
+    namespace fs = std::filesystem;
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = fs::current_path() / ("vrr_long_export_" + std::to_string(nonce));
+    const auto parent = root / std::string(120, 'a');
+    const auto dir = parent / std::string(120, 'b');
+    const auto csv = dir / "metrics.csv";
+    const auto json = dir / "metrics.json";
+    std::error_code ec;
+    fs::create_directories(NativeReportPath(dir), ec);
+    VRR_CHECK(!ec && dir.native().size() > 260);
+    VRR_CHECK(ExportSummaryCsv(csv, LatencyMetricsSummary{}));
+    VRR_CHECK(ExportSummaryJson(json, LatencyMetricsSummary{}));
+    VRR_CHECK(fs::exists(NativeReportPath(csv)) && fs::exists(NativeReportPath(json)));
+    fs::remove_all(NativeReportPath(dir), ec);
+    fs::remove(NativeReportPath(parent), ec);
+    fs::remove(NativeReportPath(root), ec);
 }

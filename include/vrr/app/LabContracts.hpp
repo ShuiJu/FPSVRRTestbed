@@ -9,6 +9,8 @@ enum class Activity { Idle, Formal, Practice, Benchmark, Capture, Recording, Pla
 enum class PublicPhase { Idle, Mask, Countdown, Play, AwaitResponse, Invalid };
 enum class Page { Home, Wave, Latency, Measurement, Score, Blind, Practice, Review };
 enum class Preset { Cadence300, ScoreCompare, Queue35, DarkSweep };
+// Read-only evidence fixture; never a request to change a live chain.
+enum class QueueEvidenceFixture { None, SimulatedDeep };
 enum class FileMode { OpenScore, SaveScore, SelectSavePath, OpenWave };
 
 // The only projection used by the subject HUD. Remaining time is read from the

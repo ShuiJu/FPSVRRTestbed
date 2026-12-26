@@ -135,6 +135,7 @@ bool InteractiveLab::Initialize(std::string* outError) {
     state_.projection.targetFaction = scene_.GetTargetFaction();
     state_.projection.viewportWidth = static_cast<int>(ctx_.GetWidth());
     state_.projection.viewportHeight = static_cast<int>(ctx_.GetHeight());
+    state_.latency.queue = {ctx_.GetQueuePolicy(), ctx_.GetMaximumLatencyReadback()};
     state_.latency.sync = ctx_.GetSyncMode();
     state_.latency.mode = backend_.GetMode();
     state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
@@ -209,6 +210,7 @@ void InteractiveLab::ConfigureInitialFlick(std::optional<core::MovingTargetId> t
 
 void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     if (motion_.ActivePreset()) motion_.Apply(state_, {.abortBlind = true}, 0.0);
+    state_.latency.queue.fixture = setup.queueFixture;
     state_.latency.sync = setup.syncMode.value_or(core::SyncMode::VRR_VSyncOn);
     ctx_.SetSyncMode(state_.latency.sync);
     visible_ = setup.tab.has_value();
@@ -580,8 +582,14 @@ bool InteractiveLab::ConfigureBlindWaveform(const ExperimentPreset& preset) {
     return true;
 }
 
-void InteractiveLab::SampleInput() {
-    if (raw_) raw_->Sample(packets_);
+int64_t InteractiveLab::SampleInput(uint64_t& lastSeq) {
+    if (!raw_) return render::Dx12Context::QpcNow();
+    raw_->Sample(packets_);
+    if (!packets_.active || packets_.generation != inputGeneration_) lastInputSeq_ = core::kEmptySequence;
+    inputGeneration_ = packets_.generation;
+    if (!packets_.packets.empty()) lastInputSeq_ = packets_.packets.back().seq;
+    lastSeq = lastInputSeq_;
+    return packets_.cut;
 }
 
 namespace {
@@ -711,6 +719,8 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         break;
     }
     case Effect::Stop:
+        cancelMask_ = std::holds_alternative<CancelSession>(cmd) || std::holds_alternative<CloseRequested>(cmd) ||
+            std::holds_alternative<FocusLost>(cmd);
         StopActivity(prior, timeSec, std::holds_alternative<FocusLost>(cmd));
         feedback_ = session_.subject.phase == PublicPhase::Invalid ? "失焦：试次已作废，未生成结论。" :
             "已安全取消，未保存的草稿仍保留。";
@@ -727,13 +737,13 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         motion_.Apply(state_, {.voteBlind = true}, timeSec);
         break;
     }
-    case Effect::File: BrowseFile(std::get<ChooseFile>(cmd).mode, timeSec); break;
+    case Effect::File: // Do not open a modal window while a Present admission is held.
+        pendingDialog_.emplace(std::get<ChooseFile>(cmd).mode, timeSec);
+        break;
     case Effect::Save: ExportReview(); break;
     case Effect::Exit:
         if (raw_) raw_->SetSession(false);
         captureThread_.request_stop();
-        if (captureThread_.joinable()) captureThread_.join();
-        CollectCapture();
         window_.SetClientCursorHidden(false);
         window_.RequestQuit();
         break;
@@ -1106,6 +1116,8 @@ void InteractiveLab::ExportReview() {
 }
 
 void InteractiveLab::PrepareFrame(double timeSec) {
+    cancelMask_ = false;
+    if (const auto* last = ctx_.GetPresentTrace().Latest()) state_.latency.queue.appInterval = last->interval;
     requestFlash_ = false;
     RecordFrameInterval();
     if (!interactive_) {
@@ -1243,8 +1255,17 @@ render::SceneCameraInput InteractiveLab::Camera() const {
 }
 
 void InteractiveLab::Pace() {
+    if (pendingDialog_) {
+        const auto [mode, timeSec] = *pendingDialog_;
+        pendingDialog_.reset();
+        BrowseFile(mode, timeSec);
+        pacer_.Reset();
+        return;
+    }
     if (nextIntervalMs_ <= 0.0 || (interactive_ && !window_.KeyMessages().empty())) return;
-    if (interactive_ && GetForegroundWindow() == window_.GetHwnd() &&
+    if (interactive_ && ctx_.GetQueuePolicy().repeats && !load_.IsEnabled() &&
+        backend_.GetMode() == latency::LowLatencyMode::Off &&
+        session_.activity != Activity::Formal && GetForegroundWindow() == window_.GetHwnd() &&
         ctx_.GetSyncMode() == SyncMode::Fixed_VSyncOff_Tearing && !IsBlack() && ctx_.HasCachedBackBuffer()) {
         const double reportedHz = ctx_.GetAdapterInfo().refreshHz;
         const double refreshHz = std::isfinite(reportedHz) && reportedHz > 1.0 ? reportedHz : 60.0;

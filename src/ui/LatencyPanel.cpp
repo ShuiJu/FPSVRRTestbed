@@ -21,13 +21,26 @@ void LowLatencyControls(LatencyTabState& s) {
 
 void LatencyTab(LatencyTabState& s, float scale) {
     const auto& t = s.telemetry;
+    if (BeginCard("##cardQueue", "帧准入 · 启动固定", scale)) {
+        const auto& q = s.queue;
+        const auto name = core::QueuePolicyName(q.policy);
+        const auto gate = core::GateName(q.policy.gate);
+        ImGui::TextWrapped("当前 %s / %s · 请求 %u / DXGI 回读 %u（3 缓冲）",
+                           name.data(), gate.data(), q.policy.maxLatency, q.maxLatencyReadback);
+        if (q.appInterval) ImGui::Text("最近真实调用 appInterval = %u · PM 未关联", *q.appInterval);
+        else Notice("尚无 Present 实参 · PM 未关联");
+        if (q.fixture == app::QueueEvidenceFixture::SimulatedDeep) {
+            Notice("模拟示例（并非实测，不改变当前链）", kWarning);
+            ImGui::TextWrapped("deep3 / NoExplicitWait · 请求/回读 3/3 · appInterval=1 / PM=0（模拟差异）");
+        }
+        Notice("下次启动：--queue-policy legacy / early1 / deep2 / deep3；深档仅限 GPU 负载限时运行。");
+    }
+    EndCard();
     if (BeginCard("##cardSync", "同步与定时", scale)) {
         ImGui::TextUnformatted("显示同步");
         EnumButtons(s.sync, kSyncShort, 4.0f);
         if (s.sync == core::SyncMode::Fixed_VSyncOff_Tearing) {
-            char notice[256];
-            std::snprintf(notice, sizeof(notice), "高频重复提交缓存帧（>%.0f Hz），维持最高刷新率并产生真实撕裂。", s.cap.refreshHz);
-            Notice(notice, kWarning);
+            Notice("允许撕裂不保证有裂线；重复提交与物理扫描率是不同的观测。", kWarning);
         }
         Notice("启用 VRR 还需在显卡控制面板中开启可变刷新率。");
         constexpr const char* pacing[] = {"相位锁定", "相对间隔"};
