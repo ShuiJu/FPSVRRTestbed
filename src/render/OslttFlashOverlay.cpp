@@ -91,20 +91,23 @@ void OslttFlashOverlay::Shutdown() {
 bool OslttFlashOverlay::Trigger(double nowMs) {
     if (!config_.enabled) return false;
     if (nowMs - lastTriggerMs_ < config_.cooldownMs) return false;
+    currentNowMs_ = nowMs;
     lastTriggerMs_ = nowMs;
     flashFramesRemaining_ = 2;
+    flashUntilMs_ = nowMs + std::max(0.0, config_.holdMs);
     wasTriggeredThisFrame_ = true;
     return true;
 }
 
 void OslttFlashOverlay::ForceFlashForCapture() {
     flashFramesRemaining_ = 2;
+    flashUntilMs_ = -1e9;
     wasTriggeredThisFrame_ = true;
     lastTriggerMs_ = 0.0;
 }
 
 void OslttFlashOverlay::BeginFrame(double nowMs) {
-    (void)nowMs;
+    currentNowMs_ = nowMs;
     wasTriggeredThisFrame_ = false;
     if (flashFramesRemaining_ > 0) {
         --flashFramesRemaining_;

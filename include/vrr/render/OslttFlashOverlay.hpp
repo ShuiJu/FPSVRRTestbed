@@ -15,6 +15,7 @@ struct FlashOverlayConfig {
     int width = 160;
     int height = 160;
     double cooldownMs = 200.0;
+    double holdMs = 30.0;
     bool drawCrosshair = true;
     int crosshairSize = 8;
     int crosshairGap = 3;
@@ -43,7 +44,7 @@ public:
     // Call once at the start of each frame to advance the flash countdown.
     void BeginFrame(double nowMs);
 
-    bool IsFlashWhite() const { return flashFramesRemaining_ > 0; }
+    bool IsFlashWhite() const { return flashFramesRemaining_ > 0 || currentNowMs_ < flashUntilMs_; }
     int GetFlashFramesRemaining() const { return flashFramesRemaining_; }
     bool WasTriggeredThisFrame() const { return wasTriggeredThisFrame_; }
     int GetFlashWhiteDrawCount() const { return whiteFrameCount_; }
@@ -65,6 +66,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> cbuffer_;
     FlashOverlayConfig config_{};
     int flashFramesRemaining_ = 0;
+    double currentNowMs_ = 0.0;
+    double flashUntilMs_ = -1e9;
     bool wasTriggeredThisFrame_ = false;
     double lastTriggerMs_ = -1e9;
     int whiteFrameCount_ = 0;
