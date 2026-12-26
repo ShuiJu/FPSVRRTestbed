@@ -99,6 +99,7 @@ bool InteractiveLab::Initialize(std::string* outError) {
     window_.SetExternalWndProcHook([this](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return console_.HandleMessage(hwnd, msg, wParam, lParam);
     });
+    state_.score.freeAim = true;
     state_.osltt.lighting = scene_.GetLightingPreset();
     state_.osltt.flash = overlay_.GetConfig();
     state_.osltt.viewportHeight = static_cast<int>(ctx_.GetHeight());
@@ -111,7 +112,7 @@ bool InteractiveLab::Initialize(std::string* outError) {
     state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
     state_.latency.cap = latency::ComputeReflexAutoCap(ctx_.GetAdapterInfo().refreshHz);
     state_.latency.telemetry = backend_.PollTelemetry();
-    if (UpdateProfile(false)) return true;
+    if (ApplyFluctuationMode(FluctuationMode::Async, 300.0) || UpdateProfile(false)) return true;
     if (outError) *outError = state_.wave.status;
     return false;
 }
@@ -141,6 +142,7 @@ void InteractiveLab::ConfigureInitialTargetLock(std::optional<core::MovingTarget
     if (!target) return;
     state_.targetLock.target = *target;
     state_.targetLock.enabled = true;
+    state_.uiCameraMode = ui::UiCameraMode::TargetLock;
     motion_.Apply(state_, {}, 0.0);
 }
 
@@ -151,6 +153,7 @@ void InteractiveLab::ConfigureInitialFlick(std::optional<core::MovingTargetId> t
     state_.flick.durationSec = std::isfinite(durationSec) ? core::Clamp(durationSec, 0.10, 3.00) : 0.50;
     state_.flick.accelWeight = std::isfinite(accelWeight) ? core::Clamp(accelWeight, 0.25, 10.0) : 3.0;
     state_.flick.decelWeight = std::isfinite(decelWeight) ? core::Clamp(decelWeight, 0.25, 10.0) : 1.0;
+    state_.uiCameraMode = ui::UiCameraMode::SingleFlick;
     ui::ConsoleActions actions;
     actions.triggerFlick = true;
     motion_.Apply(state_, actions, 0.0);
@@ -159,24 +162,34 @@ void InteractiveLab::ConfigureInitialFlick(std::optional<core::MovingTargetId> t
 void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     visible_ = setup.tab.has_value();
     if (setup.tab) console_.SelectTab(*setup.tab);
+    if (setup.fluctuationMode || setup.targetAvgFps) {
+        ApplyFluctuationMode(setup.fluctuationMode.value_or(state_.wave.fluctuationMode),
+                             setup.targetAvgFps.value_or(state_.wave.options.targetAvgFps));
+    }
     if (setup.tab == ui::ConsoleTab::Blind) state_.blind.useImportedWaveform = !wave_.source.empty();
     console_.SkipFrame();
     motion_.SetDeterministicSceneTime(true);
 
     ConfigureInitialProjection(setup.cs2FovDeg, setup.aspect);
     screenshotCrosshairOnly_ = setup.crosshairOnly;
+    state_.uiCameraMode = setup.uiCameraMode.value_or(ui::UiCameraMode::FreeAim);
+    state_.score.freeAim = state_.uiCameraMode == ui::UiCameraMode::FreeAim;
     state_.targetLock.enabled = false;
     if (motion_.IsTargetLockActive()) motion_.Apply(state_, {}, 0.0);
     motion_.Apply(state_, {.stopScore = true, .stopFlick = true}, 0.0);
     state_.flick = {};
     state_.targetLock.target = setup.lockTarget.value_or(core::MovingTargetId::Near5m);
-    ConfigureInitialTargetLock(setup.lockTarget, setup.targetSpeedScale);
+    auto lockTarget = setup.lockTarget;
+    if (!lockTarget && state_.uiCameraMode == ui::UiCameraMode::TargetLock) lockTarget = state_.targetLock.target;
+    ConfigureInitialTargetLock(lockTarget, setup.targetSpeedScale);
     if (setup.landedFlickTarget) {
+        state_.uiCameraMode = ui::UiCameraMode::SingleFlick;
         state_.flick.target = *setup.landedFlickTarget;
         const core::FlickDemoParams params;
         motion_.Apply(state_, {.triggerFlick = true}, -(params.preHoldSec + params.durationSec + params.postHoldSec));
         motion_.Advance(state_, 0.0);
     } else if (setup.playback) {
+        state_.uiCameraMode = ui::UiCameraMode::ScorePlayback;
         motion_.Apply(state_, {.playScore = true}, 0.0);
     }
 }
@@ -257,29 +270,41 @@ void InteractiveLab::RefreshProfile() {
 
     auto& blind = state_.blind;
     if (wave_.source.empty()) blind.useImportedWaveform = false;
-    blind.importedSourceName = tab.sourceLabel;
+    blind.importedSourceName = wave_.source.empty() ? std::string{} : tab.sourceLabel;
     blind.importedAvgFps = wave_.source.empty() ? 0.0 : tab.stats.avgFps;
     blind.importedRawReplay = tab.rawReplay;
 }
 
-void InteractiveLab::ApplyScale(int hz) {
+bool InteractiveLab::ApplyFluctuationMode(FluctuationMode mode, double targetAvgFps) {
+    const auto env = EvaluateFluctuationEnvelope(mode, targetAvgFps);
     auto& tab = state_.wave;
-    auto& settings = tab.options;
-    const auto envelope = CheckRefreshEnvelope(settings.targetAvgFps, settings.targetHigh1Fps, hz);
-    const double displayHz = ctx_.GetAdapterInfo().refreshHz;
-    const double ceiling = 0.98 * std::min(static_cast<double>(hz), displayHz);
-    if (tab.rawReplay || wave_.profile.empty() || ceiling <= 0.0) return;
-    // Uniform scaling preserves the captured pattern (including PSD and alpha) and protects even its fastest frame.
-    const double scale = std::min(envelope.standardAvgFpsForHz / tab.stats.avgFps,
-                                  ceiling / MsToFps(tab.stats.minMs));
-    settings.targetLow1Fps = tab.stats.low1P1Fps * scale;
-    settings.targetHigh1Fps = tab.stats.high1Fps * scale;
-    settings.targetAvgFps = tab.stats.avgFps * scale;
-    settings.minFrametimeMs /= scale;
-    settings.maxFrametimeMs /= scale;
-    tab.preset = StabilityPreset::Custom;
-    for (double& ms : wave_.profile) ms /= scale;
-    RefreshProfile();
+    tab.fluctuationMode = mode;
+    auto& options = tab.options;
+    options.targetAvgFps = env.targetAvgFps;
+    options.targetLow1Fps = env.targetLow1Fps;
+    options.targetHigh1Fps = env.targetHigh1Fps;
+    options.minFrametimeMs = std::min(0.25, FpsToMs(env.targetHigh1Fps) * 0.7);
+    options.maxFrametimeMs = std::max(250.0, FpsToMs(env.targetLow1Fps) * 1.5);
+    if (!env.templateFilename) return UpdateProfile(false, std::vector<double>{}, env.templateLabel);
+
+    const auto path = ResolveSamplePath(env.templateFilename);
+    if (!path.empty()) {
+        auto imported = ImportCaptureFile(PathUtf8(path));
+        if (imported.ok) return UpdateProfile(false, std::move(imported.data.msBetweenPresents), env.templateLabel);
+    }
+    return UpdateProfile(false, std::vector<double>{}, std::string(env.templateLabel) + " (AR1 回退)");
+}
+
+void InteractiveLab::ClampToDisplayCeiling() {
+    const auto& tab = state_.wave;
+    const double refreshHz = ctx_.GetAdapterInfo().refreshHz;
+    double safeFps = ComputeNonCappingFps(tab.fluctuationMode, refreshHz);
+    if (!ApplyFluctuationMode(tab.fluctuationMode, safeFps)) return;
+    if (tab.stats.count > 0 && tab.stats.minMs > 0.0 && tab.envelope.estimatedCapHitRatio > 0.0) {
+        safeFps = std::clamp(std::floor(safeFps * (0.98 * refreshHz / MsToFps(tab.stats.minMs)) * 10.0) / 10.0,
+                             30.0, 1000.0);
+        ApplyFluctuationMode(tab.fluctuationMode, safeFps);
+    }
 }
 
 void InteractiveLab::RecordFrameInterval() {
@@ -307,11 +332,15 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
     } else if (actions.generateAr) {
         ++tab.options.syntheticSeed;
         if (UpdateProfile(false, std::vector<double>{})) wave_.hitchFrames = 0;
-    } else if (actions.replayModeChanged && !wave_.source.empty()) {
-        UpdateProfile(!tab.rawReplay);
-    } else if (actions.scaleForHz > 0) {
-        ApplyScale(actions.scaleForHz);
-    } else if (actions.profileChanged && !tab.rawReplay) {
+    } else if (actions.replayModeChanged) {
+        if (tab.rawReplay) ApplyFluctuationMode(tab.fluctuationMode, tab.options.targetAvgFps);
+        else if (wave_.source.empty()) LoadBuiltinSample(kLatestQuickSampleIndices[0]);
+        else UpdateProfile(true);
+    } else if (actions.applyFluctuationMode) {
+        ApplyFluctuationMode(*actions.applyFluctuationMode, tab.options.targetAvgFps);
+    } else if (actions.clampToCeiling) {
+        ClampToDisplayCeiling();
+    } else if (actions.profileChanged) {
         UpdateProfile(false);
     }
     if (tab.rawReplay) wave_.hitchFrames = 0;
@@ -331,6 +360,7 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
         actions.startBlind = false;
     }
     motion_.Apply(state_, actions, timeSec);
+    if (actions.recordScore && state_.score.recording) state_.uiCameraMode = ui::UiCameraMode::FreeAim;
     if (actions.startBlind && motion_.ActivePreset()) {
         if (ConfigureBlindWaveform(*motion_.ActivePreset())) {
             scene_.SetLightingPreset(render::LightingPreset::BrightNeutral);
@@ -412,10 +442,14 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
 
     CollectCapture();
     const bool activeBlind = motion_.ActivePreset() != nullptr;
-    if (!activeBlind && (window_.WasKeyPressed(VK_TAB) || window_.WasKeyPressed(VK_F1))) visible_ = !visible_;
+    if (!activeBlind && (window_.WasKeyPressed(VK_F1) ||
+                         (window_.WasKeyPressed(VK_TAB) && !console_.WantsKeyboard()))) {
+        visible_ = !visible_;
+    }
     const bool showUI = motion_.AwaitsVote() || (visible_ && !motion_.SuppressesConsole());
     if (showUI) {
-        if (!activeBlind && console_.ActiveTab() == ui::ConsoleTab::Latency && timeSec >= nextTelemetrySec_) {
+        if (!activeBlind && timeSec >= nextTelemetrySec_ && (console_.ActiveTab() == ui::ConsoleTab::Latency ||
+                                                           console_.ActiveTab() == ui::ConsoleTab::Waveform)) {
             state_.latency.telemetry = backend_.PollTelemetry();
             nextTelemetrySec_ = timeSec + 0.15;
         }
@@ -427,10 +461,13 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
     if (!activeBlind && !motion_.ActivePreset()) {
         if (!console_.WantsKeyboard() && !motion_.IsScorePlaying()) {
             if (window_.WasKeyPressed('K')) {
+                state_.uiCameraMode = ui::UiCameraMode::SingleFlick;
                 const bool stop = motion_.IsFlickActive();
                 ApplyActions({.triggerFlick = !stop, .stopFlick = stop}, timeSec);
             } else if (window_.WasKeyPressed('L')) {
                 state_.targetLock.enabled = !state_.targetLock.enabled;
+                state_.uiCameraMode = state_.targetLock.enabled ? ui::UiCameraMode::TargetLock :
+                    state_.score.freeAim ? ui::UiCameraMode::FreeAim : ui::UiCameraMode::ScorePlayback;
                 ApplyActions({}, timeSec);
             } else if (motion_.IsFlickActive() && window_.WasKeyPressed(VK_SPACE)) {
                 ApplyActions({.playScore = true}, timeSec);
@@ -447,6 +484,8 @@ void InteractiveLab::PrepareFrame(double timeSec, const RawInputSnapshot& input)
         motion_.ReadInput(state_.score, timeSec, input, keyboard ? HeldMovementKeys(window_) : uint8_t{0},
                           mouse, scoreClick || (keyboard && window_.WasKeyPressed(VK_SPACE)));
         state_.targetLock.enabled = motion_.IsTargetLockActive();
+        if (motion_.IsScorePlaying()) state_.uiCameraMode = ui::UiCameraMode::ScorePlayback;
+        else if (motion_.IsTargetLockActive()) state_.uiCameraMode = ui::UiCameraMode::TargetLock;
     }
     if (motion_.SuppressesConsole()) console_.SkipFrame();
     window_.SetClientCursorHidden(motion_.SuppressesConsole() || (!visible_ && !motion_.AwaitsVote()));

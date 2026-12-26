@@ -19,6 +19,16 @@ double PercentileSorted(const std::vector<double>& sortedAsc, double q) {
 
 FrametimeSummary ComputeFrametimeStats(const std::vector<double>& frametimesMs) {
     FrametimeSummary s;
+    if (frametimesMs.empty()) return s;
+    const double first = frametimesMs.front();
+    if (std::isfinite(first) && first > 0.0 &&
+        std::all_of(frametimesMs.begin() + 1, frametimesMs.end(), [first](double ms) { return ms == first; })) {
+        s.count = frametimesMs.size();
+        s.totalDurationMs = first * static_cast<double>(s.count);
+        s.avgMs = s.minMs = s.maxMs = s.p01Ms = s.medianMs = s.p99Ms = first;
+        s.avgFps = s.high1Fps = s.low1P1Fps = s.low1AverageFps = s.low1IntegralFps = 1000.0 / first;
+        return s;
+    }
     std::vector<double> t;
     t.reserve(frametimesMs.size());
     for (double v : frametimesMs) {

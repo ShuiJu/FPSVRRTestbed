@@ -164,10 +164,16 @@ void MotionExperiment::StartFlick(ui::ConsoleState& state, double nowSec) {
 }
 
 void MotionExperiment::StopFlick(ui::ConsoleState& state) {
+    const bool hadFlick = flickPhase_ != FlickPhase::Idle;
     CancelFlick(state);
-    freeCamera_ = {};
-    scoreCamera_ = {};
-    state.flick.status = "已停止并复位初始视角。";
+    flickCamera_ = {};
+    if (!targetLockEnabled_) {
+        freeCamera_ = {};
+        scoreCamera_ = {};
+        state.flick.status = hadFlick ? "已停止并复位初始视角。" : "已复位至初始视角。";
+    } else {
+        state.flick.status = hadFlick ? "已停止一次定位。" : "当前处于移动靶视角锁定，未重置视角。";
+    }
 }
 
 void MotionExperiment::CancelFlick(ui::ConsoleState& state) {

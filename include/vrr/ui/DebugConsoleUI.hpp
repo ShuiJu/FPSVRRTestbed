@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vrr/core/BlindTestController.hpp"
+#include "vrr/core/FluctuationModel.hpp"
 #include "vrr/core/FramePacer.hpp"
 #include "vrr/core/FrametimeStats.hpp"
 #include "vrr/core/InputScore.hpp"
@@ -21,8 +22,11 @@ namespace vrr::ui {
 
 enum class ConsoleTab { Waveform, Latency, Scene, Score, Blind };
 
+enum class UiCameraMode { FreeAim, TargetLock, SingleFlick, ScorePlayback };
+
 struct WaveformTabState {
-    core::StabilityPreset preset = core::StabilityPreset::TightJitter;
+    core::FluctuationMode fluctuationMode = core::FluctuationMode::Async;
+    bool showPreviewPlot = false;
     core::WarpOptions options;
     core::FrametimeSummary stats;
     core::RefreshEnvelopeResult envelope;
@@ -123,6 +127,7 @@ struct TargetLockState {
 };
 
 struct ConsoleState {
+    UiCameraMode uiCameraMode = UiCameraMode::FreeAim;
     WaveformTabState wave;
     LatencyTabState latency;
     OsLttTabState osltt;
@@ -138,8 +143,9 @@ struct ConsoleActions {
     bool importCapture = false;
     int loadBuiltinSample = -1;
     bool replayModeChanged = false;
+    std::optional<core::FluctuationMode> applyFluctuationMode;
+    bool clampToCeiling = false;
     bool generateAr = false;
-    int scaleForHz = 0;
     double hitchMs = 0.0;
     int hitchFrames = 1;
     bool flash = false;

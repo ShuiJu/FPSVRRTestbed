@@ -28,6 +28,13 @@ inline constexpr BuiltinCaptureSample kBuiltinCaptureSamples[] = {
     {"RTSS Async 470", "cs2_rtss_async_470_044117.json"},
     {"RTSS Async 490", "cs2_rtss_async_490_044200.json"},
     {"不锁帧 740 FPS", "cs2_uncapped_740_043722.json"},
+    {"2026-12-25 Async 240", "cs2_20261225_async_240.csv"},
+    {"2026-12-25 Async 457", "cs2_20261225_async_457.csv"},
+    {"2026-12-25 Reflex 457", "cs2_20261225_reflex_457.csv"},
+    {"2026-12-25 Reflex 自动 459 (VSync)", "cs2_20261225_vsauto_459.csv"},
+    {"2026-12-25 NV 限帧 240", "cs2_20261225_nv_240.csv"},
 };
+
+inline constexpr size_t kLatestQuickSampleIndices[] = {16, 17, 18, 20};
 
 } // namespace vrr::core

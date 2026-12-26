@@ -231,7 +231,8 @@ VRR_TEST(blind_controller, abx_state_machine_with_maskx) {
                 const auto prev = seq[i - 1];
                 const bool isMask = prev.phase == BlindPhase::MaskA || prev.phase == BlindPhase::MaskB ||
                                     prev.phase == BlindPhase::MaskX;
-                VRR_CHECK(isMask && prev.fullMask);            }
+                VRR_CHECK(isMask && prev.fullMask);
+            }
         }
         VRR_CHECK(ctrl.SubmitResponse(0, 3, 3));
     }

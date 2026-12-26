@@ -421,6 +421,8 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         return false;
     }
     using vrr::ui::ConsoleTab;
+    using vrr::ui::UiCameraMode;
+    using vrr::core::FluctuationMode;
     struct Shot {
         const char* name;
         LightingPreset preset;
@@ -429,13 +431,17 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
     };
     constexpr auto nearTarget = vrr::core::MovingTargetId::Near5m;
     const Shot shots[] = {
-        {"m4_console_overview.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Waveform}},
+        {"m4_console_overview.png", LightingPreset::BrightNeutral,
+         {.tab = ConsoleTab::Waveform, .uiCameraMode = UiCameraMode::SingleFlick,
+          .fluctuationMode = FluctuationMode::Async, .targetAvgFps = 300.0}},
         {"m4_playback_clean.png", LightingPreset::BrightNeutral, {.playback = true}},
         {"m4_dark_stress.png", LightingPreset::DarkStress, {}},
         {"m4_osltt_flash.png", LightingPreset::BrightNeutral, {}, true},
         {"m4_console_latency_tab.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Latency}},
-        {"m4_blind_test_ui.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Blind}},
-        {"m5_console_scene_tab.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Scene, .lockTarget = nearTarget}},
+        {"m4_blind_test_ui.png", LightingPreset::BrightNeutral,
+         {.tab = ConsoleTab::Blind, .fluctuationMode = FluctuationMode::Async, .targetAvgFps = 300.0}},
+        {"m5_console_scene_tab.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Scene}},
+        {"m5_console_score_tab.png", LightingPreset::BrightNeutral, {.tab = ConsoleTab::Score}},
         {"m5_target_lock.png", LightingPreset::BrightNeutral, {.lockTarget = nearTarget}},
         {"m5_flick_landed.png", LightingPreset::BrightNeutral, {.landedFlickTarget = nearTarget, .crosshairOnly = true}},
         {"m5_aspect_4_3.png", LightingPreset::BrightNeutral,
@@ -446,7 +452,6 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         if (!window.ProcessMessages()) return false;
         frames.Render(i * 0.003, &lab);
     }
-    if (!lab.LoadBuiltinSample(0)) std::fprintf(stderr, "Built-in sample unavailable; capturing the default waveform.\n");
     bool allOk = true;
     for (const auto& shot : shots) {
         scene.SetLightingPreset(shot.preset);

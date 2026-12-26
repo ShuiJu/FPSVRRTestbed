@@ -196,9 +196,19 @@ VRR_TEST(motion_experiment, target_lock_lifecycle) {
     experiment.ReadInput(state.score, 1.16, raw, WasdNone, true, false);
     experiment.Advance(state, 1.16);
 
+    const auto lockedCam = experiment.Camera();
+    VRR_CHECK(!experiment.IsFlickActive());
+    experiment.Apply(state, {.stopFlick = true}, 1.16);
+    VRR_CHECK(experiment.IsTargetLockActive() && state.targetLock.enabled);
+    VRR_CHECK(state.flick.status == "当前处于移动靶视角锁定，未重置视角。");
+    const auto afterStop = experiment.Camera();
+    VRR_CHECK_NEAR(afterStop.moveOffsetX, lockedCam.moveOffsetX, 1e-12);
+    VRR_CHECK_NEAR(afterStop.moveOffsetZ, lockedCam.moveOffsetZ, 1e-12);
+    VRR_CHECK_NEAR(afterStop.yawDeg, lockedCam.yawDeg, 1e-9);
+    VRR_CHECK_NEAR(afterStop.pitchDeg, lockedCam.pitchDeg, 1e-9);
+
     // Turning lock OFF hands off exactly (freeAim = true).
     const double tOff = experiment.SceneTime(1.16);
-    const auto lockedCam = experiment.Camera();
     const auto lockedBefore = ComputeCameraLookAtTarget(lockedCam.moveOffsetX, lockedCam.moveOffsetZ,
                                                         MovingTargetId::Near5m, tOff);
     const double eyeXLocked = lockedCam.moveOffsetX;

@@ -25,6 +25,9 @@ public:
                                double decelWeight);
     struct ScreenshotSetup {
         std::optional<ui::ConsoleTab> tab;
+        std::optional<ui::UiCameraMode> uiCameraMode;
+        std::optional<core::FluctuationMode> fluctuationMode;
+        std::optional<double> targetAvgFps;
         bool playback = false;
         std::optional<core::MovingTargetId> lockTarget;
         double targetSpeedScale = 1.0;
@@ -42,7 +45,8 @@ public:
     bool AllowsOpticalOverlay() const;
     bool AllowsFlashTrigger() const;
     bool ShowsIdleFlashPatch() const {
-        return AllowsFlashTrigger() && (!visible_ || console_.ActiveTab() == ui::ConsoleTab::Scene);
+        return AllowsFlashTrigger() && !motion_.IsTargetLockActive() &&
+               (!visible_ || console_.ActiveTab() == ui::ConsoleTab::Scene);
     }
     bool WantsFlash() const { return requestFlash_; }
     bool IsMouseClaimed() const { return console_.WantsMouse(); }
@@ -77,7 +81,8 @@ private:
     void RefreshProfile();
     bool ImportWaveform(const std::string& path, std::string sourceLabel, bool rawReplay);
     bool ConfigureBlindWaveform(const core::ExperimentPreset& preset);
-    void ApplyScale(int hz);
+    bool ApplyFluctuationMode(core::FluctuationMode mode, double targetAvgFps);
+    void ClampToDisplayCeiling();
     void ApplyActions(ui::ConsoleActions actions, double timeSec);
     void UpdateStimulus(double timeSec);
     void RecordFrameInterval();

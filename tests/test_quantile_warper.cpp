@@ -1,5 +1,6 @@
 #include "TestHarness.hpp"
 #include "vrr/core/CapFrameXImporter.hpp"
+#include "vrr/core/FluctuationModel.hpp"
 #include "vrr/core/FrametimeStats.hpp"
 #include "vrr/core/QuantileWarper.hpp"
 #include "vrr/core/Types.hpp"
@@ -178,6 +179,86 @@ VRR_TEST(quantile_warper, real_cs2_json_mapping) {
             VRR_CHECK(psdR > 0.75);
         } else {
             VRR_CHECK(psdR > 0.98);
+        }
+    }
+}
+
+VRR_TEST(quantile_warper, empirical_fluctuation_envelopes) {
+    constexpr auto perfectMode = FluctuationMode::Perfect;
+    constexpr auto asyncMode = FluctuationMode::Async;
+    constexpr auto reflexMode = FluctuationMode::Reflex;
+    for (double fps : {30.0, 60.0, 100.0, 144.0, 240.0, 300.0, 360.0, 400.0, 450.0, 500.0, 540.0, 1000.0}) {
+        const auto perfect = EvaluateFluctuationEnvelope(perfectMode, fps);
+        VRR_CHECK(perfect.targetLow1Fps == fps && perfect.targetAvgFps == fps && perfect.targetHigh1Fps == fps);
+        const auto async = EvaluateFluctuationEnvelope(asyncMode, fps);
+        const auto reflex = EvaluateFluctuationEnvelope(reflexMode, fps);
+        for (const auto& e : {async, reflex}) {
+            VRR_CHECK(e.targetAvgFps == fps);
+            VRR_CHECK(10.0 <= e.targetLow1Fps && e.targetLow1Fps < fps);
+            VRR_CHECK(fps < e.targetHigh1Fps && e.targetHigh1Fps <= 2000.0);
+        }
+        VRR_CHECK(reflex.targetHigh1Fps - reflex.targetLow1Fps > async.targetHigh1Fps - async.targetLow1Fps);
+    }
+    VRR_CHECK(EvaluateFluctuationEnvelope(asyncMode, 0.0).targetAvgFps == 30.0);
+    VRR_CHECK(EvaluateFluctuationEnvelope(reflexMode, 2000.0).targetAvgFps == 1000.0);
+    VRR_CHECK(EvaluateFluctuationEnvelope(perfectMode, std::nan("")).targetAvgFps == 300.0);
+    VRR_CHECK(EvaluateFluctuationEnvelope(asyncMode, INFINITY).targetAvgFps == 300.0);
+
+    constexpr double hz = 540.0;
+    const double perfect = ComputeNonCappingFps(perfectMode, hz);
+    const double async = ComputeNonCappingFps(asyncMode, hz);
+    const double reflex = ComputeNonCappingFps(reflexMode, hz);
+    VRR_CHECK_NEAR(perfect, 529.2, 1e-9);
+    VRR_CHECK(350.0 < async && async < 430.0);
+    VRR_CHECK(200.0 < reflex && reflex < 300.0);
+    for (const auto mode : {perfectMode, asyncMode, reflexMode}) {
+        VRR_CHECK(EvaluateFluctuationEnvelope(mode, ComputeNonCappingFps(mode, hz)).targetHigh1Fps <= 0.98 * hz);
+        for (const double invalidHz : {0.0, -1.0, std::nan(""), static_cast<double>(INFINITY)}) {
+            VRR_CHECK(ComputeNonCappingFps(mode, invalidHz) == 240.0);
+        }
+    }
+}
+
+VRR_TEST(quantile_warper, empirical_cs2_capture_mapping) {
+    const std::filesystem::path samples(u8"" VRR_SAMPLES_DIR);
+    for (double fps : {240.0, 360.0, 450.0}) {
+        double asyncSd = 0.0;
+        for (const auto mode : {FluctuationMode::Perfect, FluctuationMode::Async, FluctuationMode::Reflex}) {
+            const auto e = EvaluateFluctuationEnvelope(mode, fps);
+            WarpOptions options;
+            options.targetAvgFps = e.targetAvgFps;
+            options.targetLow1Fps = e.targetLow1Fps;
+            options.targetHigh1Fps = e.targetHigh1Fps;
+            options.minFrametimeMs = std::min(0.25, FpsToMs(e.targetHigh1Fps) * 0.7);
+            options.maxFrametimeMs = std::max(250.0, FpsToMs(e.targetLow1Fps) * 1.5);
+            if (mode == FluctuationMode::Perfect) {
+                VRR_CHECK(e.templateFilename == nullptr);
+                const auto r = GenerateWarpedProfile(4096, options);
+                const auto stats = ComputeFrametimeStats(r.warpedMs);
+                VRR_CHECK(r.ok && r.isConstantFallback);
+                VRR_CHECK_NEAR(stats.avgFps, fps, 1e-9);
+                VRR_CHECK(stats.stdDevMs == 0.0);
+                continue;
+            }
+            VRR_CHECK(e.templateFilename != nullptr);
+            if (!e.templateFilename) return;
+            const auto path = (samples / e.templateFilename).u8string();
+            const auto imported = ImportCaptureFile(std::string(path.begin(), path.end()));
+            VRR_CHECK(imported.ok);
+            if (!imported.ok) return;
+            const auto r = WarpFrametimeSequence(imported.data.msBetweenPresents, options);
+            VRR_CHECK(r.ok && !r.isConstantFallback);
+            const auto stats = ComputeFrametimeStats(r.warpedMs);
+            const double psdR = ComputePsdCorrelation(r.detrendedSourceMs, r.warpedMs);
+            std::printf("  %s at %.0f FPS: actual %.3f FPS, SD %.4f ms, PSD R %.5f\n",
+                        e.templateFilename, fps, stats.avgFps, stats.stdDevMs, psdR);
+            VRR_CHECK(std::abs(stats.avgFps / fps - 1.0) < 0.01);
+            VRR_CHECK(psdR > 0.90);
+            if (mode == FluctuationMode::Async) asyncSd = stats.stdDevMs;
+            else {
+                VRR_CHECK(stats.stdDevMs > asyncSd);
+                if (fps != 360.0) VRR_CHECK(stats.stdDevMs >= 2.5 * asyncSd);
+            }
         }
     }
 }

@@ -187,6 +187,11 @@ if(VRR_BUILD_APP AND WIN32)
         cs2_rtss_async_470_044117.json
         cs2_rtss_async_490_044200.json
         cs2_uncapped_740_043722.json
+        cs2_20261225_async_240.csv
+        cs2_20261225_async_457.csv
+        cs2_20261225_reflex_457.csv
+        cs2_20261225_vsauto_459.csv
+        cs2_20261225_nv_240.csv
     )
     list(TRANSFORM VRR_SAMPLE_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/samples/")
     add_custom_command(TARGET FPSVRRTestbed POST_BUILD

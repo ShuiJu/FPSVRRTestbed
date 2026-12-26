@@ -158,9 +158,11 @@ LRESULT Win32Window::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     case WM_KEYDOWN:
         if (wParam < 256) {
-            if (!keyDown_[wParam]) keyPressedEdge_[wParam] = true;
+            if (!keyDown_[wParam]) {
+                keyPressedEdge_[wParam] = true;
+                if (wParam == VK_ESCAPE && !handled) quitRequested_ = true;
+            }
             keyDown_[wParam] = true;
-            if (wParam == VK_ESCAPE) quitRequested_ = true;
         }
         return 0;
     case WM_KEYUP:
