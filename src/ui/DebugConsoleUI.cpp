@@ -916,8 +916,64 @@ bool BlindInProgress(core::BlindPhase phase) {
     return phase != core::BlindPhase::Idle && phase != core::BlindPhase::Complete;
 }
 
+bool BlindFrameRateConfig(BlindTabState& s, double displayHz) {
+    constexpr struct {
+        const char* label;
+        double test;
+        double ref;
+    } pairs[] = {{"240 vs 360", 360.0, 240.0}, {"240 vs 480", 480.0, 240.0}, {"300 vs 540", 540.0, 300.0}};
+    int pairIndex = -1;
+    ButtonRow quickPairs(6.6f, IM_ARRAYSIZE(pairs));
+    for (int i = 0; i < IM_ARRAYSIZE(pairs); ++i) {
+        const auto& pair = pairs[i];
+        if (quickPairs.Button(pair.label, s.fpsTest == pair.test && s.fpsRef == pair.ref)) pairIndex = i;
+    }
+    if (ImGui::BeginTable("##blindFps", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextWrapped("测试帧率 (FPS)");
+        ImGui::TableNextColumn();
+        ImGui::TextWrapped("对照帧率 (FPS)");
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        CommitNumberInline("##blindFpsTest", s.fpsTest, 30.0, 1000.0, "%.2f");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        CommitNumberInline("##blindFpsRef", s.fpsRef, 30.0, 1000.0, "%.2f");
+        ImGui::EndTable();
+    }
+    // Apply after any input commits on blur so a selected pair wins over the previous draft.
+    if (pairIndex >= 0) {
+        s.fpsTest = pairs[pairIndex].test;
+        s.fpsRef = pairs[pairIndex].ref;
+    }
+    ImGui::TextUnformatted("共用同步模式");
+    EnumButtons(s.fpsSharedSync, kSyncShort, 4.0f);
+    ImGui::TextUnformatted("共用波动模式");
+    EnumButtons(s.fpsFluctuationMode, kFluctuationLabels, 4.5f);
+
+    const bool validFps = std::isfinite(s.fpsTest) && std::isfinite(s.fpsRef);
+    const bool distinctFps = validFps && std::abs(s.fpsTest - s.fpsRef) >= 1.0;
+    if (!validFps) {
+        Notice("请输入有效的测试帧率和对照帧率。", kWarning);
+    } else if (!distinctFps) {
+        Notice("测试帧率与对照帧率至少需相差 1 FPS。", kWarning);
+    }
+    if (validFps && displayHz > 0.0 && std::max(s.fpsTest, s.fpsRef) > displayHz) {
+        char warning[128];
+        std::snprintf(warning, sizeof(warning), "至少一个目标帧率超过显示器刷新率（%.1f Hz），仍可开始。", displayHz);
+        Notice(warning, kWarning);
+    }
+    return distinctFps;
+}
+
 void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets,
-                 const TargetLockState& targetLock, const FlickDemoState& flick, const DisplayProjectionState& projection) {
+                 TargetLockState& targetLock, const ScoreTabState& score, const FlickDemoState& flick,
+                 const DisplayProjectionState& projection) {
+    ImGui::TextUnformatted("对比维度");
+    constexpr const char* comparisons[] = {"同步模式对比", "帧率对比"};
+    EnumButtons(s.comparisonKind, comparisons, 7.5f);
     ImGui::TextUnformatted("试验协议");
     constexpr const char* protocols[] = {"2AFC · 双选偏好", "ABX · 匹配辨别"};
     EnumButtons(s.protocol, protocols, 8.0f);
@@ -926,7 +982,7 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
     if (rounds.Button("24", s.totalRounds == 24)) s.totalRounds = 24;
     if (rounds.Button("30", s.totalRounds == 30)) s.totalRounds = 30;
     ImGui::TextUnformatted("盲测镜头");
-    constexpr const char* viewModes[] = {"乐谱横扫", "锁移动靶", "一次定位"};
+    constexpr const char* viewModes[] = {"乐谱横扫", "锁移动靶", "一次定位", "追头跟枪"};
     EnumButtons(s.cameraMode, viewModes, 5.2f);
     if (s.cameraMode == core::BlindCameraMode::TargetLock) {
         ImGui::TextWrapped("继承：%s · 速度 %.2f×", core::GetMovingTargetDesc(targetLock.target).label,
@@ -934,39 +990,51 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
     } else if (s.cameraMode == core::BlindCameraMode::SingleFlick) {
         ImGui::TextWrapped("继承：%s · %.2f s · 加/减 %.2f:%.2f", core::GetStaticTargetDesc(flick.target).label,
                            flick.durationSec, flick.accelWeight, flick.decelWeight);
+    } else if (s.cameraMode == core::BlindCameraMode::HeadTrack) {
+        constexpr const char* targets[] = {"近距 5m", "中距 15m"};
+        EnumButtons(targetLock.target, targets, 5.2f);
+        DoubleSlider("##blindTargetSpeed", "移动速度", targetLock.speedScale, 0.25, 4.0, "%.2f×");
+        ImGui::TextWrapped("CS2 灵敏度 %.3f · DPI %d · %.2f cm/360", score.sensitivity, score.dpi,
+                           core::ComputeCs2CmPer360(score.dpi, score.sensitivity));
     }
     ImGui::TextWrapped("画面：CS2 FOV %.1f° · %s · %s", projection.cs2FovDeg,
                        core::GetAspectRatioDesc(projection.aspect).shortLabel,
                        core::GetTargetFactionDesc(projection.targetFaction).shortLabel);
-    ImGui::TextUnformatted("实验预设");
-    {
+    bool canStart = true;
+    if (s.comparisonKind == core::BlindComparisonKind::FrameRate) {
+        ImGui::TextUnformatted("帧率组合");
+        canStart = BlindFrameRateConfig(s, presets[0].displayHz);
+    } else {
+        ImGui::TextUnformatted("实验预设");
         const char* const names[] = {"Exp-1", "Exp-2", "Exp-3", "Exp-4", "Exp-5"};
         ButtonRow row(4.5f, IM_ARRAYSIZE(names));
         for (int i = 0; i < IM_ARRAYSIZE(names); ++i) {
             if (row.Button(names[i], s.preset == i)) s.preset = i;
         }
-    }
-    const bool hasSource = !s.importedSourceName.empty();
-    ImGui::BeginDisabled(!hasSource);
-    ImGui::Checkbox("使用当前波形", &s.useImportedWaveform);
-    ImGui::EndDisabled();
-    if (!hasSource) Notice("当前没有实测波形；将使用实验预设。");
+        const bool hasSource = !s.importedSourceName.empty();
+        ImGui::BeginDisabled(!hasSource);
+        ImGui::Checkbox("使用当前波形", &s.useImportedWaveform);
+        ImGui::EndDisabled();
+        if (!hasSource) Notice("当前没有实测波形；将使用实验预设。");
 
-    const auto& preset = presets[static_cast<size_t>(s.preset)];
-    const char* load = preset.gpuBound ? "GPU 满载" : "CPU 步调";
-    if (hasSource && s.useImportedWaveform) {
-        ImGui::TextWrapped("来源：%s · %s（%.1f FPS）· %s", s.importedSourceName.c_str(),
-                          s.importedRawReplay ? "原样 1:1" : "保序映射", s.importedAvgFps, load);
-    } else {
-        ImGui::TextWrapped("目标 %.1f FPS · %s · %s", preset.targetAvgFps,
-                          kStabilityLabels[static_cast<int>(preset.stability)], load);
+        const auto& preset = presets[static_cast<size_t>(s.preset)];
+        const char* load = preset.gpuBound ? "GPU 满载" : "CPU 步调";
+        if (hasSource && s.useImportedWaveform) {
+            ImGui::TextWrapped("来源：%s · %s（%.1f FPS）· %s", s.importedSourceName.c_str(),
+                               s.importedRawReplay ? "原样 1:1" : "保序映射", s.importedAvgFps, load);
+        } else {
+            ImGui::TextWrapped("目标 %.1f FPS · %s · %s", preset.targetAvgFps,
+                               kStabilityLabels[static_cast<int>(preset.stability)], load);
+        }
+        const char* modeA = kSyncLabels[static_cast<int>(preset.modeA)];
+        const char* modeB = kSyncLabels[static_cast<int>(preset.modeB)];
+        if (preset.allowHitch) ImGui::TextWrapped("%s 对照 %s · 卡顿 %.0f ms", modeA, modeB, preset.hitchMs);
+        else ImGui::TextWrapped("%s 对照 %s · 无注入卡顿", modeA, modeB);
     }
-    const char* modeA = kSyncLabels[static_cast<int>(preset.modeA)];
-    const char* modeB = kSyncLabels[static_cast<int>(preset.modeB)];
-    if (preset.allowHitch) ImGui::TextWrapped("%s 对照 %s · 卡顿 %.0f ms", modeA, modeB, preset.hitchMs);
-    else ImGui::TextWrapped("%s 对照 %s · 无注入卡顿", modeA, modeB);
-    Notice("含约 20% 对照轮。播放阶段隐藏控制台，每轮结束后作答。");
+    Notice("每段测量前含 3 秒倒计时（移动靶固定在最左侧），含约 20% 对照轮。");
+    ImGui::BeginDisabled(!canStart);
     actions.startBlind = AccentButton("开始正式盲测");
+    ImGui::EndDisabled();
     Status(s.status);
 }
 
@@ -974,6 +1042,8 @@ void BlindResults(const BlindTabState& s, ConsoleActions& actions) {
     if (s.result) {
         const auto& result = *s.result;
         ImGui::Text("已完成  %d / %d 轮", s.completedRounds, result.totalTrials);
+        ImGui::TextWrapped("测试条件：%s", s.testConditionLabel.c_str());
+        ImGui::TextWrapped("对照条件：%s", s.referenceConditionLabel.c_str());
         const auto& b = result.binomial;
         ImGui::Text("总计 %d 轮 · 正式 %d · 对照 %d", result.totalTrials, result.realTrials, result.catchTrials);
         ImGui::Text("对照轮比例  %.1f%%", result.catchRatio * 100.0);
@@ -989,6 +1059,13 @@ void BlindResults(const BlindTabState& s, ConsoleActions& actions) {
         }
         ImGui::Text("对照轮 B 选择比例  %.1f%%", result.orderBiasBRatio * 100.0);
         if (result.orderBiasWarning) Notice("注意：对照轮出现顺序偏差。", kWarning);
+        if (result.hasTrackingSummary) {
+            Section("追头跟枪（测试 vs 对照）");
+            ImGui::TextWrapped("平均得分：%.1f vs %.1f（差值 %+.1f）", result.meanScoreTest, result.meanScoreRef,
+                               result.meanScoreTest - result.meanScoreRef);
+            ImGui::TextWrapped("平均锁头：%.1f%% vs %.1f%%", result.meanOnHeadPctTest, result.meanOnHeadPctRef);
+            ImGui::TextWrapped("平均 RMS 误差：%.2f° vs %.2f°", result.meanRmsErrDegTest, result.meanRmsErrDegRef);
+        }
         if (s.regression) {
             const auto& fit = *s.regression;
             ImGui::Text("线性回归  斜率 %.4g / 截距 %.4g", fit.slope, fit.intercept);
@@ -1006,12 +1083,15 @@ void BlindResults(const BlindTabState& s, ConsoleActions& actions) {
 
 void BlindTab(ConsoleState& s, ConsoleActions& actions, std::span<const core::ExperimentPreset> presets, float scale) {
     if (BlindInProgress(s.blind.phase)) return;
+    const auto spacing = ImGui::GetStyle().ItemSpacing;
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing.x, spacing.y * 0.75f});
     if (BeginCard("##cardBlindConfig", "盲测配置", scale)) {
-        BlindConfig(s.blind, actions, presets, s.targetLock, s.flick, s.projection);
+        BlindConfig(s.blind, actions, presets, s.targetLock, s.score, s.flick, s.projection);
     }
     EndCard();
     if (BeginCard("##cardBlindResults", "盲测结果与导出", scale)) BlindResults(s.blind, actions);
     EndCard();
+    ImGui::PopStyleVar();
 }
 
 void ConsoleHeader(const ConsoleState& s) {
@@ -1027,10 +1107,12 @@ void ConsoleHeader(const ConsoleState& s) {
     else std::snprintf(fps, sizeof(fps), "%.1f FPS (%s)", s.wave.options.targetAvgFps,
                        kFluctuationLabels[static_cast<int>(s.wave.fluctuationMode)]);
     constexpr const char* cameras[] = {"自由视角", "锁移动靶", "一次定位", "乐谱回放"};
-    ImGui::TextDisabled("%s · %s · %s · FOV %.0f° · %s · %s", fps, kSyncShort[static_cast<int>(s.latency.sync)],
-                        core::GetAspectRatioDesc(s.projection.aspect).shortLabel, s.projection.cs2FovDeg,
-                        s.projection.targetFaction == core::TargetFaction::T ? "T" : "CT",
-                        cameras[static_cast<int>(s.uiCameraMode)]);
+    ImGui::PushStyleColor(ImGuiCol_Text, kSubtle);
+    ImGui::TextWrapped("%s · %s · %s · FOV %.0f° · %s · %s", fps, kSyncShort[static_cast<int>(s.latency.sync)],
+                       core::GetAspectRatioDesc(s.projection.aspect).shortLabel, s.projection.cs2FovDeg,
+                       s.projection.targetFaction == core::TargetFaction::T ? "T" : "CT",
+                       cameras[static_cast<int>(s.uiCameraMode)]);
+    ImGui::PopStyleColor();
     ImGui::Spacing();
 }
 
@@ -1066,6 +1148,14 @@ void VoteModal(BlindTabState& s, ConsoleActions& actions, ImVec2 display, bool n
             if (choices.Button(abx ? "X 与 A 相同" : "A 更流畅", s.choice == 0)) s.choice = 0;
             if (choices.Button(abx ? "X 与 B 相同" : "B 更流畅", s.choice == 1)) s.choice = 1;
         }
+        if (s.hud.lastTrialHasTracking) {
+            if (abx && s.hud.lastHasX) {
+                ImGui::TextWrapped("追头得分：A %.0f · B %.0f · X %.0f", s.hud.lastScoreA, s.hud.lastScoreB,
+                                   s.hud.lastScoreX);
+            } else {
+                ImGui::TextWrapped("追头得分：A %.0f · B %.0f", s.hud.lastScoreA, s.hud.lastScoreB);
+            }
+        }
         Section("可选流畅度评分");
         Notice("1 最低，7 最高；0 表示未作答，不影响提交选择。");
         Rating("##ratingA", "A 段评分", s.ratingA);
@@ -1082,6 +1172,52 @@ void VoteModal(BlindTabState& s, ConsoleActions& actions, ImVec2 display, bool n
     ImGui::End();
 }
 
+void BlindHudOverlay(const BlindTabState& s, ImVec2 display, float scale) {
+    const auto& hud = s.hud;
+    if (!hud.isCountdown && !hud.isHeadTrack) return;
+    constexpr const char* segments[] = {"A", "B", "X"};
+    const char* segment = hud.segmentIndex >= 0 && hud.segmentIndex < IM_ARRAYSIZE(segments)
+        ? segments[hud.segmentIndex] : "?";
+    constexpr auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+        ImGuiWindowFlags_AlwaysAutoResize;
+    const ImVec2 padding{12.0f * scale, 6.0f * scale};
+    const float maxTextWidth = std::max(1.0f, display.x - 2.0f * (padding.x + 6.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);
+    ImGui::SetNextWindowPos({display.x * 0.5f, display.y * (hud.isCountdown ? 0.16f : 0.05f)},
+                            ImGuiCond_Always, {0.5f, 0.0f});
+    ImGui::SetNextWindowBgAlpha(0.90f);
+    if (ImGui::Begin(hud.isCountdown ? "##blindCountdownHud" : "##blindTrackingHud", nullptr, flags)) {
+        const float left = ImGui::GetCursorPosX();
+        ImGui::PushTextWrapPos(left + maxTextWidth);
+        if (hud.isCountdown) {
+            char round[96];
+            std::snprintf(round, sizeof(round), "第 %d / %d 轮 · 准备片段 %s", s.completedRounds + 1,
+                          s.totalRounds, segment);
+            constexpr const char* tip = "移动靶已固定在最左侧";
+            const float width = std::min(maxTextWidth, std::max(ImGui::CalcTextSize(round).x, ImGui::CalcTextSize(tip).x));
+            const auto centered = [&](const char* text, const ImVec4& color) {
+                ImGui::SetCursorPosX(left + std::max(0.0f, (width - ImGui::CalcTextSize(text).x) * 0.5f));
+                ImGui::TextColored(color, "%s", text);
+            };
+            centered(round, kSubtle);
+            char digit[16];
+            std::snprintf(digit, sizeof(digit), "%d", std::max(1, static_cast<int>(std::ceil(hud.remainingSec))));
+            ImGui::SetWindowFontScale(2.4f);
+            centered(digit, kAccent);
+            ImGui::SetWindowFontScale(1.0f);
+            centered(tip, kSubtle);
+        } else {
+            constexpr ImVec4 gold{1.0f, 0.84f, 0.12f, 1.0f};
+            ImGui::TextColored(hud.onHead ? gold : kAccent, "片段 %s · 得分 %.0f · 锁头 %.0f%% · 剩余 %.1f s",
+                               segment, hud.trackScore, hud.trackOnHeadPct, hud.remainingSec);
+        }
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+}
+
 bool ButtonRelease(UINT message) {
     return message == WM_LBUTTONUP || message == WM_RBUTTONUP ||
            message == WM_MBUTTONUP || message == WM_XBUTTONUP;
@@ -1090,7 +1226,7 @@ bool ButtonRelease(UINT message) {
 } // namespace
 
 struct DebugConsoleUI::Impl {
-    enum class Input { Hidden, Normal, Vote };
+    enum class Input { Hidden, Normal, Vote, Hud };
 
     ImGuiContext* imgui = nullptr;
     render::Dx12Context* dx = nullptr;
@@ -1212,14 +1348,14 @@ bool DebugConsoleUI::Initialize(render::Dx12Context& ctx, HWND hwnd, std::string
 
 LRESULT DebugConsoleUI::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (!impl_) return 0;
-    const bool hidden = impl_->input == Impl::Input::Hidden;
-    // Do not feed queued character, key, move, or wheel events while no frame will consume them.
-    // Still release backend-owned mouse capture and maintain Win32 focus / tracking bookkeeping.
-    if (hidden && !ButtonRelease(message) && message != WM_MOUSELEAVE && message != WM_NCMOUSELEAVE &&
+    const bool passive = impl_->input == Impl::Input::Hidden || impl_->input == Impl::Input::Hud;
+    // Hidden and HUD-only frames don't consume input events. Still release backend-owned mouse
+    // capture and maintain Win32 focus / tracking bookkeeping.
+    if (passive && !ButtonRelease(message) && message != WM_MOUSELEAVE && message != WM_NCMOUSELEAVE &&
         message != WM_KILLFOCUS && message != WM_SETFOCUS && message != WM_INPUTLANGCHANGE) return 0;
     CurrentContext current(impl_->imgui);
     const auto handled = ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam);
-    if (hidden) ImGui::GetIO().ClearEventsQueue();
+    if (passive) ImGui::GetIO().ClearEventsQueue();
     if (message == WM_KEYDOWN && wParam == VK_ESCAPE) {
         if (impl_->input == Impl::Input::Vote ||
             (impl_->input == Impl::Input::Normal &&
@@ -1228,14 +1364,21 @@ LRESULT DebugConsoleUI::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
             return 1;
         }
     }
-    return hidden ? 0 : handled;
+    return passive ? 0 : handled;
 }
 
 ConsoleActions DebugConsoleUI::Build(ConsoleState& state, bool voteOnly) {
+    return Build(state, voteOnly ? ConsoleUiMode::VoteOnly : ConsoleUiMode::Normal);
+}
+
+ConsoleActions DebugConsoleUI::Build(ConsoleState& state, ConsoleUiMode mode) {
     ConsoleActions actions;
     if (!impl_) return actions;
+    const bool voteOnly = mode == ConsoleUiMode::VoteOnly;
+    const bool hudOnly = mode == ConsoleUiMode::BlindHudOnly;
     if ((voteOnly && state.blind.phase != core::BlindPhase::AwaitResponse) ||
-        (!voteOnly && BlindInProgress(state.blind.phase))) {
+        (hudOnly && !state.blind.hud.active) ||
+        (!voteOnly && !hudOnly && BlindInProgress(state.blind.phase))) {
         SkipFrame();
         return actions;
     }
@@ -1243,20 +1386,24 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, bool voteOnly) {
     ui.drawReady = ui.wantsMouse = ui.wantsKeyboard = false;
     CurrentContext current(ui.imgui);
     auto& io = ImGui::GetIO();
-    const auto mode = voteOnly ? Impl::Input::Vote : Impl::Input::Normal;
-    const bool changedMode = mode != ui.input;
+    const auto input = hudOnly ? Impl::Input::Hud : (voteOnly ? Impl::Input::Vote : Impl::Input::Normal);
+    const bool changedMode = input != ui.input;
     if (changedMode) {
         io.ClearEventsQueue();
         io.ClearInputKeys();
         io.ClearInputMouse();
-        io.SetAppAcceptingEvents(true);
+        io.SetAppAcceptingEvents(!hudOnly);
         // Outside a vote, keep application shortcuts available when no control owns input.
         if (voteOnly) io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         else io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
-        ui.input = mode;
+        ui.input = input;
     }
     ImGui_ImplDX12_NewFrame();
+    // The passive HUD must not override the application's hidden cursor.
+    const auto configFlags = io.ConfigFlags;
+    if (hudOnly) io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplWin32_NewFrame();
+    io.ConfigFlags = configFlags;
     const ImVec2 display = io.DisplaySize;
     if (display.x <= 24.0f || display.y <= 24.0f) {
         SkipFrame();
@@ -1272,7 +1419,10 @@ ConsoleActions DebugConsoleUI::Build(ConsoleState& state, bool voteOnly) {
     ImGui::NewFrame();
     if (changedMode) ImGui::SetWindowFocus(nullptr);
 
-    if (voteOnly) {
+    if (hudOnly) {
+        ui.ballotRound = -1;
+        BlindHudOverlay(state.blind, display, scale);
+    } else if (voteOnly) {
         const int round = state.blind.completedRounds;
         VoteModal(state.blind, actions, display, changedMode || round != ui.ballotRound);
         ui.ballotRound = round;

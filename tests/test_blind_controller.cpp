@@ -1,14 +1,15 @@
 #include "TestHarness.hpp"
 #include "vrr/core/BlindTestController.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <map>
-#include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace vrr::core;
@@ -110,7 +111,7 @@ VRR_TEST(blind_controller, catch_trial_ratio_and_shuffle) {
                 static_cast<double>(catchCount) / static_cast<double>(trials.size()), vrrA);
     VRR_CHECK(trials.size() == 30);
     VRR_CHECK(catchCount == 6);
-    VRR_CHECK_NEAR(static_cast<double>(catchCount) / trials.size(), 0.20, 1e-9);
+    VRR_CHECK_NEAR(static_cast<double>(catchCount) / static_cast<double>(trials.size()), 0.20, 1e-9);
     VRR_CHECK(vrrA > 4 && vrrA < 20); // randomized order, not all same
 
     // 20 real -> 5 catch, 25 total.
@@ -124,6 +125,27 @@ VRR_TEST(blind_controller, catch_trial_ratio_and_shuffle) {
     VRR_CHECK(c2 == 5);
 }
 
+namespace {
+
+void CheckSegmentPhases(BlindTestController& ctrl, BlindPhase mask, BlindPhase countdown, BlindPhase play,
+                        double stimulusSec) {
+    VRR_CHECK(ctrl.GetPhase() == mask);
+    VRR_CHECK(!BlindTestController::IsCountdownPhase(ctrl.GetPhase()));
+    VRR_CHECK_NEAR(ctrl.GetPhaseRemainingSec(), 2.5, 1e-12);
+    ctrl.AdvancePhase(2.5, stimulusSec);
+    VRR_CHECK(ctrl.GetPhase() == countdown);
+    VRR_CHECK(BlindTestController::IsCountdownPhase(ctrl.GetPhase()));
+    VRR_CHECK_NEAR(ctrl.GetPhaseRemainingSec(), 3.0, 1e-12);
+    VRR_CHECK(!ctrl.SubmitResponse(0));
+    ctrl.AdvancePhase(3.0, stimulusSec);
+    VRR_CHECK(ctrl.GetPhase() == play);
+    VRR_CHECK(!BlindTestController::IsCountdownPhase(ctrl.GetPhase()));
+    VRR_CHECK_NEAR(ctrl.GetPhaseRemainingSec(), stimulusSec, 1e-12);
+    ctrl.AdvancePhase(stimulusSec, stimulusSec);
+}
+
+} // namespace
+
 VRR_TEST(blind_controller, twoafc_state_machine_mask_enforced) {
     BlindTestController ctrl;
     ctrl.ConfigureSession(BlindProtocol::TwoAFC, 3, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOff_Tearing,
@@ -135,36 +157,9 @@ VRR_TEST(blind_controller, twoafc_state_machine_mask_enforced) {
     int trialCount = 0;
     while (ctrl.StartNextTrial()) {
         ++trialCount;
-        // Must start in MaskA with full 2.5 s remaining.
-        VRR_CHECK(ctrl.GetPhase() == BlindPhase::MaskA);
-        VRR_CHECK_NEAR(ctrl.GetPhaseRemainingSec(), 2.5, 1e-12);
-
-        // Track every phase transition; verify every Play phase is immediately preceded by a full 2.5 s mask.
-        struct Step {
-            BlindPhase phase;
-            double duration;
-        };
-        std::vector<Step> seq;
-        bool inResponse = false;
-        for (int guard = 0; guard < 1000 && !inResponse; ++guard) {
-            const BlindPhase ph = ctrl.GetPhase();
-            const double rem = ctrl.GetPhaseRemainingSec();
-            seq.push_back({ph, rem});
-            if (ph == BlindPhase::AwaitResponse) {
-                inResponse = true;
-                break;
-            }
-            // Advance exactly to the end of the current phase.
-            ctrl.AdvancePhase(rem, stimulusSec);
-        }
-        VRR_CHECK(inResponse);
-        // Verify sequence structure: MaskA, PlayA, MaskB, PlayB, AwaitResponse.
-        VRR_CHECK(seq.size() == 5);
-        VRR_CHECK(seq[0].phase == BlindPhase::MaskA && std::abs(seq[0].duration - 2.5) < 1e-12);
-        VRR_CHECK(seq[1].phase == BlindPhase::PlayA && std::abs(seq[1].duration - stimulusSec) < 1e-12);
-        VRR_CHECK(seq[2].phase == BlindPhase::MaskB && std::abs(seq[2].duration - 2.5) < 1e-12);
-        VRR_CHECK(seq[3].phase == BlindPhase::PlayB && std::abs(seq[3].duration - stimulusSec) < 1e-12);
-        VRR_CHECK(seq[4].phase == BlindPhase::AwaitResponse);
+        CheckSegmentPhases(ctrl, BlindPhase::MaskA, BlindPhase::CountdownA, BlindPhase::PlayA, stimulusSec);
+        CheckSegmentPhases(ctrl, BlindPhase::MaskB, BlindPhase::CountdownB, BlindPhase::PlayB, stimulusSec);
+        VRR_CHECK(ctrl.GetPhase() == BlindPhase::AwaitResponse);
 
         VRR_CHECK(ctrl.SubmitResponse(1, 5, 4));
         // Response only accepted in AwaitResponse.
@@ -195,45 +190,10 @@ VRR_TEST(blind_controller, abx_state_machine_with_maskx) {
     int trialCount = 0;
     while (ctrl.StartNextTrial()) {
         ++trialCount;
-        VRR_CHECK(ctrl.GetPhase() == BlindPhase::MaskA);
-        struct Step {
-            BlindPhase phase;
-            double duration;
-            bool fullMask;
-        };
-        std::vector<Step> seq;
-        bool inResponse = false;
-        for (int guard = 0; guard < 1000 && !inResponse; ++guard) {
-            const BlindPhase ph = ctrl.GetPhase();
-            const double rem = ctrl.GetPhaseRemainingSec();
-            seq.push_back({ph, rem, ph == BlindPhase::MaskA || ph == BlindPhase::MaskB || ph == BlindPhase::MaskX
-                                            ? std::abs(rem - 2.5) < 1e-12
-                                            : false});
-            if (ph == BlindPhase::AwaitResponse) {
-                inResponse = true;
-                break;
-            }
-            ctrl.AdvancePhase(rem, stimulusSec);
-        }
-        VRR_CHECK(inResponse);
-        VRR_CHECK(seq.size() == 7);
-        VRR_CHECK(seq[0].phase == BlindPhase::MaskA && seq[0].fullMask);
-        VRR_CHECK(seq[1].phase == BlindPhase::PlayA);
-        VRR_CHECK(seq[2].phase == BlindPhase::MaskB && seq[2].fullMask);
-        VRR_CHECK(seq[3].phase == BlindPhase::PlayB);
-        VRR_CHECK(seq[4].phase == BlindPhase::MaskX && seq[4].fullMask);
-        VRR_CHECK(seq[5].phase == BlindPhase::PlayX);
-        VRR_CHECK(seq[6].phase == BlindPhase::AwaitResponse);
-        // Every Play phase immediately preceded by a full 2.5 s mask.
-        for (size_t i = 1; i < seq.size(); ++i) {
-            if (seq[i].phase == BlindPhase::PlayA || seq[i].phase == BlindPhase::PlayB ||
-                seq[i].phase == BlindPhase::PlayX) {
-                const auto prev = seq[i - 1];
-                const bool isMask = prev.phase == BlindPhase::MaskA || prev.phase == BlindPhase::MaskB ||
-                                    prev.phase == BlindPhase::MaskX;
-                VRR_CHECK(isMask && prev.fullMask);
-            }
-        }
+        CheckSegmentPhases(ctrl, BlindPhase::MaskA, BlindPhase::CountdownA, BlindPhase::PlayA, stimulusSec);
+        CheckSegmentPhases(ctrl, BlindPhase::MaskB, BlindPhase::CountdownB, BlindPhase::PlayB, stimulusSec);
+        CheckSegmentPhases(ctrl, BlindPhase::MaskX, BlindPhase::CountdownX, BlindPhase::PlayX, stimulusSec);
+        VRR_CHECK(ctrl.GetPhase() == BlindPhase::AwaitResponse);
         VRR_CHECK(ctrl.SubmitResponse(0, 3, 3));
     }
     VRR_CHECK(trialCount == 5);
@@ -249,15 +209,15 @@ VRR_TEST(blind_controller, large_dt_advance_and_response_validation) {
     ctrl.ConfigureSession(BlindProtocol::TwoAFC, 2, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
                           StabilityPreset::TightJitter, 5u);
     VRR_CHECK(ctrl.StartNextTrial());
-    // Jump across MaskA(2.5) + PlayA(1.0) in one call -> should land in MaskB.
-    ctrl.AdvancePhase(3.5, 1.0);
+    // Skip MaskA + CountdownA + PlayA in one step and land in MaskB.
+    ctrl.AdvancePhase(6.5, 1.0);
     VRR_CHECK(ctrl.GetPhase() == BlindPhase::MaskB);
     // Invalid response indices rejected.
     VRR_CHECK(!ctrl.SubmitResponse(0));
     VRR_CHECK(!ctrl.SubmitResponse(2));
     VRR_CHECK(!ctrl.SubmitResponse(-1));
     // Finish trial.
-    ctrl.AdvancePhase(2.5, 1.0);
+    ctrl.AdvancePhase(5.5, 1.0);
     VRR_CHECK(ctrl.GetPhase() == BlindPhase::PlayB);
     ctrl.AdvancePhase(1.0, 1.0);
     VRR_CHECK(ctrl.GetPhase() == BlindPhase::AwaitResponse);
@@ -428,7 +388,21 @@ VRR_TEST(blind_controller, single_flick_export_round_trips_metadata) {
         for (size_t i = 0; i < rows[0].size(); ++i) columns.emplace(rows[0][i], rows[1][i]);
         const auto parsed = nlohmann::json::parse(FormatBlindSessionJson(exportTrials, summary, meta));
         const auto& json = parsed.at("meta");
-        VRR_CHECK(rows[0].back() == "target_faction");
+        const std::vector<std::string> expectedTail = {
+            "target_faction", "comparison_kind", "test_fps", "ref_fps", "fps_a", "fps_b", "fps_x",
+            "shared_sync_mode", "fluctuation_mode", "track_score_a", "track_score_b", "track_score_x",
+            "track_on_head_pct_a", "track_on_head_pct_b", "track_on_head_pct_x", "track_rms_err_deg_a",
+            "track_rms_err_deg_b", "track_rms_err_deg_x", "mean_score_test", "mean_score_ref", "mean_on_head_pct_test",
+            "mean_on_head_pct_ref", "mean_rms_err_deg_test", "mean_rms_err_deg_ref"
+        };
+        VRR_CHECK(rows[0].size() == 39 + expectedTail.size());
+        VRR_CHECK(rows[0].size() >= expectedTail.size() &&
+                  std::equal(expectedTail.rbegin(), expectedTail.rend(), rows[0].rbegin()));
+        VRR_CHECK(columns["comparison_kind"] == "sync_mode" && json.at("comparison_kind") == "sync_mode");
+        if (exportTrials.empty()) {
+            VRR_CHECK(columns.at("fps_a").empty());
+            VRR_CHECK(columns.at("track_rms_err_deg_x").empty());
+        }
         VRR_CHECK(columns["target_faction"] == meta.targetFaction && json.at("target_faction") == meta.targetFaction);
         VRR_CHECK(columns["camera_mode"] == "single_flick" && json.at("camera_mode") == "single_flick");
         VRR_CHECK(columns["flick_target"] == meta.flickTargetLabel && json.at("flick_target") == meta.flickTargetLabel);
@@ -463,6 +437,202 @@ VRR_TEST(blind_controller, single_flick_export_round_trips_metadata) {
     meta.flickDecelWeight = -std::numeric_limits<double>::infinity();
     meta.cs2FovDeg = std::numeric_limits<double>::quiet_NaN();
     checkExport(false, trials);
+}
+
+namespace {
+
+std::map<std::string, std::string> CsvColumns(const std::vector<std::vector<std::string>>& rows, size_t row) {
+    VRR_CHECK(row < rows.size() && rows[0].size() == rows[row].size());
+    std::map<std::string, std::string> columns;
+    if (row < rows.size() && rows[0].size() == rows[row].size()) {
+        for (size_t i = 0; i < rows[0].size(); ++i) columns.emplace(rows[0][i], rows[row][i]);
+    }
+    return columns;
+}
+
+void CheckExportNumber(const std::map<std::string, std::string>& columns, const nlohmann::json& object,
+                       const char* key, double value) {
+    const auto& cell = columns.at(key);
+    const auto& jsonVal = object.at(key);
+    if (std::isfinite(value)) {
+        size_t used = 0;
+        VRR_CHECK_NEAR(std::stod(cell, &used), value, 1e-12);
+        VRR_CHECK(used == cell.size());
+        VRR_CHECK_NEAR(jsonVal.get<double>(), value, 1e-12);
+    } else {
+        VRR_CHECK(cell.empty() && jsonVal.is_null());
+    }
+}
+
+} // namespace
+
+VRR_TEST(blind_controller, frame_rate_comparison_2afc_and_abx) {
+    for (const BlindProtocol protocol : {BlindProtocol::TwoAFC, BlindProtocol::ABX}) {
+        BlindTestController ctrl;
+        constexpr auto sharedSync = SyncMode::Fixed_VSyncOff_Tearing;
+        ctrl.ConfigureFrameRateSession(protocol, 24, sharedSync, 1500.0, 20.0, StabilityPreset::TightJitter, 42u);
+        VRR_CHECK(ctrl.GetComparisonKind() == BlindComparisonKind::FrameRate);
+        VRR_CHECK(ctrl.GetTestFps() == 1000.0 && ctrl.GetReferenceFps() == 30.0);
+        int catchCount = 0;
+        int xMatchesBCount = 0;
+        while (ctrl.StartNextTrial()) {
+            const TrialSpec& t = *ctrl.GetCurrentTrial();
+            VRR_CHECK(t.modeA == sharedSync && t.modeB == sharedSync && t.modeX == sharedSync);
+            if (t.isCatchTrial) {
+                ++catchCount;
+                VRR_CHECK(t.vrrIsA && t.xMatchesA);
+                VRR_CHECK(t.fpsA == 1000.0 && t.fpsB == 1000.0 && t.fpsX == 1000.0);
+            } else {
+                VRR_CHECK(t.fpsA == (t.vrrIsA ? 1000.0 : 30.0));
+                VRR_CHECK(t.fpsB == (t.vrrIsA ? 30.0 : 1000.0));
+                VRR_CHECK(t.fpsX == (t.xMatchesA ? t.fpsA : t.fpsB));
+                if (!t.xMatchesA) ++xMatchesBCount;
+            }
+            ctrl.AdvancePhase(30.0, 0.5);
+            const bool correctSideIsA = protocol == BlindProtocol::ABX ? t.xMatchesA : t.vrrIsA;
+            VRR_CHECK(ctrl.SubmitResponse(!t.isCatchTrial && correctSideIsA ? 0 : 1));
+            VRR_CHECK(t.choseVrrOrCorrect);
+        }
+        VRR_CHECK(catchCount == 6);
+        VRR_CHECK(xMatchesBCount > 0);
+        const auto summary = ctrl.Analyze();
+        VRR_CHECK(summary.binomial.successes == 24 && summary.binomial.trials == 24);
+
+        BlindSessionExportMeta meta;
+        meta.protocol = protocol;
+        meta.comparisonKind = ctrl.GetComparisonKind();
+        meta.testFps = ctrl.GetTestFps();
+        meta.referenceFps = ctrl.GetReferenceFps();
+        meta.testConditionLabel = "1000 FPS";
+        meta.referenceConditionLabel = "30 FPS";
+        meta.sharedSyncMode = "tearing";
+        meta.fluctuationMode = "tight_jitter";
+        const auto& trials = ctrl.GetTrials();
+        const auto rows = ReadCsv(FormatBlindSessionCsv(trials, summary, meta));
+        const auto json = nlohmann::json::parse(FormatBlindSessionJson(trials, summary, meta));
+        VRR_CHECK(rows.size() == trials.size() + 1);
+        VRR_CHECK(json.at("trials").size() == trials.size());
+        for (size_t i = 0; i < trials.size(); ++i) {
+            const auto columns = CsvColumns(rows, i + 1);
+            const auto& jm = json.at("meta");
+            const auto& jt = json.at("trials").at(i);
+            VRR_CHECK(columns.at("comparison_kind") == "frame_rate" && jm.at("comparison_kind") == "frame_rate");
+            VRR_CHECK(columns.at("shared_sync_mode") == meta.sharedSyncMode && jm.at("shared_sync_mode") == meta.sharedSyncMode);
+            VRR_CHECK(columns.at("fluctuation_mode") == meta.fluctuationMode && jm.at("fluctuation_mode") == meta.fluctuationMode);
+            VRR_CHECK(jm.at("test_condition_label") == meta.testConditionLabel);
+            VRR_CHECK(jm.at("reference_condition_label") == meta.referenceConditionLabel);
+            VRR_CHECK(jt.at("x_matches_a") == trials[i].xMatchesA);
+            CheckExportNumber(columns, jm, "test_fps", meta.testFps);
+            CheckExportNumber(columns, jm, "ref_fps", meta.referenceFps);
+            CheckExportNumber(columns, jt, "fps_a", trials[i].fpsA);
+            CheckExportNumber(columns, jt, "fps_b", trials[i].fpsB);
+            CheckExportNumber(columns, jt, "fps_x", trials[i].fpsX);
+        }
+        ctrl.ConfigureSession(protocol, 1, SyncMode::VRR_VSyncOn, sharedSync, StabilityPreset::TightJitter);
+        VRR_CHECK(ctrl.GetComparisonKind() == BlindComparisonKind::SyncMode);
+        VRR_CHECK(ctrl.GetTestFps() == 0.0 && ctrl.GetReferenceFps() == 0.0);
+    }
+}
+
+VRR_TEST(blind_controller, head_tracking_metrics_analysis_and_export) {
+    const double notANumber = std::numeric_limits<double>::quiet_NaN();
+    const double infinity = std::numeric_limits<double>::infinity();
+    BlindTestController ctrl;
+    ctrl.ConfigureSession(BlindProtocol::ABX, 24, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
+                          StabilityPreset::TightJitter, 99u);
+    VRR_CHECK(!ctrl.RecordSegmentTracking(BlindPhase::PlayA, 100.0, 80.0, 1.0));
+    VRR_CHECK(!ctrl.Analyze().hasTrackingSummary);
+    int tracked = 0;
+    bool omittedB = false;
+    bool trackedTestAsA = false;
+    bool trackedTestAsB = false;
+    const auto record = [&](BlindPhase phase, bool isTest) {
+        return ctrl.RecordSegmentTracking(phase, isTest ? 100.0 : 50.0, isTest ? 80.0 : 40.0, isTest ? 1.0 : 3.0);
+    };
+    while (ctrl.StartNextTrial()) {
+        const auto& t = *ctrl.GetCurrentTrial();
+        // Segment results are submitted after leaving the play phase.
+        ctrl.AdvancePhase(6.5, 1.0);
+        VRR_CHECK(ctrl.GetPhase() == BlindPhase::MaskB);
+        VRR_CHECK(!ctrl.RecordSegmentTracking(BlindPhase::CountdownA, 100.0, 80.0, 1.0));
+        VRR_CHECK(!ctrl.RecordSegmentTracking(BlindPhase::PlayA, notANumber, 80.0, 1.0));
+        VRR_CHECK(!ctrl.RecordSegmentTracking(BlindPhase::PlayA, 100.0, infinity, 1.0));
+        VRR_CHECK(!ctrl.RecordSegmentTracking(BlindPhase::PlayA, 100.0, 80.0, -infinity));
+        VRR_CHECK(!t.hasTrackingA);
+        VRR_CHECK(record(BlindPhase::PlayA, t.vrrIsA));
+        ctrl.AdvancePhase(6.5, 1.0);
+        const bool skipB = !t.isCatchTrial && !omittedB;
+        if (skipB) {
+            omittedB = true;
+        } else if (t.isCatchTrial) {
+            VRR_CHECK(ctrl.RecordSegmentTracking(BlindPhase::PlayB, 1000.0, 0.0, 10.0));
+        } else {
+            VRR_CHECK(record(BlindPhase::PlayB, !t.vrrIsA));
+        }
+        ctrl.AdvancePhase(6.5, 1.0);
+        VRR_CHECK(ctrl.RecordSegmentTracking(BlindPhase::PlayX, 500.0, 90.0, 2.0));
+        VRR_CHECK(t.hasTrackingA && t.hasTrackingB == !skipB && t.hasTrackingX);
+        VRR_CHECK(ctrl.Analyze().trackingRealTrials == tracked); // Not yet answered.
+        VRR_CHECK(ctrl.SubmitResponse(t.xMatchesA ? 0 : 1));
+        if (!skipB && !t.isCatchTrial) {
+            ++tracked;
+            trackedTestAsA |= t.vrrIsA;
+            trackedTestAsB |= !t.vrrIsA;
+        }
+    }
+    VRR_CHECK(omittedB && trackedTestAsA && trackedTestAsB);
+    auto summary = ctrl.Analyze();
+    VRR_CHECK(summary.hasTrackingSummary && summary.trackingRealTrials == 23);
+    VRR_CHECK_NEAR(summary.meanScoreTest, 100.0, 1e-12);
+    VRR_CHECK_NEAR(summary.meanScoreRef, 50.0, 1e-12);
+    VRR_CHECK_NEAR(summary.meanOnHeadPctTest, 80.0, 1e-12);
+    VRR_CHECK_NEAR(summary.meanOnHeadPctRef, 40.0, 1e-12);
+    VRR_CHECK_NEAR(summary.meanRmsErrDegTest, 1.0, 1e-12);
+    VRR_CHECK_NEAR(summary.meanRmsErrDegRef, 3.0, 1e-12);
+
+    auto trials = ctrl.GetTrials();
+    BlindSessionExportMeta meta;
+    meta.protocol = BlindProtocol::ABX;
+    meta.cameraMode = BlindCameraMode::HeadTrack;
+    const auto checkExport = [&] {
+        const auto rows = ReadCsv(FormatBlindSessionCsv(trials, summary, meta));
+        const auto json = nlohmann::json::parse(FormatBlindSessionJson(trials, summary, meta));
+        const auto& js = json.at("summary");
+        const auto& jt = json.at("trials").at(0);
+        const auto columns = CsvColumns(rows, 1);
+        const auto& t = trials.front();
+        VRR_CHECK(columns.at("camera_mode") == "head_track" && json.at("meta").at("camera_mode") == "head_track");
+        VRR_CHECK(js.at("has_tracking_summary") == true && js.at("tracking_real_trials") == 23);
+        VRR_CHECK(jt.at("has_tracking_a") == t.hasTrackingA);
+        VRR_CHECK(jt.at("has_tracking_b") == t.hasTrackingB);
+        VRR_CHECK(jt.at("has_tracking_x") == t.hasTrackingX);
+        CheckExportNumber(columns, js, "mean_score_test", summary.meanScoreTest);
+        CheckExportNumber(columns, js, "mean_score_ref", summary.meanScoreRef);
+        CheckExportNumber(columns, js, "mean_on_head_pct_test", summary.meanOnHeadPctTest);
+        CheckExportNumber(columns, js, "mean_on_head_pct_ref", summary.meanOnHeadPctRef);
+        CheckExportNumber(columns, js, "mean_rms_err_deg_test", summary.meanRmsErrDegTest);
+        CheckExportNumber(columns, js, "mean_rms_err_deg_ref", summary.meanRmsErrDegRef);
+        CheckExportNumber(columns, jt, "track_score_a", t.trackScoreA);
+        CheckExportNumber(columns, jt, "track_score_b", t.trackScoreB);
+        CheckExportNumber(columns, jt, "track_score_x", t.trackScoreX);
+        CheckExportNumber(columns, jt, "track_on_head_pct_a", t.trackOnHeadPctA);
+        CheckExportNumber(columns, jt, "track_on_head_pct_b", t.trackOnHeadPctB);
+        CheckExportNumber(columns, jt, "track_on_head_pct_x", t.trackOnHeadPctX);
+        CheckExportNumber(columns, jt, "track_rms_err_deg_a", t.trackRmsErrDegA);
+        CheckExportNumber(columns, jt, "track_rms_err_deg_b", t.trackRmsErrDegB);
+        CheckExportNumber(columns, jt, "track_rms_err_deg_x", t.trackRmsErrDegX);
+        CheckExportNumber(columns, jt, "fps_x", t.fpsX);
+        CheckExportNumber(columns, json.at("meta"), "test_fps", meta.testFps);
+    };
+    checkExport();
+    trials.front().trackScoreA = notANumber;
+    trials.front().trackOnHeadPctB = infinity;
+    trials.front().trackRmsErrDegX = -infinity;
+    trials.front().fpsX = notANumber;
+    meta.testFps = infinity;
+    summary.meanScoreTest = infinity;
+    summary.meanRmsErrDegRef = notANumber;
+    checkExport();
 }
 
 VRR_TEST(blind_controller, experiment_presets_for_displays) {

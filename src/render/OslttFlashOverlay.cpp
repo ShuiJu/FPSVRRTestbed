@@ -169,9 +169,11 @@ void OslttFlashOverlay::Render(Dx12Context& ctx, DrawMode mode) {
         const float gap = static_cast<float>(config_.crosshairGap);
         const float sz = static_cast<float>(config_.crosshairSize);
         const float dark[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-        const float bright[4] = {0.0f, 1.0f, 96.0f / 255.0f, 1.0f};
+        const float green[4] = {0.0f, 1.0f, 96.0f / 255.0f, 1.0f};
+        const float gold[4] = {1.0f, 0.84f, 0.12f, 1.0f};
+        const auto& bright = crosshairHighlighted_ ? gold : green;
 
-        // Dark 1 px outline then bright green core.
+        // Dark 1 px outline then colored core.
         const float o = 1.0f;
         DrawQuad(ctx, cx - sz - o, cy - th * 0.5f - o, cx - gap + o, cy + th * 0.5f + o, dark);
         DrawQuad(ctx, cx + gap - o, cy - th * 0.5f - o, cx + sz + o, cy + th * 0.5f + o, dark);

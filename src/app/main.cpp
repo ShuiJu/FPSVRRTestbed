@@ -462,6 +462,8 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
     }
     using vrr::ui::ConsoleTab;
     using vrr::ui::UiCameraMode;
+    using vrr::core::BlindCameraMode;
+    using vrr::core::BlindComparisonKind;
     using vrr::core::FluctuationMode;
     struct Shot {
         const char* name;
@@ -490,6 +492,11 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
          {.aspect = vrr::core::AspectRatioPreset::Ratio4_3, .crosshairOnly = true}},
         {"m5_target_t_phoenix.png", LightingPreset::BrightNeutral,
          {.targetFaction = vrr::core::TargetFaction::T, .crosshairOnly = true}},
+        {"m57_blind_fps_headtrack_ui.png", LightingPreset::BrightNeutral,
+         {.tab = ConsoleTab::Blind, .blindComparisonKind = BlindComparisonKind::FrameRate,
+          .blindCameraMode = BlindCameraMode::HeadTrack}},
+        {"m57_blind_countdown_leftmost.png", LightingPreset::BrightNeutral, {.blindCountdownPreview = true}},
+        {"m57_blind_headtrack_hud.png", LightingPreset::BrightNeutral, {.blindHeadTrackPreview = true}},
     };
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {

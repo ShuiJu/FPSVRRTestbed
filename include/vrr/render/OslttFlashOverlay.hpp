@@ -35,6 +35,8 @@ public:
 
     void Configure(const FlashOverlayConfig& cfg) { config_ = cfg; }
     const FlashOverlayConfig& GetConfig() const { return config_; }
+    void SetCrosshairHighlight(bool highlighted) { crosshairHighlighted_ = highlighted; }
+    bool IsCrosshairHighlighted() const { return crosshairHighlighted_; }
 
     // Attempts to trigger a 2-frame pure white flash. Returns true if accepted.
     bool Trigger(double nowMs);
@@ -65,6 +67,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
     Microsoft::WRL::ComPtr<ID3D12Resource> cbuffer_;
     FlashOverlayConfig config_{};
+    bool crosshairHighlighted_ = false;
     int flashFramesRemaining_ = 0;
     double currentNowMs_ = 0.0;
     double flashUntilMs_ = -1e9;

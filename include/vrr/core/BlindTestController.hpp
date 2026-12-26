@@ -9,8 +9,11 @@
 namespace vrr::core {
 
 enum class BlindProtocol { TwoAFC, ABX };
-enum class BlindPhase { Idle, MaskA, PlayA, MaskB, PlayB, MaskX, PlayX, AwaitResponse, Complete };
-enum class BlindCameraMode : int { ScoreSweep = 0, TargetLock = 1, SingleFlick = 2 };
+enum class BlindPhase {
+    Idle, MaskA, CountdownA, PlayA, MaskB, CountdownB, PlayB, MaskX, CountdownX, PlayX, AwaitResponse, Complete
+};
+enum class BlindCameraMode : int { ScoreSweep = 0, TargetLock = 1, SingleFlick = 2, HeadTrack = 3 };
+enum class BlindComparisonKind : int { SyncMode = 0, FrameRate = 1 };
 
 struct TrialSpec {
     int trialIndex = 0;
@@ -25,6 +28,22 @@ struct TrialSpec {
     bool choseVrrOrCorrect = false;
     int ratingA = 0;
     int ratingB = 0;
+    bool xMatchesA = true;
+    double fpsA = 0.0;
+    double fpsB = 0.0;
+    double fpsX = 0.0;
+    bool hasTrackingA = false;
+    bool hasTrackingB = false;
+    bool hasTrackingX = false;
+    double trackScoreA = 0.0;
+    double trackScoreB = 0.0;
+    double trackScoreX = 0.0;
+    double trackOnHeadPctA = 0.0;
+    double trackOnHeadPctB = 0.0;
+    double trackOnHeadPctX = 0.0;
+    double trackRmsErrDegA = 0.0;
+    double trackRmsErrDegB = 0.0;
+    double trackRmsErrDegX = 0.0;
 };
 
 struct BinomialTestResult {
@@ -52,6 +71,14 @@ struct BlindAnalysisSummary {
     double dPrime = 0.0;
     double orderBiasBRatio = 0.5;
     bool orderBiasWarning = false;
+    bool hasTrackingSummary = false;
+    int trackingRealTrials = 0;
+    double meanScoreTest = 0.0;
+    double meanScoreRef = 0.0;
+    double meanOnHeadPctTest = 0.0;
+    double meanOnHeadPctRef = 0.0;
+    double meanRmsErrDegTest = 0.0;
+    double meanRmsErrDegRef = 0.0;
 };
 
 struct BlindSessionExportMeta {
@@ -75,6 +102,13 @@ struct BlindSessionExportMeta {
     double cs2FovDeg = 90.0;
     std::string aspectRatio = "16:9";
     std::string targetFaction = "ct";
+    BlindComparisonKind comparisonKind = BlindComparisonKind::SyncMode;
+    double testFps = 0.0;
+    double referenceFps = 0.0;
+    std::string testConditionLabel;
+    std::string referenceConditionLabel;
+    std::string sharedSyncMode;
+    std::string fluctuationMode;
 };
 
 struct ExperimentPreset {
@@ -106,6 +140,7 @@ std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
 class BlindTestController {
 public:
     static constexpr double kMaskDurationSec = 2.5;
+    static constexpr double kCountdownDurationSec = 3.0;
     static constexpr double kCatchTrialRatio = 0.20;
 
     void ConfigureSession(BlindProtocol protocol,
@@ -115,10 +150,23 @@ public:
                           StabilityPreset preset,
                           uint32_t seed = 42u);
 
+    void ConfigureFrameRateSession(BlindProtocol protocol,
+                                   int realTrialCount,
+                                   SyncMode sharedSyncMode,
+                                   double testFps,
+                                   double referenceFps,
+                                   StabilityPreset preset,
+                                   uint32_t seed = 42u);
+
     bool StartNextTrial();
     void AdvancePhase(double dtSec, double stimulusDurationSec);
     bool SubmitResponse(int chosenIndex, int ratingA = 0, int ratingB = 0);
+    bool RecordSegmentTracking(BlindPhase segmentPhase, double score, double onHeadPct, double rmsErrDeg);
 
+    BlindComparisonKind GetComparisonKind() const { return comparisonKind_; }
+    double GetTestFps() const { return testFps_; }
+    double GetReferenceFps() const { return referenceFps_; }
+    static bool IsCountdownPhase(BlindPhase p);
     BlindPhase GetPhase() const { return phase_; }
     double GetPhaseRemainingSec() const { return phaseRemainingSec_; }
     int GetCurrentTrialIndex() const { return currentTrialIdx_; }
@@ -131,6 +179,9 @@ private:
     bool IsPlayPhase(BlindPhase p) const;
 
     BlindProtocol protocol_ = BlindProtocol::TwoAFC;
+    BlindComparisonKind comparisonKind_ = BlindComparisonKind::SyncMode;
+    double testFps_ = 0.0;
+    double referenceFps_ = 0.0;
     SyncMode testMode_ = SyncMode::VRR_VSyncOn;
     SyncMode referenceMode_ = SyncMode::Fixed_VSyncOff_Tearing;
     StabilityPreset preset_ = StabilityPreset::TightJitter;

@@ -40,6 +40,10 @@ public:
         std::optional<core::MovingTargetId> landedFlickTarget;
         core::TargetFaction targetFaction = core::TargetFaction::CT;
         bool crosshairOnly = false;
+        std::optional<core::BlindComparisonKind> blindComparisonKind;
+        std::optional<core::BlindCameraMode> blindCameraMode;
+        bool blindCountdownPreview = false;
+        bool blindHeadTrackPreview = false;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
@@ -77,6 +81,7 @@ private:
         int64_t lastQpc = 0;
         size_t profileIndex = 0;
         core::LoadModulator blindModulator;
+        core::LoadModulator blindRefModulator;
         double hitchMs = 0.0;
         int hitchFrames = 0;
     };
@@ -86,6 +91,8 @@ private:
     void RefreshProfile();
     bool ImportWaveform(const std::string& path, std::string sourceLabel, bool rawReplay);
     bool ConfigureBlindWaveform(const core::ExperimentPreset& preset);
+    static bool BuildModulatorForFluctuation(double targetFps, core::FluctuationMode mode,
+                                             core::LoadModulator& outModulator);
     bool ApplyFluctuationMode(core::FluctuationMode mode, double targetAvgFps);
     void ClampToDisplayCeiling();
     void ApplyActions(ui::ConsoleActions actions, double timeSec);

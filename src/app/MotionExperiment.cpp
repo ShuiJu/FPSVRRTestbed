@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <locale>
 #include <numbers>
 #include <random>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -18,6 +20,58 @@ using core::PlaybackState;
 
 bool IsMask(BlindPhase phase) {
     return phase == BlindPhase::MaskA || phase == BlindPhase::MaskB || phase == BlindPhase::MaskX;
+}
+
+bool IsPlay(BlindPhase phase) {
+    return phase == BlindPhase::PlayA || phase == BlindPhase::PlayB || phase == BlindPhase::PlayX;
+}
+
+int VisibleSegmentIndex(BlindPhase phase) {
+    switch (phase) {
+    case BlindPhase::CountdownA:
+    case BlindPhase::PlayA: return 0;
+    case BlindPhase::CountdownB:
+    case BlindPhase::PlayB: return 1;
+    case BlindPhase::CountdownX:
+    case BlindPhase::PlayX: return 2;
+    default: return -1;
+    }
+}
+
+const char* SyncConditionLabel(core::SyncMode mode) {
+    switch (mode) {
+    case core::SyncMode::VRR_VSyncOn: return "VRR + VSync";
+    case core::SyncMode::Fixed_VSyncOff_Tearing: return "固定刷新 / 允许撕裂";
+    case core::SyncMode::Fixed_VSyncOn: return "固定刷新 + VSync";
+    case core::SyncMode::Fixed_FastSync_Sim: return "固定刷新 / Fast Sync（模拟）";
+    }
+    return "未知同步模式";
+}
+
+const char* SyncModeToken(core::SyncMode mode) {
+    switch (mode) {
+    case core::SyncMode::VRR_VSyncOn: return "VRR_VSyncOn";
+    case core::SyncMode::Fixed_VSyncOff_Tearing: return "Fixed_VSyncOff_Tearing";
+    case core::SyncMode::Fixed_VSyncOn: return "Fixed_VSyncOn";
+    case core::SyncMode::Fixed_FastSync_Sim: return "Fixed_FastSync_Sim";
+    }
+    return "Unknown";
+}
+
+const char* FluctuationModeToken(core::FluctuationMode mode) {
+    switch (mode) {
+    case core::FluctuationMode::Perfect: return "Perfect";
+    case core::FluctuationMode::Async: return "Async";
+    case core::FluctuationMode::Reflex: return "Reflex";
+    }
+    return "Unknown";
+}
+
+std::string FpsConditionLabel(double fps) {
+    std::ostringstream label;
+    label.imbue(std::locale::classic());
+    label << fps << " FPS";
+    return label.str();
 }
 
 uint64_t TimestampUs(double elapsedSec) {
@@ -239,6 +293,19 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
     state.targetLock.speedScale = targetSpeedScale_;
 
     if (actions.startBlind) {
+        const bool compareFps = blind.comparisonKind == core::BlindComparisonKind::FrameRate;
+        if (compareFps) {
+            if (!std::isfinite(blind.fpsTest) || !std::isfinite(blind.fpsRef)) {
+                blind.status = "请输入有效的测试帧率和对照帧率。";
+                return;
+            }
+            blind.fpsTest = std::clamp(blind.fpsTest, 30.0, 1000.0);
+            blind.fpsRef = std::clamp(blind.fpsRef, 30.0, 1000.0);
+            if (std::abs(blind.fpsTest - blind.fpsRef) < 1.0) {
+                blind.status = "测试帧率与对照帧率需不同，请调整后再开始。";
+                return;
+            }
+        }
         CancelFlick(state);
         if (targetLockEnabled_) SetTargetLockEnabled(state, false, nowSec);
         if (state.score.recording) FinishRecording(state.score, nowSec);
@@ -251,8 +318,19 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
         const auto& preset = *ActivePreset();
         const int catchRounds = static_cast<int>(std::lround(blind.totalRounds * core::BlindTestController::kCatchTrialRatio));
         const uint32_t seed = static_cast<uint32_t>(std::random_device{}());
-        blind_.ConfigureSession(blind.protocol, blind.totalRounds - catchRounds,
-                                preset.modeA, preset.modeB, preset.stability, seed);
+        blindComparisonKind_ = blind.comparisonKind;
+        blindFpsSharedSync_ = blind.fpsSharedSync;
+        blindFpsFluctuation_ = blind.fpsFluctuationMode;
+        if (compareFps) {
+            blind_.ConfigureFrameRateSession(blind.protocol, blind.totalRounds - catchRounds,
+                                             blindFpsSharedSync_, blind.fpsTest, blind.fpsRef,
+                                             core::StabilityPreset::TightJitter, seed);
+        } else {
+            blind_.ConfigureSession(blind.protocol, blind.totalRounds - catchRounds,
+                                    preset.modeA, preset.modeB, preset.stability, seed);
+        }
+        blindTestFps_ = blind_.GetTestFps();
+        blindRefFps_ = blind_.GetReferenceFps();
         blind_.StartNextTrial();
         blindTickSec_ = nowSec;
         stimulusTimeSec_ = 0.0;
@@ -272,11 +350,25 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
         lastBlindMeta_.seed = seed;
         lastBlindMeta_.displayHz = displayHz_;
         lastBlindMeta_.stimulusDurationSec = BlindSegmentDuration();
-        lastBlindMeta_.presetName = preset.name;
-        lastBlindMeta_.useImportedWaveform = blind.useImportedWaveform && !blind.importedSourceName.empty();
-        lastBlindMeta_.waveformSource = blind.importedSourceName;
-        lastBlindMeta_.importedRawReplay = blind.importedRawReplay;
-        lastBlindMeta_.importedAvgFps = blind.importedAvgFps;
+        lastBlindMeta_.presetName = compareFps ? "帧率对比" : preset.name;
+        lastBlindMeta_.comparisonKind = blindComparisonKind_;
+        lastBlindMeta_.testFps = blindTestFps_;
+        lastBlindMeta_.referenceFps = blindRefFps_;
+        if (compareFps) {
+            lastBlindMeta_.testConditionLabel = FpsConditionLabel(blindTestFps_);
+            lastBlindMeta_.referenceConditionLabel = FpsConditionLabel(blindRefFps_);
+            lastBlindMeta_.sharedSyncMode = SyncModeToken(blindFpsSharedSync_);
+            lastBlindMeta_.fluctuationMode = FluctuationModeToken(blindFpsFluctuation_);
+        } else {
+            lastBlindMeta_.testConditionLabel = SyncConditionLabel(preset.modeA);
+            lastBlindMeta_.referenceConditionLabel = SyncConditionLabel(preset.modeB);
+            lastBlindMeta_.useImportedWaveform = blind.useImportedWaveform && !blind.importedSourceName.empty();
+            lastBlindMeta_.waveformSource = blind.importedSourceName;
+            lastBlindMeta_.importedRawReplay = blind.importedRawReplay;
+            lastBlindMeta_.importedAvgFps = blind.importedAvgFps;
+        }
+        blind.testConditionLabel = lastBlindMeta_.testConditionLabel;
+        blind.referenceConditionLabel = lastBlindMeta_.referenceConditionLabel;
         lastBlindMeta_.useTargetLock = blindCameraMode_ == core::BlindCameraMode::TargetLock;
         lastBlindMeta_.targetLabel = core::GetMovingTargetDesc(blindTarget_).label;
         lastBlindMeta_.targetSpeedScale = blindTargetSpeedScale_;
@@ -467,6 +559,18 @@ void MotionExperiment::ReadInput(ui::ScoreTabState& state, double nowSec, const 
     liveWasd_ = wasd;
 }
 
+void MotionExperiment::ReadBlindInput(const ui::ScoreTabState& score, const RawInputSnapshot& input) {
+    if (!AllowsBlindHeadTrackInput()) return;
+    const double scale = score.sensitivity * core::kCs2DefaultMYaw;
+    ApplyLook(headTrackCamera_, headTrackCamera_.yawDeg + input.dx * scale,
+              headTrackCamera_.pitchDeg - input.dy * scale);
+    headTrackOnHead_ = SampleBlindHeadTrack(lastSceneTimeSec_).onHead;
+}
+
+void MotionExperiment::SnapBlindHeadTrackCameraToTarget() {
+    if (AllowsBlindHeadTrackInput()) AimBlindHeadTrackAtTarget(lastSceneTimeSec_);
+}
+
 void MotionExperiment::Advance(ui::ConsoleState& state, double nowSec) {
     lockTarget_ = ClampTargetId(state.targetLock.target);
     targetSpeedScale_ = ClampTargetSpeed(state.targetLock.speedScale);
@@ -548,20 +652,78 @@ double MotionExperiment::BlindSegmentDuration() const {
     return stimulusPlayer_.GetDurationSec();
 }
 
+void MotionExperiment::AimBlindHeadTrackAtTarget(double sceneTimeSec) {
+    const auto look = core::ComputeCameraLookAtTarget(0.0, 0.0, blindTarget_, sceneTimeSec);
+    headTrackCamera_ = {look.yawDeg, look.pitchDeg, 0.0, 0.0};
+    headTrackOnHead_ = SampleBlindHeadTrack(sceneTimeSec).onHead;
+}
+
+core::HeadTrackingSample MotionExperiment::SampleBlindHeadTrack(double sceneTimeSec) const {
+    return core::EvaluateHeadTrackingSample(0.0, 0.0, headTrackCamera_.yawDeg, headTrackCamera_.pitchDeg,
+                                            blindTarget_, sceneTimeSec);
+}
+
+void MotionExperiment::ResetBlindHeadTrackSegment() {
+    headTrackScore_ = 0.0;
+    headTrackOnHeadSec_ = 0.0;
+    headTrackTotalSec_ = 0.0;
+    headTrackSumSqErr_ = 0.0;
+    headTrackStreakSec_ = 0.0;
+}
+
+double MotionExperiment::BlindHeadTrackOnHeadPct() const {
+    return headTrackTotalSec_ > 0.0 ? 100.0 * (headTrackOnHeadSec_ / headTrackTotalSec_) : 0.0;
+}
+
+double MotionExperiment::BlindHeadTrackRmsErrDeg() const {
+    return headTrackTotalSec_ > 0.0 ? std::sqrt(headTrackSumSqErr_ / headTrackTotalSec_) : 0.0;
+}
+
 void MotionExperiment::AdvanceBlind(double nowSec) {
     const BlindPhase before = blind_.GetPhase();
     if (before == BlindPhase::AwaitResponse) return;
     const double dt = nowSec - blindTickSec_;
-    if (dt <= 0.0) return;
+    if (!std::isfinite(dt) || dt <= 0.0) return;
     blindTickSec_ = nowSec;
-    // The controller can consume multiple phases in one call. Cap this update at the
-    // boundary and start the next phase on the current frame, so no mask can be skipped.
-    blind_.AdvancePhase(std::min(dt, blind_.GetPhaseRemainingSec()), BlindSegmentDuration());
-    if (blind_.GetPhase() != before) {
+    // Start the next phase on the current frame; discarded overrun cannot skip a mask/countdown.
+    const double stepDt = std::min(dt, blind_.GetPhaseRemainingSec());
+    const bool headTrack = blindCameraMode_ == core::BlindCameraMode::HeadTrack;
+    if (IsPlay(before)) {
+        stimulusTimeSec_ += stepDt;
+        if (headTrack) {
+            const auto sample = SampleBlindHeadTrack(stimulusTimeSec_ * blindTargetSpeedScale_);
+            headTrackTotalSec_ += stepDt;
+            headTrackSumSqErr_ += sample.angularErrorDeg * sample.angularErrorDeg * stepDt;
+            headTrackOnHead_ = sample.onHead;
+            if (sample.onHead) {
+                headTrackOnHeadSec_ += stepDt;
+                headTrackStreakSec_ += stepDt;
+                const double mult = 1.0 + 0.5 * std::min(headTrackStreakSec_, 2.0) / 2.0;
+                headTrackScore_ += 100.0 * mult * stepDt;
+            } else {
+                headTrackStreakSec_ = 0.0;
+            }
+        }
+    }
+
+    blind_.AdvancePhase(stepDt, BlindSegmentDuration());
+    const BlindPhase after = blind_.GetPhase();
+    if (after != before) {
+        if (headTrack && IsPlay(before)) {
+            blind_.RecordSegmentTracking(before, headTrackScore_, BlindHeadTrackOnHeadPct(),
+                                         BlindHeadTrackRmsErrDeg());
+        }
         stimulusTimeSec_ = 0.0;
-        if (PlaysBlind()) ++stimulusEpoch_;
-    } else if (PlaysBlind()) {
-        stimulusTimeSec_ += dt;
+        if (IsPlay(after)) {
+            ++stimulusEpoch_;
+            ResetBlindHeadTrackSegment();
+            if (headTrack) headTrackOnHead_ = SampleBlindHeadTrack(SceneTime(nowSec)).onHead;
+        }
+    }
+    if (headTrack && IsBlindCountdown()) {
+        const double sceneTimeSec = SceneTime(nowSec);
+        if (after != before) AimBlindHeadTrackAtTarget(sceneTimeSec);
+        else headTrackOnHead_ = SampleBlindHeadTrack(sceneTimeSec).onHead;
     }
 }
 
@@ -570,6 +732,35 @@ void MotionExperiment::SyncBlindState(ui::BlindTabState& state) const {
     state.completedRounds = state.phase == BlindPhase::Complete ? static_cast<int>(blind_.GetTrials().size())
                                                                  : std::max(0, blind_.GetCurrentTrialIndex());
     if (!AwaitsVote()) ClearVote(state);
+
+    auto& hud = state.hud;
+    hud = {};
+    hud.active = ShowsBlindHud();
+    hud.isCountdown = IsBlindCountdown();
+    hud.isHeadTrack = ShowsBlindCrosshair();
+    if (hud.active) {
+        hud.segmentIndex = VisibleSegmentIndex(state.phase);
+        hud.remainingSec = blind_.GetPhaseRemainingSec();
+        hud.onHead = IsBlindHeadTrackOnHead();
+        if (hud.isHeadTrack && PlaysBlind()) {
+            hud.trackScore = headTrackScore_;
+            hud.trackOnHeadPct = BlindHeadTrackOnHeadPct();
+            hud.trackRmsErrDeg = BlindHeadTrackRmsErrDeg();
+        }
+    }
+    if (AwaitsVote()) {
+        const auto* trial = blind_.GetCurrentTrial();
+        if (trial && trial->hasTrackingA && trial->hasTrackingB) {
+            hud.lastTrialHasTracking = true;
+            hud.lastScoreA = trial->trackScoreA;
+            hud.lastScoreB = trial->trackScoreB;
+            hud.lastScoreX = trial->trackScoreX;
+            hud.lastOnHeadPctA = trial->trackOnHeadPctA;
+            hud.lastOnHeadPctB = trial->trackOnHeadPctB;
+            hud.lastOnHeadPctX = trial->trackOnHeadPctX;
+            hud.lastHasX = trial->hasTrackingX;
+        }
+    }
 }
 
 bool MotionExperiment::SuppressesConsole() const {
@@ -589,8 +780,27 @@ bool MotionExperiment::MasksScene() const {
 }
 
 bool MotionExperiment::PlaysBlind() const {
-    const BlindPhase phase = blind_.GetPhase();
-    return phase == BlindPhase::PlayA || phase == BlindPhase::PlayB || phase == BlindPhase::PlayX;
+    return IsPlay(blind_.GetPhase());
+}
+
+bool MotionExperiment::IsBlindCountdown() const {
+    return core::BlindTestController::IsCountdownPhase(blind_.GetPhase());
+}
+
+bool MotionExperiment::ShowsBlindHud() const {
+    return activePreset_ && (IsBlindCountdown() || (PlaysBlind() && blindCameraMode_ == core::BlindCameraMode::HeadTrack));
+}
+
+bool MotionExperiment::ShowsBlindCrosshair() const {
+    return activePreset_ && blindCameraMode_ == core::BlindCameraMode::HeadTrack && (IsBlindCountdown() || PlaysBlind());
+}
+
+bool MotionExperiment::AllowsBlindHeadTrackInput() const {
+    return ShowsBlindCrosshair();
+}
+
+bool MotionExperiment::IsBlindHeadTrackOnHead() const {
+    return ShowsBlindCrosshair() && headTrackOnHead_;
 }
 
 bool MotionExperiment::AwaitsVote() const {
@@ -599,6 +809,14 @@ bool MotionExperiment::AwaitsVote() const {
 
 const core::ExperimentPreset* MotionExperiment::ActivePreset() const {
     return activePreset_ ? &presets_[*activePreset_] : nullptr;
+}
+
+core::BlindComparisonKind MotionExperiment::BlindComparisonKind() const {
+    return blindComparisonKind_;
+}
+
+core::FluctuationMode MotionExperiment::BlindFpsFluctuationMode() const {
+    return blindFpsFluctuation_;
 }
 
 std::optional<core::SyncMode> MotionExperiment::StimulusSync() const {
@@ -611,10 +829,29 @@ std::optional<core::SyncMode> MotionExperiment::StimulusSync() const {
     }
 }
 
+std::optional<bool> MotionExperiment::StimulusUsesTestCondition() const {
+    if (!PlaysBlind()) return std::nullopt;
+    const auto& trial = *blind_.GetCurrentTrial();
+    if (trial.isCatchTrial) return true;
+    switch (blind_.GetPhase()) {
+    case BlindPhase::PlayA: return trial.vrrIsA;
+    case BlindPhase::PlayB: return !trial.vrrIsA;
+    default: return trial.xMatchesA == trial.vrrIsA;
+    }
+}
+
+std::optional<double> MotionExperiment::StimulusTargetFps() const {
+    if (blindComparisonKind_ != core::BlindComparisonKind::FrameRate) return std::nullopt;
+    const auto usesTest = StimulusUsesTestCondition();
+    if (!usesTest.has_value()) return std::nullopt;
+    return *usesTest ? blindTestFps_ : blindRefFps_;
+}
+
 render::SceneCameraInput MotionExperiment::Camera(double sceneTimeSec) const {
     if (activePreset_) {
         render::SceneCameraInput camera;
-        if (PlaysBlind()) {
+        if (PlaysBlind() || IsBlindCountdown()) {
+            if (blindCameraMode_ == core::BlindCameraMode::HeadTrack) return headTrackCamera_;
             if (blindCameraMode_ == core::BlindCameraMode::TargetLock) {
                 const auto lock = core::ComputeCameraLookAtTarget(0.0, 0.0, blindTarget_, sceneTimeSec);
                 camera.yawDeg = lock.yawDeg;
@@ -622,12 +859,13 @@ render::SceneCameraInput MotionExperiment::Camera(double sceneTimeSec) const {
                 return camera;
             }
             if (blindCameraMode_ == core::BlindCameraMode::SingleFlick) {
+                if (IsBlindCountdown()) return camera;
                 const double moveSec = stimulusTimeSec_ - blindFlickParams_.preHoldSec;
                 if (moveSec <= 0.0) return camera;
                 const auto sample = core::EvaluateFlickAtMoveTime(blindFlickParams_, moveSec);
                 return {sample.yawDeg, sample.pitchDeg, 0.0, 0.0};
             }
-            const auto pose = stimulusPlayer_.SampleAtTime(stimulusTimeSec_);
+            const auto pose = stimulusPlayer_.SampleAtTime(IsBlindCountdown() ? 0.0 : stimulusTimeSec_);
             ApplyLook(camera, pose.yawDeg, -pose.pitchDeg);
         }
         return camera;
@@ -649,7 +887,10 @@ render::SceneCameraInput MotionExperiment::Camera(double sceneTimeSec) const {
 
 double MotionExperiment::SceneTime(double normalTimeSec) const {
     if (activePreset_) {
-        return stimulusTimeSec_ * (blindCameraMode_ == core::BlindCameraMode::TargetLock ? blindTargetSpeedScale_ : 1.0);
+        if (IsBlindCountdown()) return core::ComputeMovingTargetLeftmostTimeSec(blindTarget_);
+        const bool scaled = blindCameraMode_ == core::BlindCameraMode::TargetLock ||
+                            blindCameraMode_ == core::BlindCameraMode::HeadTrack;
+        return stimulusTimeSec_ * (scaled ? blindTargetSpeedScale_ : 1.0);
     }
     const auto state = scorePlayer_.GetState();
     if (state == PlaybackState::Countdown || state == PlaybackState::Playing) {

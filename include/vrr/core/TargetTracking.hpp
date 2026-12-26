@@ -30,6 +30,7 @@ inline const TargetFactionDesc& GetTargetFactionDesc(TargetFaction id) {
 }
 
 inline constexpr double kCameraEyeY = 1.65;
+inline constexpr double kAgentHeadRadiusM = 0.13;
 inline constexpr double kDefaultHfovDeg = 106.260205;
 inline constexpr double kPi = 3.14159265358979323846;
 
@@ -56,9 +57,12 @@ struct MovingTargetDesc {
 };
 
 inline constexpr MovingTargetDesc kMovingTargets[3] = {
-    {MovingTargetId::Near5m, "近距移动靶（5 m）", 1.7f, 1.55f, 4.95f, 0.85f, 1.5f, 1.10f, 0.0f, true},
-    {MovingTargetId::Mid15m, "中距移动靶（15 m）", 1.7f, 1.60f, 14.55f, 1.00f, 1.5f, 1.35f, 1.7f, true},
-    {MovingTargetId::Far40m, "远距移动靶（40 m）", 1.7f, 1.65f, 39.95f, 1.75f, 1.5f, 1.60f, 3.4f, false},
+    {MovingTargetId::Near5m, "近距移动靶（5 m）", 1.7f, 1.55f, 4.95f, 0.85f, 1.5f, 2.20f,
+     -static_cast<float>(kPi * 0.5), true},
+    {MovingTargetId::Mid15m, "中距移动靶（15 m）", 1.7f, 1.60f, 14.55f, 1.00f, 1.5f, 2.70f,
+     -static_cast<float>(kPi * 0.5), true},
+    {MovingTargetId::Far40m, "远距移动靶（40 m）", 1.7f, 1.65f, 39.95f, 1.75f, 1.5f, 3.20f,
+     -static_cast<float>(kPi * 0.5), false},
 };
 
 struct TargetPoint3D {
@@ -81,6 +85,18 @@ inline const MovingTargetDesc& GetMovingTargetDesc(MovingTargetId id) {
     return kMovingTargets[index];
 }
 
+inline double ComputeMovingTargetLeftmostTimeSec(MovingTargetId id) {
+    const auto& d = GetMovingTargetDesc(id);
+    // The animation stores phase as a float, so recognize its exact initial minimum.
+    if (d.phase == -static_cast<float>(kPi * 0.5) || d.angularSpeed == 0.0f) return 0.0;
+    constexpr double period = 2.0 * kPi;
+    const double speed = static_cast<double>(d.angularSpeed);
+    const double delta = -kPi * 0.5 - static_cast<double>(d.phase);
+    double travel = std::fmod(speed > 0.0 ? delta : -delta, period);
+    if (travel < 0.0) travel += period;
+    return travel / std::abs(speed);
+}
+
 // Matches shaders/RangeScene.hlsl (p.x += vin.anim.x * sin(vin.anim.y * g_CamTime.w + vin.anim.z))
 // bit-for-bit by evaluating the horizontal offset in float.
 inline TargetPoint3D EvaluateMovingTargetCenter(MovingTargetId id, double animTimeSec) {
@@ -88,6 +104,38 @@ inline TargetPoint3D EvaluateMovingTargetCenter(MovingTargetId id, double animTi
     const float t = static_cast<float>(animTimeSec);
     const float x = d.baseX + d.amplitudeX * std::sin(d.angularSpeed * t + d.phase);
     return {static_cast<double>(x), static_cast<double>(d.centerY), static_cast<double>(d.centerZ)};
+}
+
+struct HeadTrackingSample {
+    bool onHead = false;
+    double angularErrorDeg = 0.0;
+    double headAngularRadiusDeg = 0.0;
+    TargetPoint3D headCenter;
+};
+
+inline HeadTrackingSample EvaluateHeadTrackingSample(double eyeX, double eyeZ, double yawDeg, double pitchDeg,
+                                                     MovingTargetId id, double animTimeSec) {
+    HeadTrackingSample sample;
+    sample.headCenter = EvaluateMovingTargetCenter(id, animTimeSec);
+    const double dx = sample.headCenter.x - eyeX;
+    const double dy = sample.headCenter.y - kCameraEyeY;
+    const double dz = sample.headCenter.z - eyeZ;
+    const double dist = std::hypot(dx, dy, dz);
+    const double yaw = yawDeg * kPi / 180.0;
+    const double pitch = pitchDeg * kPi / 180.0;
+    const double cp = std::cos(pitch);
+    const double fx = cp * std::sin(yaw);
+    const double fy = std::sin(pitch);
+    const double fz = cp * std::cos(yaw);
+    // At the head center the sight direction is undefined; treat it as centered.
+    if (dist > 0.0) {
+        const double dot = (fx * dx + fy * dy + fz * dz) / dist;
+        sample.angularErrorDeg = std::acos(Clamp(dot, -1.0, 1.0)) * (180.0 / kPi);
+    }
+    sample.headAngularRadiusDeg = dist > kAgentHeadRadiusM
+        ? std::asin(kAgentHeadRadiusM / dist) * (180.0 / kPi) : 90.0;
+    sample.onHead = sample.angularErrorDeg <= sample.headAngularRadiusDeg;
+    return sample;
 }
 
 struct StaticTargetDesc {

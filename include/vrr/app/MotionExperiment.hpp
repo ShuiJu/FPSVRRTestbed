@@ -20,15 +20,26 @@ public:
     void Advance(ui::ConsoleState& state, double nowSec);
     void ReadInput(ui::ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
                    uint8_t wasd, bool allowMouse, bool triggerScore);
+    void ReadBlindInput(const ui::ScoreTabState& score, const RawInputSnapshot& input);
+    void SnapBlindHeadTrackCameraToTarget();
     void SetDeterministicSceneTime(bool enabled);
 
     bool SuppressesConsole() const;
     bool MasksScene() const;
     bool PlaysBlind() const;
+    bool IsBlindCountdown() const;
+    bool ShowsBlindHud() const;
+    bool ShowsBlindCrosshair() const;
+    bool AllowsBlindHeadTrackInput() const;
+    bool IsBlindHeadTrackOnHead() const;
     bool AwaitsVote() const;
     bool IsScorePlaying() const;
     const core::ExperimentPreset* ActivePreset() const;
+    core::BlindComparisonKind BlindComparisonKind() const;
+    core::FluctuationMode BlindFpsFluctuationMode() const;
     std::optional<core::SyncMode> StimulusSync() const;
+    std::optional<double> StimulusTargetFps() const;
+    std::optional<bool> StimulusUsesTestCondition() const;
     render::SceneCameraInput Camera(double sceneTimeSec) const;
     render::SceneCameraInput Camera() const { return Camera(lastSceneTimeSec_); }
     double SceneTime(double normalTimeSec) const;
@@ -53,6 +64,11 @@ private:
     void AdvanceScore(ui::ScoreTabState& state, double nowSec);
     void AdvanceScoreMovement(double fromSec, double toSec);
     void AdvanceBlind(double nowSec);
+    void AimBlindHeadTrackAtTarget(double sceneTimeSec);
+    core::HeadTrackingSample SampleBlindHeadTrack(double sceneTimeSec) const;
+    void ResetBlindHeadTrackSegment();
+    double BlindHeadTrackOnHeadPct() const;
+    double BlindHeadTrackRmsErrDeg() const;
     void SyncBlindState(ui::BlindTabState& state) const;
     void SetTargetLockEnabled(ui::ConsoleState& state, bool enabled, double nowSec);
     void DisableTargetLockInternal(double sceneTimeSec);
@@ -97,6 +113,18 @@ private:
     core::MovingTargetId blindTarget_ = core::MovingTargetId::Near5m;
     double blindTargetSpeedScale_ = 1.0;
     core::BlindCameraMode blindCameraMode_ = core::BlindCameraMode::ScoreSweep;
+    core::BlindComparisonKind blindComparisonKind_ = core::BlindComparisonKind::SyncMode;
+    core::SyncMode blindFpsSharedSync_ = core::SyncMode::VRR_VSyncOn;
+    core::FluctuationMode blindFpsFluctuation_ = core::FluctuationMode::Async;
+    double blindTestFps_ = 0.0;
+    double blindRefFps_ = 0.0;
+    render::SceneCameraInput headTrackCamera_;
+    double headTrackScore_ = 0.0;
+    double headTrackOnHeadSec_ = 0.0;
+    double headTrackTotalSec_ = 0.0;
+    double headTrackSumSqErr_ = 0.0;
+    double headTrackStreakSec_ = 0.0;
+    bool headTrackOnHead_ = false;
     core::FlickDemoParams blindFlickParams_;
     core::AspectRatioPreset blindAspectPreset_ = core::AspectRatioPreset::Ratio16_9;
     core::TargetFaction blindTargetFaction_ = core::TargetFaction::CT;

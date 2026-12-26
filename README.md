@@ -25,7 +25,7 @@ ctest --test-dir build -C Release --output-on-failure
 ```powershell
 .\build\Release\FPSVRRTestbed.exe
 .\build\Release\FPSVRRTestbed.exe --self-test --low-latency on --trigger-flash-interval-ms 250
-.\build\Release\FPSVRRTestbed.exe --capture-screenshots .\build\screenshots_m5
+.\build\Release\FPSVRRTestbed.exe --capture-screenshots .\build\screenshots_m57
 .\build\Release\FPSVRRTestbed.exe --headless --run-seconds 5 --lock-target near --target-speed 1.5
 .\build\Release\FPSVRRTestbed.exe --headless --run-seconds 3 --flick-target near --fov 90 --aspect 4:3
 .\build\Release\FPSVRRTestbed.exe --run-seconds 5 --presentmon-csv .\build\capture.csv --capture-latency-report .\build\latency.json
@@ -35,7 +35,7 @@ ctest --test-dir build -C Release --output-on-failure
 | CLI 参数 | 用途 |
 |---|---|
 | `--self-test` | 在无焦点隐藏窗口校准 GPU 负载、验证帧标记并报告实测数据，自动退出。 |
-| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 13 张 DX12 后缓冲 PNG，包含控制台撕裂模式、各实验页面和靶场展示，自动退出。 |
+| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 16 张 DX12 后缓冲 PNG，包含控制台、靶场、盲测倒计时和追头 HUD，自动退出。 |
 | `--hide-console` | 交互启动时隐藏控制台；仍可按 `F1` / `Tab` 切换。 |
 | `--target-fps <fps>` | 设置交互初始目标平均帧率，限制为 30–1000 FPS。 |
 | `--fluctuation <perfect\|async\|reflex>` | 设置交互初始波动模式，默认 `async`。 |
@@ -66,7 +66,7 @@ ctest --test-dir build -C Release --output-on-failure
 | `Space` | 对当前乐谱执行 1.0 秒倒计时后回放。亦可在「乐谱与录制」页面的靶场空白处左击发起。 |
 | `1` / `2` | 切换明亮／暗部靶场。 |
 | `F` / 左键 | 手动闪光（控制台不接管输入时）。 |
-| `W` / `A` / `S` / `D`、鼠标 | 开启自由瞄准后移动与转向；录制使用真实缓冲相对计数及微秒 QPC 采样时间。 |
+| `W` / `A` / `S` / `D`、鼠标 | 开启自由瞄准后可移动；隐藏控制台后才响应鼠标转向。录制使用真实缓冲相对计数及微秒 QPC 采样时间。 |
 | `L` | 开关「移动靶视角锁定」：准星与镜头持续对准所选移动靶中心点，忽略鼠标，`WASD` 平移视点观察视差。 |
 | `K` | 触发「固定靶一次定位演示」；演示中再次按下会停止并复位。 |
 | `Esc` | 取消当前数值编辑；未编辑时退出。 |
@@ -86,7 +86,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### 移动靶视角锁定
 
-- 在「控制台 → 镜头动作」选择「锁移动靶」（或按 `L`），可选近距（5 m）/中距（15 m）目标并调整 `0.25–4.0×` 速度倍率；远距靶位于关闭的门板之后，不提供选择。
+- 在「控制台 → 镜头动作」选择「锁移动靶」（或按 `L`），可选近距（5 m）/中距（15 m）目标并调整 `0.25–4.0×` 速度倍率；默认移动速度约为此前的两倍，以 CS2 持 AK-47 跑动速度为参考（各靶峰值 3.30 / 4.05 / 4.80 m/s）。远距靶位于关闭的门板之后，不提供选择。
 - 锁定角度复用与 HLSL 相同的行向量视图投影矩阵；窗口尺寸或位置改变不会漂移。锁定期间隐藏左缘待机黑块，避免遮挡固定靶；绿色准星保留，仍可手动触发 OSLTT 闪光。
 - 开始回放、录制或进入双盲测试前锁定会自动关闭，并把当前锁定视角无跳变地交接给自由瞄准/回放相机。
 - 「盲测」页可选择「锁移动靶」作为视角模式，A/B/X 每段均从同一目标相位（时间 0）开始，倍率与目标写入导出元数据。
@@ -95,7 +95,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 - 在「控制台 → 同步与画面」选择 16:9（原生）、16:10、3:2、4:3 或 5:4。基准 FOV 为 90° 时，五种比例的垂直 FOV 均为 73.74°，水平 FOV 从 16:9 的 106.26° 变为 4:3 的 90°。拉伸倍率依据实际窗口尺寸计算：4:3 在 16:9 窗口是 1.33×，在 640×480 窗口是 1.00×。
 - 在「控制台 → 镜头动作 → 一次定位」选择近距或中距固定靶，再按 `K` 或点击「开始一次定位」。默认在初始视角停留 0.50 秒，以 3:1 加减速比移动 0.50 秒，再在靶心停留 1.00 秒。定位时长可拖动或直接输入，按 Enter 或失焦提交。演示期间只绘制绿色准星，不闪光、不响应鼠标转向或 `WASD`；结束后恢复控制台并保持视角对准靶心。
-- 双盲视角可选「乐谱横扫」「锁移动靶」或「一次定位」。一次定位的 A/B/X 均从同一初始视角按同一时序播放，不绘制准星或光斑；CSV/JSON 保存开始时选定的视角模式、定位目标和参数，以及 FOV 和画面比例。
+- 双盲视角还可选「一次定位」。一次定位的 A/B/X 均从同一初始视角按同一时序播放，不绘制准星或光斑；CSV/JSON 保存开始时选定的视角模式、定位目标和参数，以及 FOV 和画面比例。
 
 ### 盲测结果导出
 
@@ -127,7 +127,10 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## 双盲实验
 
-选择 2AFC（二选一判断哪段更顺滑）或 ABX（判断 X 更接近 A 还是 B），并选择含约 20% 相同刺激对照的 24 或 30 轮。程序随机分配条件，用共同的动作和场景时间重放，每段前显示 2.5 秒纯黑，结束后才显示匿名投票。可给 A/B 各打 1–7 分；仅全部完成后出现统计结果。没有逐轮、逐段关联的真实动画误差时不做评分回归。
+选择 2AFC（二选一判断哪段更顺滑）或 ABX（判断 X 更接近 A 还是 B），并选择含约 20% 相同刺激对照的 24 或 30 轮。程序随机分配条件。每段先显示 2.5 秒纯黑，再以不区分条件的节奏倒计时 3 秒，移动靶固定在最左侧（约 0.20 m）；正式播放从该相位平滑启动。结束后才显示匿名投票，可给 A/B 各打 1–7 分；仅全部完成后出现条件统计。没有逐轮、逐段关联的真实动画误差时不做评分回归。
+
+- **帧率对比**：在共享同步与波动模式下双盲对比两个目标帧率（如 360 与 240 FPS），A/B/X 及投票界面不显示条件身份。
+- **追头跟枪**：选近距或中距移动靶，沿用 CS2 鼠标灵敏度。倒计时可预瞄、不计分；正式片段内准星命中头部时变金色，连续命中提高得分倍率。结果汇总比较得分、锁头时间占比与角度 RMS 误差。
 
 | 预设 | 对照因素 |
 |---|---|

@@ -191,6 +191,9 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
                                            StabilityPreset preset,
                                            uint32_t seed) {
     protocol_ = protocol;
+    comparisonKind_ = BlindComparisonKind::SyncMode;
+    testFps_ = 0.0;
+    referenceFps_ = 0.0;
     testMode_ = testMode;
     referenceMode_ = referenceMode;
     preset_ = preset;
@@ -229,21 +232,12 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
     for (int i = 0; i < total; ++i) {
         TrialSpec t = realTrials[static_cast<size_t>(i)];
         t.trialIndex = i;
-        // Map test/reference modes depending on A/B assignment.
-        const SyncMode vrrMode = testMode_;
-        const SyncMode otherMode = referenceMode_;
-        if (t.isCatchTrial) {
-            // Catch: both modes identical, always vrrIsA = true.
-            t.vrrIsA = true;
-            t.modeA = vrrMode;
-            t.modeB = vrrMode;
-            t.modeX = vrrMode;
-        } else {
-            t.modeA = t.vrrIsA ? vrrMode : otherMode;
-            t.modeB = t.vrrIsA ? otherMode : vrrMode;
-            // ABX: X randomly matches A or B.
-            t.modeX = (coin(rng) == 1) ? t.modeA : t.modeB;
-        }
+        // Map test/reference modes depending on A/B assignment; catches always use test.
+        if (t.isCatchTrial) t.vrrIsA = true;
+        t.modeA = t.vrrIsA ? testMode_ : referenceMode_;
+        t.modeB = (t.isCatchTrial || !t.vrrIsA) ? testMode_ : referenceMode_;
+        t.xMatchesA = t.isCatchTrial || coin(rng) == 1;
+        t.modeX = t.xMatchesA ? t.modeA : t.modeB;
         t.preset = preset_;
         t.answered = false;
         t.chosenIndex = -1;
@@ -254,6 +248,25 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
     }
 }
 
+void BlindTestController::ConfigureFrameRateSession(BlindProtocol protocol,
+                                                    int realTrialCount,
+                                                    SyncMode sharedSyncMode,
+                                                    double testFps,
+                                                    double referenceFps,
+                                                    StabilityPreset preset,
+                                                    uint32_t seed) {
+    ConfigureSession(protocol, realTrialCount, sharedSyncMode, sharedSyncMode, preset, seed);
+    comparisonKind_ = BlindComparisonKind::FrameRate;
+    const auto clampFps = [](double fps) { return std::isnan(fps) ? 30.0 : std::clamp(fps, 30.0, 1000.0); };
+    testFps_ = clampFps(testFps);
+    referenceFps_ = clampFps(referenceFps);
+    for (auto& t : trials_) {
+        t.fpsA = t.vrrIsA ? testFps_ : referenceFps_;
+        t.fpsB = (t.isCatchTrial || !t.vrrIsA) ? testFps_ : referenceFps_;
+        t.fpsX = t.xMatchesA ? t.fpsA : t.fpsB;
+    }
+}
+
 void BlindTestController::EnterPhase(BlindPhase phase) {
     phase_ = phase;
     switch (phase) {
@@ -261,6 +274,11 @@ void BlindTestController::EnterPhase(BlindPhase phase) {
     case BlindPhase::MaskB:
     case BlindPhase::MaskX:
         phaseRemainingSec_ = kMaskDurationSec;
+        break;
+    case BlindPhase::CountdownA:
+    case BlindPhase::CountdownB:
+    case BlindPhase::CountdownX:
+        phaseRemainingSec_ = kCountdownDurationSec;
         break;
     case BlindPhase::PlayA:
     case BlindPhase::PlayB:
@@ -278,6 +296,10 @@ void BlindTestController::EnterPhase(BlindPhase phase) {
 
 bool BlindTestController::IsPlayPhase(BlindPhase p) const {
     return p == BlindPhase::PlayA || p == BlindPhase::PlayB || p == BlindPhase::PlayX;
+}
+
+bool BlindTestController::IsCountdownPhase(BlindPhase p) {
+    return p == BlindPhase::CountdownA || p == BlindPhase::CountdownB || p == BlindPhase::CountdownX;
 }
 
 bool BlindTestController::StartNextTrial() {
@@ -301,7 +323,7 @@ void BlindTestController::AdvancePhase(double dtSec, double stimulusDurationSec)
     if (phase_ == BlindPhase::Idle || phase_ == BlindPhase::Complete || phase_ == BlindPhase::AwaitResponse) {
         return;
     }
-    if (IsPlayPhase(phase_) && stimulusDurationSec > 0.0) {
+    if (std::isfinite(stimulusDurationSec) && stimulusDurationSec > 0.0) {
         currentPlayDurationSec_ = stimulusDurationSec;
     }
     if (currentPlayDurationSec_ <= 0.0) currentPlayDurationSec_ = 2.0;
@@ -325,15 +347,19 @@ void BlindTestController::AdvancePhase(double dtSec, double stimulusDurationSec)
         const BlindProtocol proto = protocol_;
         switch (phase_) {
         case BlindPhase::MaskA:
+            EnterPhase(BlindPhase::CountdownA);
+            break;
+        case BlindPhase::CountdownA:
             EnterPhase(BlindPhase::PlayA);
-            if (stimulusDurationSec > 0.0) phaseRemainingSec_ = stimulusDurationSec;
             break;
         case BlindPhase::PlayA:
             EnterPhase(BlindPhase::MaskB);
             break;
         case BlindPhase::MaskB:
+            EnterPhase(BlindPhase::CountdownB);
+            break;
+        case BlindPhase::CountdownB:
             EnterPhase(BlindPhase::PlayB);
-            if (stimulusDurationSec > 0.0) phaseRemainingSec_ = stimulusDurationSec;
             break;
         case BlindPhase::PlayB:
             if (proto == BlindProtocol::ABX)
@@ -342,8 +368,10 @@ void BlindTestController::AdvancePhase(double dtSec, double stimulusDurationSec)
                 EnterPhase(BlindPhase::AwaitResponse);
             break;
         case BlindPhase::MaskX:
+            EnterPhase(BlindPhase::CountdownX);
+            break;
+        case BlindPhase::CountdownX:
             EnterPhase(BlindPhase::PlayX);
-            if (stimulusDurationSec > 0.0) phaseRemainingSec_ = stimulusDurationSec;
             break;
         case BlindPhase::PlayX:
             EnterPhase(BlindPhase::AwaitResponse);
@@ -372,14 +400,33 @@ bool BlindTestController::SubmitResponse(int chosenIndex, int ratingA, int ratin
     if (t.isCatchTrial) {
         t.choseVrrOrCorrect = (chosenIndex == 1); // B choice tracks order bias
     } else if (protocol_ == BlindProtocol::TwoAFC) {
-        // Correct = chose the VRR side.
-        const bool choseA = (chosenIndex == 0);
-        t.choseVrrOrCorrect = (choseA && t.vrrIsA) || (!choseA && !t.vrrIsA);
+        // Correct = chose the test condition (VRR or the test FPS).
+        t.choseVrrOrCorrect = (chosenIndex == 0) == t.vrrIsA;
     } else {
-        // ABX: choose A/B matching X.
-        const bool choseA = (chosenIndex == 0);
-        const bool xMatchesA = (t.modeX == t.modeA);
-        t.choseVrrOrCorrect = xMatchesA ? choseA : !choseA;
+        // ABX: A and B may have the same sync mode, so use the sampled X assignment.
+        t.choseVrrOrCorrect = (chosenIndex == 0) == t.xMatchesA;
+    }
+    return true;
+}
+
+bool BlindTestController::RecordSegmentTracking(BlindPhase segmentPhase, double score, double onHeadPct,
+                                                double rmsErrDeg) {
+    if (!IsPlayPhase(segmentPhase) || currentTrialIdx_ < 0 || currentTrialIdx_ >= static_cast<int>(trials_.size()) ||
+        !std::isfinite(score) || !std::isfinite(onHeadPct) || !std::isfinite(rmsErrDeg)) {
+        return false;
+    }
+    auto& t = trials_[static_cast<size_t>(currentTrialIdx_)];
+    const auto record = [&](bool& hasTracking, double& segmentScore, double& segmentOnHead, double& segmentRms) {
+        hasTracking = true;
+        segmentScore = score;
+        segmentOnHead = onHeadPct;
+        segmentRms = rmsErrDeg;
+    };
+    switch (segmentPhase) {
+    case BlindPhase::PlayA: record(t.hasTrackingA, t.trackScoreA, t.trackOnHeadPctA, t.trackRmsErrDegA); break;
+    case BlindPhase::PlayB: record(t.hasTrackingB, t.trackScoreB, t.trackOnHeadPctB, t.trackRmsErrDegB); break;
+    case BlindPhase::PlayX: record(t.hasTrackingX, t.trackScoreX, t.trackOnHeadPctX, t.trackRmsErrDegX); break;
+    default: return false;
     }
     return true;
 }
@@ -408,8 +455,27 @@ BlindAnalysisSummary BlindTestController::Analyze() const {
             if (t.answered) {
                 ++realAnswered;
                 if (t.choseVrrOrCorrect) ++successes;
+                if (t.hasTrackingA && t.hasTrackingB) {
+                    ++s.trackingRealTrials;
+                    s.meanScoreTest += t.vrrIsA ? t.trackScoreA : t.trackScoreB;
+                    s.meanScoreRef += t.vrrIsA ? t.trackScoreB : t.trackScoreA;
+                    s.meanOnHeadPctTest += t.vrrIsA ? t.trackOnHeadPctA : t.trackOnHeadPctB;
+                    s.meanOnHeadPctRef += t.vrrIsA ? t.trackOnHeadPctB : t.trackOnHeadPctA;
+                    s.meanRmsErrDegTest += t.vrrIsA ? t.trackRmsErrDegA : t.trackRmsErrDegB;
+                    s.meanRmsErrDegRef += t.vrrIsA ? t.trackRmsErrDegB : t.trackRmsErrDegA;
+                }
             }
         }
+    }
+    s.hasTrackingSummary = s.trackingRealTrials > 0;
+    if (s.hasTrackingSummary) {
+        const double count = static_cast<double>(s.trackingRealTrials);
+        s.meanScoreTest /= count;
+        s.meanScoreRef /= count;
+        s.meanOnHeadPctTest /= count;
+        s.meanOnHeadPctRef /= count;
+        s.meanRmsErrDegTest /= count;
+        s.meanRmsErrDegRef /= count;
     }
     s.catchRatio = s.totalTrials > 0 ? static_cast<double>(s.catchTrials) / static_cast<double>(s.totalTrials) : 0.0;
     s.binomial = ComputeExactBinomialTest(successes, realAnswered);
@@ -492,8 +558,13 @@ std::string CameraModeToken(BlindCameraMode mode) {
     case BlindCameraMode::ScoreSweep: return "score_sweep";
     case BlindCameraMode::TargetLock: return "target_lock";
     case BlindCameraMode::SingleFlick: return "single_flick";
+    case BlindCameraMode::HeadTrack: return "head_track";
     }
     return "score_sweep";
+}
+
+const char* ComparisonKindToken(BlindComparisonKind kind) {
+    return kind == BlindComparisonKind::FrameRate ? "frame_rate" : "sync_mode";
 }
 
 } // namespace
@@ -508,7 +579,10 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
            "target_speed_scale,flick_target,flick_duration_sec,flick_accel_weight,flick_decel_weight,cs2_fov_deg,"
            "aspect_ratio,stimulus_duration_sec,total_trials,real_trials,catch_trials,catch_ratio,successes,"
            "accuracy,one_sided_p,two_sided_p,significant_two_sided_05,d_prime,order_bias_b_ratio,order_bias_warning,"
-           "target_faction\n";
+           "target_faction,comparison_kind,test_fps,ref_fps,fps_a,fps_b,fps_x,shared_sync_mode,fluctuation_mode,"
+           "track_score_a,track_score_b,track_score_x,track_on_head_pct_a,track_on_head_pct_b,track_on_head_pct_x,"
+           "track_rms_err_deg_a,track_rms_err_deg_b,track_rms_err_deg_x,mean_score_test,mean_score_ref,"
+           "mean_on_head_pct_test,mean_on_head_pct_ref,mean_rms_err_deg_test,mean_rms_err_deg_ref\n";
 
     const std::string protocolCol = CsvEscape(CsvProtocol(meta.protocol));
     const std::string seedCol = std::to_string(meta.seed);
@@ -534,6 +608,12 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
                                     CsvBool(summary.binomial.significantTwoSided05) + "," + CsvDouble(summary.dPrime) +
                                     "," + CsvDouble(summary.orderBiasBRatio) + "," + CsvBool(summary.orderBiasWarning) +
                                     "," + CsvEscape(meta.targetFaction);
+    const std::string comparisonCols = std::string(ComparisonKindToken(meta.comparisonKind)) + "," +
+                                       CsvDouble(meta.testFps) + "," + CsvDouble(meta.referenceFps);
+    const std::string sharedCols = CsvEscape(meta.sharedSyncMode) + "," + CsvEscape(meta.fluctuationMode);
+    const std::string trackingMeans = CsvDouble(summary.meanScoreTest) + "," + CsvDouble(summary.meanScoreRef) + "," +
+                                      CsvDouble(summary.meanOnHeadPctTest) + "," + CsvDouble(summary.meanOnHeadPctRef) +
+                                      "," + CsvDouble(summary.meanRmsErrDegTest) + "," + CsvDouble(summary.meanRmsErrDegRef);
 
     for (const auto& t : trials) {
         out << t.trialIndex << "," << CsvBool(t.isCatchTrial) << "," << CsvBool(t.vrrIsA) << ","
@@ -542,14 +622,20 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
             << "," << t.ratingB << "," << protocolCol << "," << seedCol << "," << displayCol << "," << presetCol << ","
             << waveformCol << "," << rawReplayCol << "," << cameraCol << "," << targetLabelCol << "," << targetSpeedCol
             << "," << flickTargetCol << "," << flickDurationCol << "," << flickAccelCol << "," << flickDecelCol << ","
-            << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << "\n";
+            << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << ","
+            << comparisonCols << "," << CsvDouble(t.fpsA) << "," << CsvDouble(t.fpsB) << "," << CsvDouble(t.fpsX)
+            << "," << sharedCols << "," << CsvDouble(t.trackScoreA) << "," << CsvDouble(t.trackScoreB) << ","
+            << CsvDouble(t.trackScoreX) << "," << CsvDouble(t.trackOnHeadPctA) << "," << CsvDouble(t.trackOnHeadPctB)
+            << "," << CsvDouble(t.trackOnHeadPctX) << "," << CsvDouble(t.trackRmsErrDegA) << ","
+            << CsvDouble(t.trackRmsErrDegB) << "," << CsvDouble(t.trackRmsErrDegX) << "," << trackingMeans << "\n";
     }
     if (trials.empty()) {
         // Leave the eleven trial fields empty before the session metadata.
         out << std::string(11, ',') << protocolCol << "," << seedCol << "," << displayCol << "," << presetCol << ","
             << waveformCol << "," << rawReplayCol << "," << cameraCol << "," << targetLabelCol << "," << targetSpeedCol
             << "," << flickTargetCol << "," << flickDurationCol << "," << flickAccelCol << "," << flickDecelCol << ","
-            << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << "\n";
+            << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << ","
+            << comparisonCols << ",,,," << sharedCols << std::string(10, ',') << trackingMeans << "\n";
     }
     return out.str();
 }
@@ -579,6 +665,13 @@ std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
         {"cs2_fov_deg", JsonFiniteDouble(meta.cs2FovDeg)},
         {"aspect_ratio", meta.aspectRatio},
         {"target_faction", meta.targetFaction},
+        {"comparison_kind", ComparisonKindToken(meta.comparisonKind)},
+        {"test_fps", JsonFiniteDouble(meta.testFps)},
+        {"ref_fps", JsonFiniteDouble(meta.referenceFps)},
+        {"test_condition_label", meta.testConditionLabel},
+        {"reference_condition_label", meta.referenceConditionLabel},
+        {"shared_sync_mode", meta.sharedSyncMode},
+        {"fluctuation_mode", meta.fluctuationMode},
     };
     root["summary"] = {
         {"totalTrials", summary.totalTrials},
@@ -594,6 +687,14 @@ std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
         {"dPrime", JsonFiniteDouble(summary.dPrime)},
         {"orderBiasBRatio", JsonFiniteDouble(summary.orderBiasBRatio)},
         {"orderBiasWarning", summary.orderBiasWarning},
+        {"has_tracking_summary", summary.hasTrackingSummary},
+        {"tracking_real_trials", summary.trackingRealTrials},
+        {"mean_score_test", JsonFiniteDouble(summary.meanScoreTest)},
+        {"mean_score_ref", JsonFiniteDouble(summary.meanScoreRef)},
+        {"mean_on_head_pct_test", JsonFiniteDouble(summary.meanOnHeadPctTest)},
+        {"mean_on_head_pct_ref", JsonFiniteDouble(summary.meanOnHeadPctRef)},
+        {"mean_rms_err_deg_test", JsonFiniteDouble(summary.meanRmsErrDegTest)},
+        {"mean_rms_err_deg_ref", JsonFiniteDouble(summary.meanRmsErrDegRef)},
     };
     nlohmann::json trialArray = nlohmann::json::array();
     for (const auto& t : trials) {
@@ -609,6 +710,22 @@ std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
             {"choseVrrOrCorrect", t.choseVrrOrCorrect},
             {"ratingA", t.ratingA},
             {"ratingB", t.ratingB},
+            {"x_matches_a", t.xMatchesA},
+            {"fps_a", JsonFiniteDouble(t.fpsA)},
+            {"fps_b", JsonFiniteDouble(t.fpsB)},
+            {"fps_x", JsonFiniteDouble(t.fpsX)},
+            {"has_tracking_a", t.hasTrackingA},
+            {"has_tracking_b", t.hasTrackingB},
+            {"has_tracking_x", t.hasTrackingX},
+            {"track_score_a", JsonFiniteDouble(t.trackScoreA)},
+            {"track_score_b", JsonFiniteDouble(t.trackScoreB)},
+            {"track_score_x", JsonFiniteDouble(t.trackScoreX)},
+            {"track_on_head_pct_a", JsonFiniteDouble(t.trackOnHeadPctA)},
+            {"track_on_head_pct_b", JsonFiniteDouble(t.trackOnHeadPctB)},
+            {"track_on_head_pct_x", JsonFiniteDouble(t.trackOnHeadPctX)},
+            {"track_rms_err_deg_a", JsonFiniteDouble(t.trackRmsErrDegA)},
+            {"track_rms_err_deg_b", JsonFiniteDouble(t.trackRmsErrDegB)},
+            {"track_rms_err_deg_x", JsonFiniteDouble(t.trackRmsErrDegX)},
         });
     }
     root["trials"] = trialArray;
