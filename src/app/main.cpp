@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <limits>
+#include <set>
+#include <stdexcept>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -30,6 +34,7 @@ using namespace vrr::render;
 using namespace vrr::app;
 using namespace vrr::latency;
 using vrr::core::SyncMode;
+namespace core = vrr::core;
 
 namespace {
 
@@ -53,6 +58,8 @@ struct Options {
     double hitchIntervalSec = 0.0;
     std::optional<vrr::core::MovingTargetId> lockTarget;
     double targetSpeed = 1.0;
+    bool humanLock = false;
+    std::optional<uint64_t> motionSeed;
     double cs2FovDeg = vrr::core::kCs2DefaultFovDeg;
     vrr::core::AspectRatioPreset aspectPreset = vrr::core::AspectRatioPreset::Ratio16_9;
     std::optional<vrr::core::MovingTargetId> flickTarget;
@@ -67,12 +74,38 @@ struct Options {
     int height = 0;
 };
 
+// Keep argv diagnostics length-bounded, including when a parser gets a subview.
+int PrintLength(std::wstring_view value) {
+    return static_cast<int>(std::min<size_t>(value.size(), std::numeric_limits<int>::max()));
+}
+
+bool IsDecimal(std::wstring_view text) {
+    size_t i = 0;
+    const auto digits = [&] {
+        const size_t start = i;
+        while (i < text.size() && text[i] >= L'0' && text[i] <= L'9') ++i;
+        return i != start;
+    };
+    bool hasDigits = digits();
+    if (i < text.size() && text[i] == L'.') {
+        ++i;
+        hasDigits = digits() || hasDigits;
+    }
+    if (!hasDigits) return false;
+    if (i < text.size() && (text[i] == L'e' || text[i] == L'E')) {
+        ++i;
+        if (i < text.size() && (text[i] == L'+' || text[i] == L'-')) ++i;
+        if (!digits()) return false;
+    }
+    return i == text.size();
+}
+
 vrr::core::AspectRatioPreset ParseAspectRatio(std::wstring_view value) {
     for (const auto& desc : vrr::core::kAspectRatios) {
         const std::string_view name(desc.cliName);
         if (std::equal(value.begin(), value.end(), name.begin(), name.end())) return desc.id;
     }
-    std::fprintf(stderr, "--aspect expects 16:9, 16:10, 3:2, 4:3, or 5:4 (got %ls)\n", value.data());
+    std::fprintf(stderr, "--aspect expects 16:9, 16:10, 3:2, 4:3, or 5:4 (got %.*ls)\n", PrintLength(value), value.data());
     std::exit(2);
 }
 
@@ -81,7 +114,7 @@ vrr::core::TargetFaction ParseTargetFaction(std::wstring_view value) {
         const std::string_view name(desc.cliName);
         if (std::equal(value.begin(), value.end(), name.begin(), name.end())) return desc.id;
     }
-    std::fprintf(stderr, "--target-faction expects ct or t (got %ls)\n", value.data());
+    std::fprintf(stderr, "--target-faction expects ct or t (got %.*ls)\n", PrintLength(value), value.data());
     std::exit(2);
 }
 
@@ -89,7 +122,9 @@ SyncMode ParseSyncMode(std::wstring_view value) {
     if (value == L"vsync_off" || value == L"tearing") return SyncMode::Fixed_VSyncOff_Tearing;
     if (value == L"vsync_on") return SyncMode::Fixed_VSyncOn;
     if (value == L"fastsync") return SyncMode::Fixed_FastSync_Sim;
-    return SyncMode::VRR_VSyncOn;
+    if (value == L"vrr") return SyncMode::VRR_VSyncOn;
+    std::fprintf(stderr, "--sync-mode expects vrr, vsync_off, tearing, vsync_on, or fastsync (got %.*ls)\n", PrintLength(value), value.data());
+    std::exit(2);
 }
 
 const char* SyncModeName(SyncMode mode) {
@@ -102,33 +137,65 @@ const char* SyncModeName(SyncMode mode) {
     return "vrr";
 }
 
+uint64_t ParseUnsigned(std::wstring_view arg, std::wstring_view text) {
+    uint64_t value = 0;
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    for (wchar_t c : text) {
+        if (c < L'0' || c > L'9' || value > (max - static_cast<unsigned>(c - L'0')) / 10) {
+            std::fprintf(stderr, "%.*ls expects an ASCII unsigned decimal integer in range (got %.*ls)\n",
+                         PrintLength(arg), arg.data(), PrintLength(text), text.data());
+            std::exit(2);
+        }
+        value = value * 10 + static_cast<unsigned>(c - L'0');
+    }
+    return value;
+}
+
 Options ParseArgs(int argc, wchar_t** argv) {
     Options o;
+    std::set<std::wstring_view> seen;
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view arg = argv[i];
+        if (!seen.insert(arg).second) {
+            std::fprintf(stderr, "Duplicate argument: %.*ls\n", PrintLength(arg), arg.data());
+            std::exit(2);
+        }
         auto needValue = [&] {
             if (i + 1 >= argc || std::wstring_view(argv[i + 1]).empty() ||
                 std::wstring_view(argv[i + 1]).starts_with(L"--")) {
-                std::fwprintf(stderr, L"Missing value for %ls\n", arg.data());
+                std::fprintf(stderr, "Missing value for %.*ls\n", PrintLength(arg), arg.data());
                 std::exit(2);
             }
             return argv[++i];
         };
         auto number = [&](bool allowZero) {
-            const wchar_t* text = needValue();
+            const std::wstring_view text = needValue();
             wchar_t* end = nullptr;
-            const double n = std::wcstod(text, &end);
-            if (end == text || *end != L'\0' || !std::isfinite(n) || n < 0.0 || (!allowZero && n == 0.0)) {
-                std::fprintf(stderr, "Invalid %s number for %ls: %ls\n",
-                             allowZero ? "non-negative" : "positive", arg.data(), text);
+            errno = 0;
+            const double n = IsDecimal(text) ? std::wcstod(text.data(), &end) : 0;
+            if (!end || end != text.data() + text.size() || errno == ERANGE || !std::isfinite(n) ||
+                (!allowZero && n == 0.0)) {
+                std::fprintf(stderr, "Invalid %s number for %.*ls: %.*ls\n",
+                             allowZero ? "non-negative" : "positive", PrintLength(arg), arg.data(),
+                             PrintLength(text), text.data());
                 std::exit(2);
             }
             return n;
         };
-        if (arg == L"--self-test") o.selfTest = true;
+        const auto bounded = [&](double lo, double hi) {
+            const double n = number(false);
+            if (n < lo || n > hi) {
+                std::fprintf(stderr, "%.*ls expects a value in [%g, %g]\n", PrintLength(arg), arg.data(), lo, hi);
+                std::exit(2);
+            }
+            return n;
+        };
+        if (arg == L"--human-lock") o.humanLock = true;
+        else if (arg == L"--motion-seed") o.motionSeed = ParseUnsigned(arg, needValue());
+        else if (arg == L"--self-test") o.selfTest = true;
         else if (arg == L"--headless") o.headless = true;
         else if (arg == L"--hide-console") o.hideConsole = true;
-        else if (arg == L"--target-fps") o.targetFps = number(false);
+        else if (arg == L"--target-fps") o.targetFps = bounded(30.0, 1000.0);
         else if (arg == L"--interactive-seconds") o.interactiveSeconds = number(false);
         else if (arg == L"--fluctuation") {
             const std::wstring_view mode = needValue();
@@ -136,7 +203,7 @@ Options ParseArgs(int argc, wchar_t** argv) {
             else if (mode == L"async") o.fluctuation = vrr::core::FluctuationMode::Async;
             else if (mode == L"reflex") o.fluctuation = vrr::core::FluctuationMode::Reflex;
             else {
-                std::fprintf(stderr, "--fluctuation expects perfect, async, or reflex (got %ls)\n", mode.data());
+                std::fprintf(stderr, "--fluctuation expects perfect, async, or reflex (got %.*ls)\n", PrintLength(mode), mode.data());
                 std::exit(2);
             }
         }
@@ -152,15 +219,15 @@ Options ParseArgs(int argc, wchar_t** argv) {
             if (mode == L"near") o.lockTarget = vrr::core::MovingTargetId::Near5m;
             else if (mode == L"mid") o.lockTarget = vrr::core::MovingTargetId::Mid15m;
             else {
-                std::fprintf(stderr, "--lock-target expects near or mid (got %ls)\n", mode.data());
+                std::fprintf(stderr, "--lock-target expects near or mid (got %.*ls)\n", PrintLength(mode), mode.data());
                 std::exit(2);
             }
         } else if (arg == L"--target-speed") {
-            o.targetSpeed = std::clamp(number(false), 0.25, 4.0);
+            o.targetSpeed = bounded(0.25, 4.0);
         } else if (arg == L"--target-faction") {
             o.targetFaction = ParseTargetFaction(needValue());
         } else if (arg == L"--fov") {
-            o.cs2FovDeg = std::clamp(number(false), vrr::core::kCs2MinFovDeg, vrr::core::kCs2MaxFovDeg);
+            o.cs2FovDeg = bounded(core::kCs2MinFovDeg, core::kCs2MaxFovDeg);
         } else if (arg == L"--aspect") {
             o.aspectPreset = ParseAspectRatio(needValue());
         } else if (arg == L"--flick-target") {
@@ -168,32 +235,45 @@ Options ParseArgs(int argc, wchar_t** argv) {
             if (mode == L"near") o.flickTarget = vrr::core::MovingTargetId::Near5m;
             else if (mode == L"mid") o.flickTarget = vrr::core::MovingTargetId::Mid15m;
             else {
-                std::fprintf(stderr, "--flick-target expects near or mid (got %ls)\n", mode.data());
+                std::fprintf(stderr, "--flick-target expects near or mid (got %.*ls)\n", PrintLength(mode), mode.data());
                 std::exit(2);
             }
         } else if (arg == L"--flick-duration") {
-            o.flickDurationSec = std::clamp(number(false), 0.10, 3.00);
+            o.flickDurationSec = bounded(0.10, 3.00);
         } else if (arg == L"--flick-accel") {
-            o.flickAccelWeight = std::clamp(number(false), 0.25, 10.0);
+            o.flickAccelWeight = bounded(0.25, 10.0);
         } else if (arg == L"--flick-decel") {
-            o.flickDecelWeight = std::clamp(number(false), 0.25, 10.0);
+            o.flickDecelWeight = bounded(0.25, 10.0);
         } else if (arg == L"--gpu-load-ms") o.gpuLoadMs = number(true);
         else if (arg == L"--sync-mode") o.syncMode = ParseSyncMode(needValue());
         else if (arg == L"--lighting") {
-            o.lighting = std::wstring_view(needValue()) == L"dark" ? LightingPreset::DarkStress : LightingPreset::BrightNeutral;
-        } else if (arg == L"--width") o.width = _wtoi(needValue());
-        else if (arg == L"--height") o.height = _wtoi(needValue());
+            const std::wstring_view value = needValue();
+            if (value == L"dark") o.lighting = LightingPreset::DarkStress;
+            else if (value == L"bright") o.lighting = LightingPreset::BrightNeutral;
+            else {
+                std::fprintf(stderr, "--lighting expects bright or dark (got %.*ls)\n", PrintLength(value), value.data());
+                std::exit(2);
+            }
+        } else if (arg == L"--width" || arg == L"--height") {
+            const auto dimension = ParseUnsigned(arg, needValue());
+            if (dimension == 0 || dimension > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+                std::fprintf(stderr, "%.*ls expects a dimension in [1, %u]\n", PrintLength(arg), arg.data(),
+                             static_cast<unsigned>(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+                std::exit(2);
+            }
+            (arg == L"--width" ? o.width : o.height) = static_cast<int>(dimension);
+        }
         else if (arg == L"--low-latency") {
             const std::wstring_view mode = needValue();
             if (mode == L"off") o.latencyMode = LowLatencyMode::Off;
             else if (mode == L"on") o.latencyMode = LowLatencyMode::On;
             else if (mode == L"boost") o.latencyMode = LowLatencyMode::OnBoost;
             else {
-                std::fprintf(stderr, "--low-latency expects off, on, or boost (got %ls)\n", mode.data());
+                std::fprintf(stderr, "--low-latency expects off, on, or boost (got %.*ls)\n", PrintLength(mode), mode.data());
                 std::exit(2);
             }
         } else {
-            std::fprintf(stderr, "Unknown argument: %ls\n", arg.data());
+            std::fprintf(stderr, "Unknown argument: %.*ls\n", PrintLength(arg), arg.data());
             std::exit(2);
         }
     }
@@ -205,6 +285,35 @@ Options ParseArgs(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--lock-target and --flick-target cannot be combined\n");
         std::exit(2);
     }
+    const int tasks = static_cast<int>(o.selfTest) + static_cast<int>(!o.screenshotDir.empty()) +
+                      static_cast<int>(o.runSeconds > 0);
+    if (tasks > 1 || (o.interactiveSeconds > 0 && tasks != 0)) {
+        std::fprintf(stderr, "--self-test, --capture-screenshots, --run-seconds and --interactive-seconds are mutually exclusive\n");
+        std::exit(2);
+    }
+    if (o.motionSeed && !o.humanLock) {
+        std::fprintf(stderr, "--motion-seed requires --human-lock\n");
+        std::exit(2);
+    }
+    if (o.humanLock && (!o.lockTarget || o.flickTarget || o.selfTest || !o.screenshotDir.empty() ||
+                        seen.contains(L"--flick-duration") || seen.contains(L"--flick-accel") ||
+                        seen.contains(L"--flick-decel") || o.runSeconds > 600)) {
+        std::fprintf(stderr, "--human-lock requires passive --lock-target near/mid (timed up to 600s); incompatible with flick, self-test and screenshots\n");
+        std::exit(2);
+    }
+    if (o.headless && tasks == 0) {
+        std::fprintf(stderr, "--headless requires --run-seconds, --self-test, or --capture-screenshots\n");
+        std::exit(2);
+    }
+    if (!o.presentMonCsv.empty() && o.runSeconds <= 0.0) {
+        std::fprintf(stderr, "--presentmon-csv requires --run-seconds\n");
+        std::exit(2);
+    }
+    if (o.hitchMs > 0.0 && o.runSeconds <= 0.0) {
+        std::fprintf(stderr, "--hitch-ms requires --run-seconds\n");
+        std::exit(2);
+    }
+
     return o;
 }
 
@@ -217,11 +326,23 @@ class FrameRenderer {
 public:
     FrameRenderer(Dx12Context& ctx, Win32Window& window, ShootingRangeScene& scene,
                   OslttFlashOverlay& overlay, SyntheticGpuLoad& load, ILowLatencyBackend& backend,
-                  double flashIntervalMs, std::optional<vrr::core::MovingTargetId> lockTarget,
+                  double flashIntervalMs, std::optional<core::LockPlan> lockPlan,
                   double targetSpeed, std::optional<vrr::core::FlickDemoParams> flickParams = std::nullopt)
         : ctx_(ctx), window_(window), scene_(scene), overlay_(overlay), load_(load), backend_(backend),
-          flashIntervalMs_(flashIntervalMs), lockTarget_(lockTarget), targetSpeed_(targetSpeed),
+          flashIntervalMs_(flashIntervalMs), lockPlan_(std::move(lockPlan)), targetSpeed_(targetSpeed),
           flickParams_(flickParams) {}
+
+    void LogLockProbe(FILE* log, uint64_t seed) const {
+        if (!lockPlan_) return;
+        constexpr core::TimeNs probe = 1'575'000'000;
+        const auto& plan = *lockPlan_;
+        const auto s = core::QueryLock(plan, probe);
+        const size_t count = plan.curve ? plan.curve->grid.size() : 0;
+        std::fprintf(log, "lockStyle=%s seed=%llu pairSeed=%llu sampleCount=%zu T_ns=%lld phase=%s yaw=%.9f pitch=%.9f yawError=%.9f pitchError=%.9f\n",
+            core::LockStyleName(plan.style).data(), static_cast<unsigned long long>(seed),
+            static_cast<unsigned long long>(plan.pairSeed), count, static_cast<long long>(probe),
+            core::LockPhaseName(s.phase).data(), s.yawDeg, s.pitchDeg, s.yawError, s.pitchError);
+    }
 
     uint32_t Render(double timeSec, InteractiveLab* lab = nullptr, bool forceFlash = false) {
         const uint32_t slot = RecordAndSubmit(timeSec, FrameOutput::Present, forceFlash, lab);
@@ -238,8 +359,8 @@ public:
     }
 
     bool Capture(double timeSec, bool forceFlash, const std::filesystem::path& path, std::string* outError,
-                 InteractiveLab& lab) {
-        RecordAndSubmit(timeSec, FrameOutput::Readback, forceFlash, &lab);
+                 InteractiveLab& lab, std::optional<DemoLockProbe>* probe = nullptr) {
+        RecordAndSubmit(timeSec, FrameOutput::Readback, forceFlash, &lab, probe);
         ctx_.WaitForGpuIdle();
         const bool ok = FrameReadbackExporter::ExportBackBufferToPng(ctx_, PathUtf8(path), outError);
         ctx_.PrepareReadbackForPresent();
@@ -248,7 +369,8 @@ public:
     }
 
 private:
-    uint32_t RecordAndSubmit(double timeSec, FrameOutput output, bool forceFlash, InteractiveLab* lab) {
+    uint32_t RecordAndSubmit(double timeSec, FrameOutput output, bool forceFlash, InteractiveLab* lab,
+                             std::optional<DemoLockProbe>* probe = nullptr) {
         ++frameId_;
         const auto started = lab ? Clock::now() : Clock::time_point{};
         backend_.BeginFrameSleep(frameId_);
@@ -260,12 +382,12 @@ private:
         const auto now = Clock::now();
         const double nowMs = std::chrono::duration<double, std::milli>(now - start_).count();
         if (lab) {
-            timeSec += std::chrono::duration<double>(now - started).count();
+            if (output != FrameOutput::Readback) timeSec += std::chrono::duration<double>(now - started).count();
             lab->PrepareFrame(timeSec, input);
         }
         const double sceneTime = lab ? lab->SceneTime(timeSec) : timeSec * targetSpeed_;
         const bool optical = !lab || lab->AllowsOpticalOverlay();
-        const bool flashAllowed = optical && (lab ? lab->AllowsFlashTrigger() : !flickParams_);
+        const bool flashAllowed = optical && (lab ? lab->AllowsFlashTrigger() : !flickParams_ && (!lockPlan_ || lockPlan_->style == core::LockStyle::Perfect));
         overlay_.BeginFrame(nowMs);
         if (flashAllowed) {
             const bool periodicFlash = flashIntervalMs_ > 0.0 && nowMs >= nextFlashMs_;
@@ -280,7 +402,7 @@ private:
 
         backend_.MarkSimulationStart(frameId_);
         if (!lab) {
-            if (!flickParams_ && !lockTarget_) {
+            if (!flickParams_ && !lockPlan_) {
                 constexpr double degreesPerCount = 0.05;
                 camera_.yawDeg = std::remainder(camera_.yawDeg + input.dx * degreesPerCount, 360.0);
                 camera_.pitchDeg = std::clamp(camera_.pitchDeg - input.dy * degreesPerCount, -85.0, 85.0);
@@ -297,19 +419,25 @@ private:
             ctx_.ClearBackBufferBlack();
         } else {
             SceneCameraInput cam = camera_;
+            std::optional<core::LockedTarget> locked;
             if (lab) {
-                cam = lab->Camera(sceneTime);
+                cam = lab->Camera(timeSec, &locked, probe);
             } else if (flickParams_) {
                 cam = {};
                 if (timeSec > flickParams_->preHoldSec) {
                     const auto sample = vrr::core::EvaluateFlickAtMoveTime(*flickParams_, timeSec - flickParams_->preHoldSec);
                     cam = {sample.yawDeg, sample.pitchDeg, 0.0, 0.0};
                 }
-            } else if (lockTarget_) {
-                const auto lock = vrr::core::ComputeCameraLookAtTarget(0.0, 0.0, *lockTarget_, sceneTime);
+            } else if (lockPlan_) {
+                const auto lock = core::QueryLock(*lockPlan_, core::ToTimeNs(timeSec));
                 cam = {lock.yawDeg, lock.pitchDeg, 0.0, 0.0};
+                locked = core::LockedTarget{lockPlan_->track.spec.id, lock.target};
             }
-            scene_.Render(ctx_, cam, sceneTime);
+            scenePlan_.eyeX = cam.moveOffsetX;
+            scenePlan_.eyeZ = cam.moveOffsetZ;
+            scenePlan_.meshHeadCenterY = scene_.GetMeshHeadCenterY();
+            const auto sample = core::SampleScene(scenePlan_, core::ToTimeNs(sceneTime), {}, locked ? &*locked : nullptr);
+            scene_.Render(ctx_, cam, sceneTime, sample);
             if (load_.IsEnabled()) load_.RecordLoadPass(ctx_, slot);
             if (optical) {
                 using DrawMode = OslttFlashOverlay::DrawMode;
@@ -337,7 +465,8 @@ private:
     SyntheticGpuLoad& load_;
     ILowLatencyBackend& backend_;
     const double flashIntervalMs_;
-    const std::optional<vrr::core::MovingTargetId> lockTarget_;
+    const std::optional<core::LockPlan> lockPlan_;
+    core::ScenePlan scenePlan_ = core::MakeLegacyScene();
     const double targetSpeed_;
     const std::optional<vrr::core::FlickDemoParams> flickParams_;
     const Clock::time_point start_ = Clock::now();
@@ -470,6 +599,8 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         LightingPreset preset;
         InteractiveLab::ScreenshotSetup setup;
         bool flash = false;
+        double timeSec = 1.233;
+        std::optional<core::LockPhase> phase;
     };
     constexpr auto nearTarget = vrr::core::MovingTargetId::Near5m;
     const Shot shots[] = {
@@ -497,6 +628,10 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
           .blindCameraMode = BlindCameraMode::HeadTrack}},
         {"m57_blind_countdown_leftmost.png", LightingPreset::BrightNeutral, {.blindCountdownPreview = true}},
         {"m57_blind_headtrack_hud.png", LightingPreset::BrightNeutral, {.blindHeadTrackPreview = true}},
+        {"m61_hold.png", LightingPreset::BrightNeutral,
+         {.lockTarget = nearTarget, .crosshairOnly = true, .humanLock = true}, false, 1.575, core::LockPhase::Hold},
+        {"m61_catch.png", LightingPreset::BrightNeutral,
+         {.lockTarget = nearTarget, .crosshairOnly = true, .humanLock = true}, false, 1.755, core::LockPhase::CatchDecel},
     };
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {
@@ -513,10 +648,23 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         }
         const auto path = opt.screenshotDir / shot.name;
         std::string error;
-        if (!frames.Capture(1.233, shot.flash, path, &error, lab)) {
+        std::optional<DemoLockProbe> probe;
+        if (!frames.Capture(shot.timeSec, shot.flash, path, &error, lab, shot.phase ? &probe : nullptr)) {
             std::fprintf(stderr, "Capture %s failed: %s\n", shot.name, error.c_str());
             allOk = false;
             continue;
+        }
+        if (shot.phase) {
+            if (!probe || probe->sample.phase != *shot.phase || probe->elapsed != core::ToTimeNs(shot.timeSec)) {
+                std::fprintf(stderr, "Unexpected HumanLock phase or time in %s\n", shot.name);
+                allOk = false;
+            }
+            if (probe) {
+                const auto& sample = probe->sample;
+                std::fprintf(log, "%s T_ns=%lld phase=%s yaw=%.9f yawError=%.9f pitchError=%.9f\n", shot.name,
+                    static_cast<long long>(probe->elapsed), core::LockPhaseName(sample.phase).data(),
+                    sample.yawDeg, sample.yawError, sample.pitchError);
+            }
         }
         const auto bytes = std::filesystem::file_size(path, ec);
         if (ec || bytes == 0) {
@@ -554,6 +702,7 @@ Json FinishPresentMon(vrr::core::PresentMonSession& session, const std::filesyst
 
 bool RunTimed(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, SyntheticGpuLoad& load,
               ILowLatencyBackend& backend, const Options& opt, FILE* log, Json& captureSummary) {
+    frames.LogLockProbe(log, opt.motionSeed.value_or(core::kDemoMotionSeed));
     const bool loadReady = opt.gpuLoadMs <= 0.0 || CalibrateGpuLoad(ctx, window, frames, load, opt.gpuLoadMs);
     load.SetEnabled(opt.gpuLoadMs > 0.0 && loadReady);
     if (window.ShouldQuit()) return loadReady;
@@ -641,19 +790,18 @@ int wmain(int argc, wchar_t** argv) {
     const auto opt = ParseArgs(argc, argv);
     const bool showWindow = !opt.selfTest && opt.screenshotDir.empty() && !opt.headless;
     const bool interactive = showWindow && opt.runSeconds <= 0.0;
-    if (opt.headless && !opt.selfTest && opt.screenshotDir.empty() && opt.runSeconds <= 0.0) {
-        std::fprintf(stderr, "--headless requires --run-seconds, --self-test, or --capture-screenshots\n");
-        return 2;
+    std::optional<core::LockPlan> timedLock;
+    if (!interactive && opt.lockTarget && opt.runSeconds > 0) {
+        try {
+            timedLock = core::MakeLockPlan(core::LegacySine(*opt.lockTarget, opt.targetSpeed),
+                opt.humanLock ? core::LockStyle::HumanLockV1 : core::LockStyle::Perfect,
+                core::MotionPairSeed(opt.motionSeed.value_or(core::kDemoMotionSeed)),
+                opt.humanLock ? core::DemoBakeDuration(opt.runSeconds) : 0);
+        } catch (const std::invalid_argument& ex) {
+            std::fprintf(stderr, "Cannot compile --lock-target plan: %s\n", ex.what());
+            return 1;
+        }
     }
-    if (!opt.presentMonCsv.empty() && opt.runSeconds <= 0.0) {
-        std::fprintf(stderr, "--presentmon-csv requires --run-seconds\n");
-        return 2;
-    }
-    if (opt.hitchMs > 0.0 && opt.runSeconds <= 0.0) {
-        std::fprintf(stderr, "--hitch-ms requires --run-seconds\n");
-        return 2;
-    }
-
     AdapterInfo desktop;
     std::string error;
     if (!Dx12Context::QueryBestPhysicalAdapter(desktop, error)) {
@@ -705,7 +853,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    FrameRenderer frames(ctx, window, scene, overlay, load, *backend, opt.flashIntervalMs, opt.lockTarget,
+    FrameRenderer frames(ctx, window, scene, overlay, load, *backend, opt.flashIntervalMs, std::move(timedLock),
                          opt.targetSpeed, opt.flickTarget ? std::optional<vrr::core::FlickDemoParams>(
                                                                vrr::core::FlickDemoParams{
                                                                    *opt.flickTarget, opt.flickDurationSec,
@@ -727,7 +875,7 @@ int wmain(int argc, wchar_t** argv) {
             if (!window.ShouldQuit()) {
                 lab.ConfigureInitialProjection(opt.cs2FovDeg, opt.aspectPreset);
                 lab.ConfigureInitialTargetFaction(opt.targetFaction);
-                lab.ConfigureInitialTargetLock(opt.lockTarget, opt.targetSpeed);
+                lab.ConfigureInitialTargetLock(opt.lockTarget, opt.targetSpeed, opt.humanLock, opt.motionSeed);
                 if (opt.flickTarget) {
                     lab.ConfigureInitialFlick(opt.flickTarget, opt.flickDurationSec, opt.flickAccelWeight,
                                               opt.flickDecelWeight);

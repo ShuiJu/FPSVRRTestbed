@@ -149,10 +149,13 @@ void InteractiveLab::ConfigureInitialTargetFaction(core::TargetFaction faction) 
     scene_.SetTargetFaction(faction);
 }
 
-void InteractiveLab::ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale) {
+void InteractiveLab::ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale,
+                                                bool human, std::optional<uint64_t> seed) {
     state_.targetLock.speedScale = std::clamp(speedScale, 0.25, 4.0);
     if (!target) return;
     state_.targetLock.target = *target;
+    state_.targetLock.human = human;
+    state_.targetLock.motionSeed = seed;
     state_.targetLock.enabled = true;
     state_.uiCameraMode = ui::UiCameraMode::TargetLock;
     motion_.Apply(state_, {}, 0.0);
@@ -196,10 +199,15 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     if (motion_.IsTargetLockActive()) motion_.Apply(state_, {}, 0.0);
     motion_.Apply(state_, {.stopScore = true, .stopFlick = true}, 0.0);
     state_.flick = {};
+    state_.targetLock.human = false;
+    state_.targetLock.motionSeed.reset();
+    state_.targetLock.speedDraft.reset();
+    state_.targetLock.status.clear();
     state_.targetLock.target = setup.lockTarget.value_or(core::MovingTargetId::Near5m);
     auto lockTarget = setup.lockTarget;
     if (!lockTarget && state_.uiCameraMode == ui::UiCameraMode::TargetLock) lockTarget = state_.targetLock.target;
-    ConfigureInitialTargetLock(lockTarget, setup.targetSpeedScale);
+    ConfigureInitialTargetLock(lockTarget, setup.targetSpeedScale, setup.humanLock,
+                               setup.humanLock ? std::optional<uint64_t>(42) : std::nullopt);
     if (setup.landedFlickTarget) {
         state_.uiCameraMode = ui::UiCameraMode::SingleFlick;
         state_.flick.target = *setup.landedFlickTarget;
@@ -598,15 +606,16 @@ bool InteractiveLab::AllowsOpticalOverlay() const {
 
 bool InteractiveLab::AllowsFlashTrigger() const {
     return motion_.ActivePreset() == nullptr && AllowsOpticalOverlay() &&
-           !motion_.IsFlickActive() && !screenshotCrosshairOnly_;
+           !motion_.IsFlickActive() && !motion_.IsHumanLockActive() && !screenshotCrosshairOnly_;
 }
 
 double InteractiveLab::SceneTime(double normalTimeSec) const {
     return motion_.SceneTime(normalTimeSec);
 }
 
-render::SceneCameraInput InteractiveLab::Camera(double sceneTimeSec) const {
-    return motion_.Camera(sceneTimeSec);
+render::SceneCameraInput InteractiveLab::Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked,
+                                                std::optional<DemoLockProbe>* probe) const {
+    return motion_.Camera(normalTimeSec, locked, probe);
 }
 
 render::SceneCameraInput InteractiveLab::Camera() const { return motion_.Camera(); }
@@ -671,7 +680,7 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
     }
     const bool gpu = calibratedGpu_ && (preset ? !compareFps && preset->gpuBound : (!rawReplay && state_.wave.gpuBound));
 
-    const auto pose = motion_.Camera(SceneTime(timeSec));
+    const auto pose = motion_.Camera(timeSec);
     auto& tab = state_.wave;
     double interval = 0.0;
     if (playBlind) {

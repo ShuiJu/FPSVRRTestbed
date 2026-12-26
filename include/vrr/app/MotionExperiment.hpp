@@ -10,6 +10,11 @@
 
 namespace vrr::app {
 
+struct DemoLockProbe {
+    core::TimeNs elapsed;
+    core::LockSample sample;
+};
+
 enum class FlickPhase { Idle, PreHold, Moving, PostHold, Finished };
 
 class MotionExperiment {
@@ -40,13 +45,15 @@ public:
     std::optional<core::SyncMode> StimulusSync() const;
     std::optional<double> StimulusTargetFps() const;
     std::optional<bool> StimulusUsesTestCondition() const;
-    render::SceneCameraInput Camera(double sceneTimeSec) const;
-    render::SceneCameraInput Camera() const { return Camera(lastSceneTimeSec_); }
+    render::SceneCameraInput Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked = nullptr,
+                                    std::optional<DemoLockProbe>* probe = nullptr) const;
+    render::SceneCameraInput Camera() const { return Camera(lastNormalTimeSec_); }
     double SceneTime(double normalTimeSec) const;
     uint64_t StimulusEpoch() const;
     const std::vector<core::TrialSpec>& BlindTrials() const { return blind_.GetTrials(); }
     const core::BlindSessionExportMeta& LastBlindMeta() const { return lastBlindMeta_; }
     bool IsTargetLockActive() const { return targetLockEnabled_; }
+    bool IsHumanLockActive() const { return targetLockEnabled_ && lockPlan_.style == core::LockStyle::HumanLockV1; }
     bool IsFlickActive() const {
         return flickPhase_ == FlickPhase::PreHold || flickPhase_ == FlickPhase::Moving ||
                flickPhase_ == FlickPhase::PostHold;
@@ -71,7 +78,7 @@ private:
     double BlindHeadTrackRmsErrDeg() const;
     void SyncBlindState(ui::BlindTabState& state) const;
     void SetTargetLockEnabled(ui::ConsoleState& state, bool enabled, double nowSec);
-    void DisableTargetLockInternal(double sceneTimeSec);
+    void DisableTargetLockInternal(double normalTimeSec);
     void StartFlick(ui::ConsoleState& state, double nowSec);
     void StopFlick(ui::ConsoleState& state);
     void CancelFlick(ui::ConsoleState& state);
@@ -102,11 +109,21 @@ private:
     bool targetLockEnabled_ = false;
     core::MovingTargetId lockTarget_ = core::MovingTargetId::Near5m;
     double targetSpeedScale_ = 1.0;
+    core::LockPlan lockPlan_;
+    std::optional<core::LockPlan> blindLockPlan_;
+    bool blindHuman_ = false;
+    uint64_t blindMotionSeed_ = core::kDemoMotionSeed;
+    void UpdateLockPlan(ui::TargetLockState& state, bool entering = false);
+    void BakeBlindLock();
+    core::TimeNs DemoElapsed(double normalTimeSec) const;
+    core::LockSample QueryDemoLock(core::TimeNs elapsed) const;
     double lockEyeX_ = 0.0;
     double lockEyeZ_ = 0.0;
     double lastLockedYawDeg_ = 0.0;
     double lastLockedPitchDeg_ = 0.0;
     double targetAnimTimeSec_ = 0.0;
+    double demoElapsedSec_ = 0.0;
+    double lastNormalTimeSec_ = 0.0;
     std::optional<double> lastTargetTickSec_;
     double lastSceneTimeSec_ = 0.0;
     bool deterministicSceneTime_ = false;

@@ -154,9 +154,59 @@ void MotionExperiment::SetDeterministicSceneTime(bool enabled) {
     lastTargetTickSec_.reset();
 }
 
-void MotionExperiment::DisableTargetLockInternal(double sceneTimeSec) {
+void MotionExperiment::UpdateLockPlan(ui::TargetLockState& state, bool entering) {
+    const auto style = state.human ? core::LockStyle::HumanLockV1 : core::LockStyle::Perfect;
+    const uint64_t pair = core::MotionPairSeed(state.motionSeed.value_or(core::kDemoMotionSeed));
+    const auto& spec = lockPlan_.track.spec;
+    const bool samePlan = spec.kind == core::PathKind::LegacySine && spec.id == lockTarget_ &&
+        spec.speed == targetSpeedScale_ && lockPlan_.style == style && lockPlan_.pairSeed == pair &&
+        lockPlan_.params.eyeX == lockEyeX_ && lockPlan_.params.eyeZ == lockEyeZ_;
+    if (samePlan && !entering) return;
+    core::HumanParams params;
+    params.eyeX = lockEyeX_;
+    params.eyeZ = lockEyeZ_;
+    try {
+        if (state.human) {
+            if (!samePlan) {
+                lockPlan_ = core::MakeLockPlan(core::LegacySine(lockTarget_, targetSpeedScale_), style, pair,
+                                               core::DemoBakeDuration(), params);
+            }
+            targetAnimTimeSec_ = 0;
+            state.status = "HumanLockV1：固定眼位。60 秒结束时将从头循环。";
+        } else {
+            if (!entering && lockPlan_.curve) state.status = "已解除拟人锁，当前为完美锁定。";
+            // Preserve the visible phase when switching speed or entering perfect lock.
+            const auto epoch = deterministicSceneTime_ ? 0 : core::ToTimeNs(targetAnimTimeSec_);
+            lockPlan_ = core::MakeLockPlan(core::LegacySine(lockTarget_, targetSpeedScale_, epoch), style, pair, 0, params);
+        }
+        demoElapsedSec_ = 0;
+    } catch (const std::invalid_argument& ex) {
+        state.human = false;
+        state.enabled = false;
+        targetLockEnabled_ = false;
+        state.status = std::string("拟人锁计划不可用，已解除：") + ex.what();
+    }
+}
+
+core::TimeNs MotionExperiment::DemoElapsed(double normalTimeSec) const {
+    return core::ToTimeNs(deterministicSceneTime_ ? normalTimeSec : demoElapsedSec_);
+}
+
+core::LockSample MotionExperiment::QueryDemoLock(core::TimeNs elapsed) const {
+    return core::QueryLock(lockPlan_, elapsed);
+}
+
+void MotionExperiment::BakeBlindLock() {
+    blindLockPlan_.reset();
+    if (blindCameraMode_ != core::BlindCameraMode::TargetLock) return;
+    const auto style = blindHuman_ ? core::LockStyle::HumanLockV1 : core::LockStyle::Perfect;
+    blindLockPlan_ = core::MakeLockPlan(core::LegacySine(blindTarget_, blindTargetSpeedScale_), style,
+        blind_.GetCurrentTrial()->pairSeed, core::ToTimeNs(BlindSegmentDuration()));
+}
+
+void MotionExperiment::DisableTargetLockInternal(double normalTimeSec) {
     if (!targetLockEnabled_) return;
-    const auto lock = core::ComputeCameraLookAtTarget(lockEyeX_, lockEyeZ_, lockTarget_, sceneTimeSec);
+    const auto lock = QueryDemoLock(DemoElapsed(normalTimeSec));
     lastLockedYawDeg_ = lock.yawDeg;
     lastLockedPitchDeg_ = lock.pitchDeg;
     auto& cam = freeAim_ ? freeCamera_ : scoreCamera_;
@@ -180,16 +230,18 @@ void MotionExperiment::SetTargetLockEnabled(ui::ConsoleState& state, bool enable
         lastTargetTickSec_.reset();
         targetLockEnabled_ = true;
         state.targetLock.enabled = true;
+        UpdateLockPlan(state.targetLock, true);
+        if (!targetLockEnabled_) return;
         const double sceneTime = SceneTime(nowSec);
-        const auto lock = core::ComputeCameraLookAtTarget(lockEyeX_, lockEyeZ_, lockTarget_, sceneTime);
+        const auto lock = QueryDemoLock(DemoElapsed(nowSec));
         lastLockedYawDeg_ = lock.yawDeg;
         lastLockedPitchDeg_ = lock.pitchDeg;
         lastSceneTimeSec_ = sceneTime;
-        state.targetLock.liveTargetX = lock.targetPos.x;
+        state.targetLock.liveTargetX = lock.target.head.x;
         state.targetLock.liveYawDeg = lock.yawDeg;
         state.targetLock.livePitchDeg = lock.pitchDeg;
     } else if (!enabled && targetLockEnabled_) {
-        DisableTargetLockInternal(lastSceneTimeSec_);
+        DisableTargetLockInternal(lastNormalTimeSec_);
         state.targetLock.enabled = false;
     } else {
         state.targetLock.enabled = targetLockEnabled_;
@@ -199,7 +251,7 @@ void MotionExperiment::SetTargetLockEnabled(ui::ConsoleState& state, bool enable
 void MotionExperiment::StartFlick(ui::ConsoleState& state, double nowSec) {
     if (state.score.recording) FinishRecording(state.score, nowSec);
     if (targetLockEnabled_) {
-        DisableTargetLockInternal(SceneTime(nowSec));
+        DisableTargetLockInternal(nowSec);
     }
     targetLockEnabled_ = false;
     state.targetLock.enabled = false;
@@ -265,6 +317,7 @@ void MotionExperiment::AdvanceFlick(ui::ConsoleState& state, double nowSec) {
 }
 
 void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& actions, double nowSec) {
+    lastNormalTimeSec_ = nowSec;
     auto& blind = state.blind;
     if (activePreset_) {
         if (actions.abortBlind) {
@@ -276,6 +329,12 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
                    blind_.SubmitResponse(blind.choice, blind.ratingA, blind.ratingB)) {
             ClearVote(blind);
             if (blind_.StartNextTrial()) {
+                try { BakeBlindLock(); }
+                catch (const std::invalid_argument& ex) {
+                    blind_ = {};
+                    activePreset_.reset();
+                    blind.status = std::string("拟人锁计划不可用，已中止盲测：") + ex.what();
+                }
                 blindTickSec_ = nowSec;
             } else {
                 blind.result = blind_.Analyze();
@@ -292,6 +351,15 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
     state.targetLock.target = lockTarget_;
     state.targetLock.speedScale = targetSpeedScale_;
 
+    const bool incompatible = actions.triggerFlick || actions.playScore || actions.recordScore ||
+        (targetLockEnabled_ && !state.targetLock.enabled && !actions.startBlind) ||
+        (actions.startBlind && blind.cameraMode != core::BlindCameraMode::TargetLock);
+    const bool releasedHuman = state.targetLock.human && incompatible;
+    if (releasedHuman) {
+        state.targetLock.human = false;
+        state.targetLock.status = "已解除拟人锁：当前任务不支持被动拟人刺激。";
+        if (actions.triggerFlick || actions.playScore || actions.recordScore) state.targetLock.enabled = false;
+    }
     if (actions.startBlind) {
         const bool compareFps = blind.comparisonKind == core::BlindComparisonKind::FrameRate;
         if (compareFps) {
@@ -318,16 +386,24 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
         const auto& preset = *ActivePreset();
         const int catchRounds = static_cast<int>(std::lround(blind.totalRounds * core::BlindTestController::kCatchTrialRatio));
         const uint32_t seed = static_cast<uint32_t>(std::random_device{}());
+        blindHuman_ = state.targetLock.human && blind.cameraMode == core::BlindCameraMode::TargetLock;
+        if (blindHuman_) {
+            if (state.targetLock.motionSeed) blindMotionSeed_ = *state.targetLock.motionSeed;
+            else {
+                std::random_device random;
+                blindMotionSeed_ = (static_cast<uint64_t>(random()) << 32) | random();
+            }
+        } else blindMotionSeed_ = core::kDemoMotionSeed;
         blindComparisonKind_ = blind.comparisonKind;
         blindFpsSharedSync_ = blind.fpsSharedSync;
         blindFpsFluctuation_ = blind.fpsFluctuationMode;
         if (compareFps) {
             blind_.ConfigureFrameRateSession(blind.protocol, blind.totalRounds - catchRounds,
                                              blindFpsSharedSync_, blind.fpsTest, blind.fpsRef,
-                                             core::StabilityPreset::TightJitter, seed);
+                                             core::StabilityPreset::TightJitter, seed, blindMotionSeed_);
         } else {
             blind_.ConfigureSession(blind.protocol, blind.totalRounds - catchRounds,
-                                    preset.modeA, preset.modeB, preset.stability, seed);
+                                    preset.modeA, preset.modeB, preset.stability, seed, blindMotionSeed_);
         }
         blindTestFps_ = blind_.GetTestFps();
         blindRefFps_ = blind_.GetReferenceFps();
@@ -343,11 +419,21 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
         blindTargetFaction_ = state.projection.targetFaction;
         blind.result.reset();
         blind.regression.reset();
-        blind.status = "盲测进行中。";
+        try { BakeBlindLock(); }
+        catch (const std::invalid_argument& ex) {
+            blind_ = {};
+            activePreset_.reset();
+            blind.status = std::string("拟人锁计划不可用，无法开始：") + ex.what();
+            return;
+        }
+        blind.status = releasedHuman ? "已解除拟人锁：此任务不兼容。盲测进行中。" : "盲测进行中。";
         ClearVote(blind);
         lastBlindMeta_ = {};
         lastBlindMeta_.protocol = blind.protocol;
         lastBlindMeta_.seed = seed;
+        lastBlindMeta_.lockStyle = blindHuman_ ? core::LockStyle::HumanLockV1 : core::LockStyle::Perfect;
+        lastBlindMeta_.lockVersion = blindHuman_ ? core::kHumanLockVersion : 0;
+        lastBlindMeta_.motionSeed = blindMotionSeed_;
         lastBlindMeta_.displayHz = displayHz_;
         lastBlindMeta_.stimulusDurationSec = BlindSegmentDuration();
         lastBlindMeta_.presetName = compareFps ? "帧率对比" : preset.name;
@@ -401,16 +487,18 @@ void MotionExperiment::Apply(ui::ConsoleState& state, const ui::ConsoleActions& 
     if (state.targetLock.enabled != targetLockEnabled_) {
         SetTargetLockEnabled(state, state.targetLock.enabled, nowSec);
     } else if (targetLockEnabled_) {
-        const auto lock = core::ComputeCameraLookAtTarget(lockEyeX_, lockEyeZ_, lockTarget_, SceneTime(nowSec));
+        UpdateLockPlan(state.targetLock);
+        if (!targetLockEnabled_) return;
+        const auto lock = QueryDemoLock(DemoElapsed(nowSec));
         lastLockedYawDeg_ = lock.yawDeg;
         lastLockedPitchDeg_ = lock.pitchDeg;
-        state.targetLock.liveTargetX = lock.targetPos.x;
+        state.targetLock.liveTargetX = lock.target.head.x;
         state.targetLock.liveYawDeg = lock.yawDeg;
         state.targetLock.livePitchDeg = lock.pitchDeg;
     }
 
     if (targetLockEnabled_ && (actions.playScore || actions.recordScore)) {
-        DisableTargetLockInternal(SceneTime(nowSec));
+        DisableTargetLockInternal(nowSec);
         state.targetLock.enabled = false;
     }
     ApplyScore(state.score, actions, nowSec);
@@ -531,17 +619,19 @@ void MotionExperiment::ReadInput(ui::ScoreTabState& state, double nowSec, const 
         }
     } else if (triggerScore && scorePlayer_.GetState() != PlaybackState::Countdown &&
                scorePlayer_.GetState() != PlaybackState::Playing) {
-        if (targetLockEnabled_) DisableTargetLockInternal(SceneTime(nowSec));
+        if (targetLockEnabled_) DisableTargetLockInternal(nowSec);
         flickPhase_ = FlickPhase::Idle;
         StartScore(state, nowSec);
     }
 
     if (targetLockEnabled_) {
-        if (lastLiveInputSec_) {
+        if (lastLiveInputSec_ && lockPlan_.style == core::LockStyle::Perfect) {
             render::SceneCameraInput cam{lastLockedYawDeg_, lastLockedPitchDeg_, lockEyeX_, lockEyeZ_};
             MoveCamera(cam, liveWasd_, nowSec - *lastLiveInputSec_, lastLockedYawDeg_);
             lockEyeX_ = cam.moveOffsetX;
             lockEyeZ_ = cam.moveOffsetZ;
+            lockPlan_.params.eyeX = lockEyeX_;
+            lockPlan_.params.eyeZ = lockEyeZ_;
         }
         lastLiveInputSec_ = nowSec;
         liveWasd_ = wasd;
@@ -572,17 +662,37 @@ void MotionExperiment::SnapBlindHeadTrackCameraToTarget() {
 }
 
 void MotionExperiment::Advance(ui::ConsoleState& state, double nowSec) {
+    lastNormalTimeSec_ = nowSec;
     lockTarget_ = ClampTargetId(state.targetLock.target);
     targetSpeedScale_ = ClampTargetSpeed(state.targetLock.speedScale);
     state.targetLock.target = lockTarget_;
     state.targetLock.speedScale = targetSpeedScale_;
+
+    if (targetLockEnabled_ && !activePreset_ && state.targetLock.enabled) UpdateLockPlan(state.targetLock);
+    if (!targetLockEnabled_ && state.targetLock.human && IsScorePlaying()) {
+        state.targetLock.human = false;
+        state.targetLock.status = "已解除拟人锁：乐谱回放不支持被动拟人刺激。";
+    }
 
     const auto playback = scorePlayer_.GetState();
     const bool playingScore = playback == PlaybackState::Countdown || playback == PlaybackState::Playing;
     if (!activePreset_ && !playingScore && !deterministicSceneTime_) {
         if (lastTargetTickSec_) {
             const double dt = nowSec - *lastTargetTickSec_;
-            if (std::isfinite(dt) && dt > 0.0) targetAnimTimeSec_ += dt * targetSpeedScale_;
+            if (std::isfinite(dt) && dt > 0.0) {
+                if (targetLockEnabled_) demoElapsedSec_ += dt;
+                else targetAnimTimeSec_ += dt * targetSpeedScale_;
+            }
+        }
+        if (targetLockEnabled_) {
+            if (lockPlan_.curve && DemoElapsed(nowSec) >= lockPlan_.curve->duration) {
+                const double period = core::Seconds(lockPlan_.curve->duration);
+                demoElapsedSec_ = std::fmod(demoElapsedSec_, period);
+                // Rounding may reach duration half a nanosecond before the double clock does.
+                if (DemoElapsed(nowSec) >= lockPlan_.curve->duration) demoElapsedSec_ = 0;
+                state.targetLock.status = "拟人锁已从头循环；每轮 60 秒（固定眼位）。";
+            }
+            targetAnimTimeSec_ = SceneTime(nowSec);
         }
         lastTargetTickSec_ = nowSec;
     } else {
@@ -599,10 +709,10 @@ void MotionExperiment::Advance(ui::ConsoleState& state, double nowSec) {
     lastSceneTimeSec_ = SceneTime(nowSec);
 
     if (targetLockEnabled_ && !activePreset_) {
-        const auto lock = core::ComputeCameraLookAtTarget(lockEyeX_, lockEyeZ_, lockTarget_, lastSceneTimeSec_);
+        const auto lock = QueryDemoLock(DemoElapsed(nowSec));
         lastLockedYawDeg_ = lock.yawDeg;
         lastLockedPitchDeg_ = lock.pitchDeg;
-        state.targetLock.liveTargetX = lock.targetPos.x;
+        state.targetLock.liveTargetX = lock.target.head.x;
         state.targetLock.liveYawDeg = lock.yawDeg;
         state.targetLock.livePitchDeg = lock.pitchDeg;
     }
@@ -659,8 +769,13 @@ void MotionExperiment::AimBlindHeadTrackAtTarget(double sceneTimeSec) {
 }
 
 core::HeadTrackingSample MotionExperiment::SampleBlindHeadTrack(double sceneTimeSec) const {
-    return core::EvaluateHeadTrackingSample(0.0, 0.0, headTrackCamera_.yawDeg, headTrackCamera_.pitchDeg,
-                                            blindTarget_, sceneTimeSec);
+    static const auto plan = core::MakeLegacyScene();
+    const auto scene = core::SampleScene(plan, core::ToTimeNs(sceneTimeSec));
+    const auto& target = scene.moving[static_cast<size_t>(blindTarget_)];
+    auto sample = core::EvaluateHeadTrackingSample(0, 0, headTrackCamera_.yawDeg, headTrackCamera_.pitchDeg,
+                                                   target.head, target.radius);
+    sample.onHead = sample.onHead && target.exposed;
+    return sample;
 }
 
 void MotionExperiment::ResetBlindHeadTrackSegment() {
@@ -847,13 +962,15 @@ std::optional<double> MotionExperiment::StimulusTargetFps() const {
     return *usesTest ? blindTestFps_ : blindRefFps_;
 }
 
-render::SceneCameraInput MotionExperiment::Camera(double sceneTimeSec) const {
+render::SceneCameraInput MotionExperiment::Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked,
+                                                  std::optional<DemoLockProbe>* probe) const {
     if (activePreset_) {
         render::SceneCameraInput camera;
         if (PlaysBlind() || IsBlindCountdown()) {
             if (blindCameraMode_ == core::BlindCameraMode::HeadTrack) return headTrackCamera_;
             if (blindCameraMode_ == core::BlindCameraMode::TargetLock) {
-                const auto lock = core::ComputeCameraLookAtTarget(0.0, 0.0, blindTarget_, sceneTimeSec);
+                const auto lock = core::QueryLock(*blindLockPlan_, IsBlindCountdown() ? 0 : core::ToTimeNs(stimulusTimeSec_));
+                if (locked) *locked = core::LockedTarget{blindTarget_, lock.target};
                 camera.yawDeg = lock.yawDeg;
                 camera.pitchDeg = lock.pitchDeg;
                 return camera;
@@ -874,7 +991,10 @@ render::SceneCameraInput MotionExperiment::Camera(double sceneTimeSec) const {
         return flickCamera_;
     }
     if (targetLockEnabled_) {
-        const auto lock = core::ComputeCameraLookAtTarget(lockEyeX_, lockEyeZ_, lockTarget_, sceneTimeSec);
+        const auto elapsed = DemoElapsed(normalTimeSec);
+        const auto lock = QueryDemoLock(elapsed);
+        if (probe && lockPlan_.curve) *probe = DemoLockProbe{elapsed, lock};
+        if (locked) *locked = core::LockedTarget{lockTarget_, lock.target};
         render::SceneCameraInput camera;
         camera.yawDeg = lock.yawDeg;
         camera.pitchDeg = lock.pitchDeg;
@@ -895,6 +1015,10 @@ double MotionExperiment::SceneTime(double normalTimeSec) const {
     const auto state = scorePlayer_.GetState();
     if (state == PlaybackState::Countdown || state == PlaybackState::Playing) {
         return scorePlayer_.GetPlayTimeSec();
+    }
+    if (targetLockEnabled_) {
+        const auto& spec = lockPlan_.track.spec;
+        return core::Seconds(spec.anim0) + spec.speed * core::Seconds(DemoElapsed(normalTimeSec));
     }
     if (deterministicSceneTime_) return normalTimeSec * targetSpeedScale_;
     return targetAnimTimeSec_;

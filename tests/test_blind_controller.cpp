@@ -393,7 +393,8 @@ VRR_TEST(blind_controller, single_flick_export_round_trips_metadata) {
             "shared_sync_mode", "fluctuation_mode", "track_score_a", "track_score_b", "track_score_x",
             "track_on_head_pct_a", "track_on_head_pct_b", "track_on_head_pct_x", "track_rms_err_deg_a",
             "track_rms_err_deg_b", "track_rms_err_deg_x", "mean_score_test", "mean_score_ref", "mean_on_head_pct_test",
-            "mean_on_head_pct_ref", "mean_rms_err_deg_test", "mean_rms_err_deg_ref"
+            "mean_on_head_pct_ref", "mean_rms_err_deg_test", "mean_rms_err_deg_ref",
+            "lock_style", "motion_seed", "lock_version", "pair_seed"
         };
         VRR_CHECK(rows[0].size() == 39 + expectedTail.size());
         VRR_CHECK(rows[0].size() >= expectedTail.size() &&
@@ -656,4 +657,35 @@ VRR_TEST(blind_controller, experiment_presets_for_displays) {
         VRR_CHECK(presets[4].gpuBound);
         VRR_CHECK(presets[3].allowHitch);
     }
+}
+
+VRR_TEST(blind_controller, motion_seed_is_shared_and_separate_from_order) {
+    constexpr uint64_t root = 18446744073709551615ULL;
+    BlindTestController first, reordered, changed;
+    const auto configure = [](BlindTestController& ctrl, uint32_t order, uint64_t seed) {
+        ctrl.ConfigureSession(BlindProtocol::ABX, 24, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
+                              StabilityPreset::TightJitter, order, seed);
+    };
+    configure(first, 9, root);
+    configure(reordered, 43, root);
+    configure(changed, 9, root - 1);
+    for (size_t i = 0; i < first.GetTrials().size(); ++i) {
+        const auto& t = first.GetTrials()[i];
+        const auto& differentContent = changed.GetTrials()[i];
+        VRR_CHECK(t.pairSeed == MotionPairSeed(root, i) && reordered.GetTrials()[i].pairSeed == t.pairSeed);
+        VRR_CHECK(t.pairSeed != differentContent.pairSeed);
+        VRR_CHECK(t.modeA == differentContent.modeA && t.modeB == differentContent.modeB &&
+                  t.modeX == differentContent.modeX && t.isCatchTrial == differentContent.isCatchTrial);
+    }
+    BlindSessionExportMeta meta;
+    meta.lockStyle = LockStyle::HumanLockV1;
+    meta.motionSeed = root;
+    meta.lockVersion = kHumanLockVersion;
+    const auto json = nlohmann::json::parse(FormatBlindSessionJson(first.GetTrials(), first.Analyze(), meta));
+    VRR_CHECK(json.at("meta").at("lock_style") == "HumanLockV1");
+    VRR_CHECK(json.at("meta").at("motion_seed").get<uint64_t>() == root);
+    VRR_CHECK(json.at("meta").at("lock_version") == kHumanLockVersion);
+    VRR_CHECK(json.at("trials").at(0).at("pair_seed").get<uint64_t>() == MotionPairSeed(root));
+    const auto rows = ReadCsv(FormatBlindSessionCsv(first.GetTrials(), first.Analyze(), meta));
+    VRR_CHECK(rows[1].back() == std::to_string(MotionPairSeed(root)));
 }

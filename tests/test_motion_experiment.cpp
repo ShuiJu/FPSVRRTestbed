@@ -185,7 +185,7 @@ VRR_TEST(motion_experiment, target_lock_lifecycle) {
     VRR_CHECK(state.targetLock.enabled);
     VRR_CHECK(experiment.IsTargetLockActive());
     {
-        const auto cam = experiment.Camera(experiment.SceneTime(1.1));
+        const auto cam = experiment.Camera(1.1);
         VRR_CHECK_NEAR(cam.moveOffsetX, eyeXBefore, 1e-12);
         VRR_CHECK_NEAR(cam.moveOffsetZ, eyeZBefore, 1e-12);
         const auto lock = ComputeCameraLookAtTarget(cam.moveOffsetX, cam.moveOffsetZ, MovingTargetId::Near5m,
@@ -204,7 +204,7 @@ VRR_TEST(motion_experiment, target_lock_lifecycle) {
     experiment.Advance(state, 1.15);
     {
         const double t = experiment.SceneTime(1.15);
-        const auto cam = experiment.Camera(t);
+        const auto cam = experiment.Camera(1.15);
         VRR_CHECK(cam.moveOffsetX > eyeXBefore);
         const Mat4 vp = BuildViewProj(cam.yawDeg, cam.pitchDeg, cam.moveOffsetX, cam.moveOffsetZ, aspect);
         const auto ndc = ProjectWorldToNdc(vp, EvaluateMovingTargetCenter(MovingTargetId::Near5m, t));
@@ -253,7 +253,7 @@ VRR_TEST(motion_experiment, target_lock_lifecycle) {
     experiment.Apply(state, actions, 1.2);
     experiment.Advance(state, 1.22);
     const double tOff2 = experiment.SceneTime(1.22);
-    const auto lock2 = ComputeCameraLookAtTarget(experiment.Camera(tOff2).moveOffsetX, experiment.Camera(tOff2).moveOffsetZ,
+    const auto lock2 = ComputeCameraLookAtTarget(experiment.Camera(1.22).moveOffsetX, experiment.Camera(1.22).moveOffsetZ,
                                                  MovingTargetId::Near5m, tOff2);
     state.targetLock.enabled = false;
     experiment.Apply(state, actions, 1.23);
@@ -873,4 +873,126 @@ VRR_TEST(motion_experiment, raw_recording_playback_and_input_capture) {
     VRR_CHECK(!experiment.SuppressesConsole());
     std::error_code ec;
     std::filesystem::remove(std::filesystem::path(std::u8string(path.begin(), path.end())), ec);
+}
+
+VRR_TEST(motion_experiment, human_timed_fixture_and_incompatible_switch) {
+    constexpr TimeNs hold = 1'575'000'000, catchAt = 1'755'000'000;
+    MotionExperiment experiment(540.0);
+    experiment.SetDeterministicSceneTime(true);
+    ConsoleState state;
+    state.targetLock.enabled = state.targetLock.human = true;
+    state.targetLock.motionSeed = 42;
+    experiment.Apply(state, {}, 0);
+    const auto timed = MakeLockPlan(LegacySine(MovingTargetId::Near5m), LockStyle::HumanLockV1,
+                                    MotionPairSeed(42), DemoBakeDuration(2.0));
+    const auto scene = MakeLegacyScene();
+    for (auto t : {hold, catchAt}) {
+        std::optional<LockedTarget> locked;
+        const auto cam = experiment.Camera(Seconds(t), &locked);
+        const auto expected = QueryLock(timed, t);
+        VRR_CHECK(expected.phase == (t == hold ? LockPhase::Hold : LockPhase::CatchDecel));
+        VRR_CHECK(cam.yawDeg == expected.yawDeg && cam.pitchDeg == expected.pitchDeg);
+        VRR_CHECK(locked.has_value());
+        if (locked) {
+            const auto rendered = SampleScene(scene, t, {}, &*locked);
+            VRR_CHECK(rendered.moving[0].head.x == expected.target.head.x);
+        }
+        VRR_CHECK(std::abs(expected.pitchError) > 1e-4);
+        if (t == hold) VRR_CHECK(std::abs(expected.yawError) > 2);
+        else VRR_CHECK(std::abs(expected.yawError) < std::abs(QueryLock(timed, hold).yawError) - 1);
+    }
+    experiment.Apply(state, {.triggerFlick = true}, 2);
+    VRR_CHECK(!state.targetLock.human && !state.targetLock.enabled && !state.targetLock.status.empty());
+    VRR_CHECK(experiment.IsFlickActive());
+}
+
+VRR_TEST(motion_experiment, human_abx_replays_one_plan) {
+    MotionExperiment experiment(540.0);
+    ConsoleState state;
+    state.targetLock.human = true;
+    state.targetLock.motionSeed = 42;
+    state.blind.protocol = BlindProtocol::ABX;
+    state.blind.cameraMode = BlindCameraMode::TargetLock;
+    experiment.Apply(state, {.startBlind = true}, 0);
+    VRR_CHECK(experiment.LastBlindMeta().lockStyle == LockStyle::HumanLockV1);
+    VRR_CHECK(experiment.LastBlindMeta().motionSeed == 42);
+    VRR_CHECK(state.targetLock.human);
+    const auto expected = MakeLockPlan(LegacySine(MovingTargetId::Near5m), LockStyle::HumanLockV1,
+        MotionPairSeed(42), ToTimeNs(experiment.LastBlindMeta().stimulusDurationSec));
+    const auto ideal = QueryLock(expected, ToTimeNs(1.5));
+    VRR_CHECK(std::abs(ideal.yawError) > .05);
+    double now = 0;
+    for (auto phase : {BlindPhase::PlayA, BlindPhase::PlayB, BlindPhase::PlayX}) {
+        now += 2.5;
+        experiment.Advance(state, now);
+        VRR_CHECK(experiment.IsBlindCountdown());
+        now += 3;
+        experiment.Advance(state, now);
+        VRR_CHECK(state.blind.phase == phase);
+        now += 1.5;
+        experiment.Advance(state, now);
+        VRR_CHECK(!state.blind.hud.active);
+        const auto cam = experiment.Camera();
+        VRR_CHECK(cam.yawDeg == ideal.yawDeg && cam.pitchDeg == ideal.pitchDeg);
+        now += 100;
+        experiment.Advance(state, now);
+    }
+    experiment.Apply(state, {.abortBlind = true}, now);
+    VRR_CHECK(state.targetLock.human && state.targetLock.motionSeed == 42);
+    experiment.Apply(state, {.startBlind = true}, now);
+    VRR_CHECK(experiment.LastBlindMeta().lockStyle == LockStyle::HumanLockV1);
+}
+
+VRR_TEST(motion_experiment, demo_horizon_and_unscaled_clock_match_timed) {
+    constexpr TimeNs oldTail = 12'814'000'000;
+    VRR_CHECK(DemoBakeDuration(2) == DemoBakeDuration(12.814));
+    VRR_CHECK(DemoBakeDuration(60) == ToTimeNs(60));
+    VRR_CHECK(DemoBakeDuration(61) == ToTimeNs(61));
+    for (double speed : {.5, 1., 1.5, 2., 3.}) {
+        const auto timed = MakeLockPlan(LegacySine(MovingTargetId::Near5m, speed), LockStyle::HumanLockV1,
+                                        MotionPairSeed(42), DemoBakeDuration(12.814));
+        MotionExperiment preview(540.0), live(540.0);
+        preview.SetDeterministicSceneTime(true);
+        ConsoleState state;
+        state.targetLock.enabled = state.targetLock.human = true;
+        state.targetLock.motionSeed = 42;
+        state.targetLock.speedScale = speed;
+        auto liveState = state;
+        preview.Apply(state, {}, 0);
+        live.Apply(liveState, {}, 0);
+        live.Advance(liveState, 0);
+        const auto compare = [&](const MotionExperiment& experiment, double sec) {
+            std::optional<DemoLockProbe> probe;
+            const auto cam = experiment.Camera(sec, nullptr, &probe);
+            const auto ns = ToTimeNs(sec);
+            const auto expected = QueryLock(timed, ns);
+            VRR_CHECK(probe && probe->elapsed == ns && probe->sample.phase == expected.phase);
+            VRR_CHECK(cam.yawDeg == expected.yawDeg && cam.pitchDeg == expected.pitchDeg);
+            if (probe) VRR_CHECK(probe->sample.target.head.x == expected.target.head.x);
+        };
+        // Half-ns ties detect a multiply/divide round trip at non-binary speeds.
+        for (int i = 0; i < 128; ++i) compare(preview, (13'814'071'300.5 + i) * 1e-9);
+        TimeNs lastTurn = 0;
+        for (const auto& event : timed.track.turns) if (event.time < oldTail) lastTurn = event.time;
+        VRR_CHECK(lastTurn > 0);
+        for (TimeNs dt : {-200'000'000, -1, 0, 1, 325'000'000, 610'000'000}) {
+            compare(preview, Seconds(lastTurn + dt));
+        }
+        for (TimeNs t : {oldTail - 500'000'000, oldTail - 1, oldTail, oldTail + 1}) {
+            compare(preview, Seconds(t));
+            live.Advance(liveState, Seconds(t));
+            compare(live, Seconds(t));
+        }
+        compare(preview, Seconds(DemoBakeDuration())); // exact endpoint (no preview wrap)
+    }
+    MotionExperiment live(540);
+    ConsoleState state;
+    state.targetLock.enabled = state.targetLock.human = true;
+    live.Apply(state, {}, 0);
+    live.Advance(state, 0);
+    const auto first = live.Camera();
+    VRR_CHECK(state.targetLock.status.find("60") != std::string::npos);
+    live.Advance(state, kDefaultDemoBakeSec);
+    VRR_CHECK(live.IsHumanLockActive() && live.Camera().yawDeg == first.yawDeg);
+    VRR_CHECK(state.targetLock.status.find("已从头循环") != std::string::npos);
 }

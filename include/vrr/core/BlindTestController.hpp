@@ -1,5 +1,7 @@
 #pragma once
 
+#include "vrr/core/HumanLock.hpp"
+
 #include "vrr/core/Types.hpp"
 
 #include <cstdint>
@@ -44,6 +46,7 @@ struct TrialSpec {
     double trackRmsErrDegA = 0.0;
     double trackRmsErrDegB = 0.0;
     double trackRmsErrDegX = 0.0;
+    uint64_t pairSeed = 0;
 };
 
 struct BinomialTestResult {
@@ -109,6 +112,9 @@ struct BlindSessionExportMeta {
     std::string referenceConditionLabel;
     std::string sharedSyncMode;
     std::string fluctuationMode;
+    LockStyle lockStyle = LockStyle::Perfect;
+    uint64_t motionSeed = kDemoMotionSeed;
+    uint32_t lockVersion = 0;
 };
 
 struct ExperimentPreset {
@@ -148,7 +154,7 @@ public:
                           SyncMode testMode,
                           SyncMode referenceMode,
                           StabilityPreset preset,
-                          uint32_t seed = 42u);
+                          uint32_t seed = 42u, uint64_t motionSeed = kDemoMotionSeed);
 
     void ConfigureFrameRateSession(BlindProtocol protocol,
                                    int realTrialCount,
@@ -156,7 +162,7 @@ public:
                                    double testFps,
                                    double referenceFps,
                                    StabilityPreset preset,
-                                   uint32_t seed = 42u);
+                                   uint32_t seed = 42u, uint64_t motionSeed = kDemoMotionSeed);
 
     bool StartNextTrial();
     void AdvancePhase(double dtSec, double stimulusDurationSec);

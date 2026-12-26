@@ -97,14 +97,8 @@ inline double ComputeMovingTargetLeftmostTimeSec(MovingTargetId id) {
     return travel / std::abs(speed);
 }
 
-// Matches shaders/RangeScene.hlsl (p.x += vin.anim.x * sin(vin.anim.y * g_CamTime.w + vin.anim.z))
-// bit-for-bit by evaluating the horizontal offset in float.
-inline TargetPoint3D EvaluateMovingTargetCenter(MovingTargetId id, double animTimeSec) {
-    const auto& d = GetMovingTargetDesc(id);
-    const float t = static_cast<float>(animTimeSec);
-    const float x = d.baseX + d.amplitudeX * std::sin(d.angularSpeed * t + d.phase);
-    return {static_cast<double>(x), static_cast<double>(d.centerY), static_cast<double>(d.centerZ)};
-}
+// Compatibility adapter; all dynamic positions come from the CPU trajectory evaluator.
+TargetPoint3D EvaluateMovingTargetCenter(MovingTargetId id, double animTimeSec);
 
 struct HeadTrackingSample {
     bool onHead = false;
@@ -114,9 +108,9 @@ struct HeadTrackingSample {
 };
 
 inline HeadTrackingSample EvaluateHeadTrackingSample(double eyeX, double eyeZ, double yawDeg, double pitchDeg,
-                                                     MovingTargetId id, double animTimeSec) {
+                                                     const TargetPoint3D& head, double radius = kAgentHeadRadiusM) {
     HeadTrackingSample sample;
-    sample.headCenter = EvaluateMovingTargetCenter(id, animTimeSec);
+    sample.headCenter = head;
     const double dx = sample.headCenter.x - eyeX;
     const double dy = sample.headCenter.y - kCameraEyeY;
     const double dz = sample.headCenter.z - eyeZ;
@@ -132,10 +126,15 @@ inline HeadTrackingSample EvaluateHeadTrackingSample(double eyeX, double eyeZ, d
         const double dot = (fx * dx + fy * dy + fz * dz) / dist;
         sample.angularErrorDeg = std::acos(Clamp(dot, -1.0, 1.0)) * (180.0 / kPi);
     }
-    sample.headAngularRadiusDeg = dist > kAgentHeadRadiusM
-        ? std::asin(kAgentHeadRadiusM / dist) * (180.0 / kPi) : 90.0;
+    sample.headAngularRadiusDeg = dist > radius
+        ? std::asin(radius / dist) * (180.0 / kPi) : 90.0;
     sample.onHead = sample.angularErrorDeg <= sample.headAngularRadiusDeg;
     return sample;
+}
+
+inline HeadTrackingSample EvaluateHeadTrackingSample(double eyeX, double eyeZ, double yawDeg, double pitchDeg,
+                                                     MovingTargetId id, double animTimeSec) {
+    return EvaluateHeadTrackingSample(eyeX, eyeZ, yawDeg, pitchDeg, EvaluateMovingTargetCenter(id, animTimeSec));
 }
 
 struct StaticTargetDesc {

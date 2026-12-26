@@ -4,7 +4,7 @@ cbuffer SceneParams : register(b0) {
     float4 g_Params;         // lighting preset, faction (CT=0, T=1), textured agent, material override
     float4 g_LightDir;       // xyz = normalized direction toward light
     float4 g_InstanceOffset; // xyz = world foot offset, w = uniform scale
-    float4 g_InstanceAnim;   // x = amplitudeX, y = angularSpeed, z = phase
+    float4 g_InstanceState; // x = practice hitMix, yzw reserved
 };
 Texture2D g_CtTex : register(t0);
 Texture2D g_TTex : register(t1);
@@ -15,7 +15,6 @@ struct VSInput {
     float3 normal : NORMAL;
     float2 uv     : TEXCOORD0;
     float  mat    : MATERIAL;
-    float4 anim   : ANIM; // x = horizontal amplitude (m), y = angular speed, z = phase
 };
 
 struct VSOutput {
@@ -28,10 +27,6 @@ struct VSOutput {
 
 VSOutput VSMain(VSInput vin) {
     float3 p = vin.pos * g_InstanceOffset.w + g_InstanceOffset.xyz;
-    float4 anim = (g_InstanceAnim.x != 0.0) ? g_InstanceAnim : vin.anim;
-    if (anim.x != 0.0) {
-        p.x += anim.x * sin(anim.y * g_CamTime.w + anim.z);
-    }
     VSOutput o;
     o.pos = mul(float4(p, 1.0), g_ViewProj);
     o.world = p;
@@ -176,10 +171,15 @@ float4 PSMain(VSOutput i) : SV_Target {
     float lightDot = dot(n, normalize(g_LightDir.xyz));
     if (mat == 9 || mat == 10) {
         float wrap = saturate(lightDot * 0.55 + 0.45);
-        return float4(saturate(base * (0.48 + 0.52 * wrap)), 1.0);
+        return float4(saturate(lerp(base * (0.48 + 0.52 * wrap), 1.0, g_InstanceState.x * 0.35)), 1.0);
     }
     float ndl = saturate(lightDot);
     float3 amb = float3(0.60, 0.60, 0.60);
     float3 lit = base * (amb + 0.40 * ndl);
     return float4(saturate(lit), 1.0);
+}
+
+// Reflection fixture: force all six b0 members to survive FXC optimization.
+float4 ReflectSceneLayout(float4 p : POSITION) : SV_Position {
+    return mul(p, g_ViewProj) + g_CamTime + g_Params + g_LightDir + g_InstanceOffset + g_InstanceState;
 }

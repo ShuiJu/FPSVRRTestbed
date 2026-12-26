@@ -151,9 +151,13 @@ struct TargetLockState {
     bool enabled = false;
     core::MovingTargetId target = core::MovingTargetId::Near5m;
     double speedScale = 1.0;
+    std::optional<double> speedDraft; // UI-only; playback consumes the committed speedScale.
     double liveTargetX = 0.0;
     double liveYawDeg = 0.0;
     double livePitchDeg = 0.0;
+    bool human = false;
+    std::optional<uint64_t> motionSeed;
+    std::string status;
 };
 
 struct ConsoleState {

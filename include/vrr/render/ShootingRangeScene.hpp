@@ -1,5 +1,7 @@
 #pragma once
 
+#include "vrr/core/Trajectory.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -42,12 +44,13 @@ public:
     }
     double GetCs2FovDeg() const { return cs2FovDeg_; }
     core::AspectRatioPreset GetAspectRatioPreset() const { return aspectPreset_; }
+    double GetMeshHeadCenterY() const;
     std::string GetLastError() const { return lastError_; }
 
     // Records the whole visible pass into ctx's current command list. The back buffer is
     // transitioned PRESENT -> RENDER_TARGET, rendered via 4x MSAA, resolved into the back
     // buffer, and left in RENDER_TARGET state for overlay composition and presentation.
-    void Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec);
+    void Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample);
 
 private:
     struct Vertex {
@@ -55,8 +58,10 @@ private:
         float normal[3];
         float uv[2];
         float mat;
-        float anim[4];
     };
+    static_assert(sizeof(Vertex) == 36);
+    static_assert(offsetof(Vertex, pos) == 0 && offsetof(Vertex, normal) == 12 &&
+                  offsetof(Vertex, uv) == 24 && offsetof(Vertex, mat) == 32);
     struct MsaaResources;
     struct AgentMesh {
         Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer;

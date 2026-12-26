@@ -5,7 +5,6 @@
 #include <iomanip>
 #include <locale>
 #include <nlohmann/json.hpp>
-#include <random>
 #include <sstream>
 #include <string>
 
@@ -189,7 +188,7 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
                                            SyncMode testMode,
                                            SyncMode referenceMode,
                                            StabilityPreset preset,
-                                           uint32_t seed) {
+                                           uint32_t seed, uint64_t motionSeed) {
     protocol_ = protocol;
     comparisonKind_ = BlindComparisonKind::SyncMode;
     testFps_ = 0.0;
@@ -221,22 +220,29 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
         realTrials.push_back(t);
     }
 
-    std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> coin(0, 1);
-    for (auto& t : realTrials) {
-        t.vrrIsA = coin(rng) == 1;
+    const uint64_t orderKey = SplitMix64(SplitMix64(seed) ^ 6);
+    uint64_t orderIndex = 0;
+    const auto draw = [&] { return SplitMix64(orderKey + orderIndex++); };
+    for (auto& t : realTrials) t.vrrIsA = (draw() >> 63) != 0;
+    for (size_t n = realTrials.size(); n > 1; --n) {
+        // Rejection removes modulo bias; ordering never consumes a content stream.
+        const uint64_t span = n;
+        const uint64_t threshold = (uint64_t{0} - span) % span;
+        uint64_t bits;
+        do { bits = draw(); } while (bits < threshold);
+        std::swap(realTrials[n - 1], realTrials[static_cast<size_t>(bits % span)]);
     }
-    std::shuffle(realTrials.begin(), realTrials.end(), rng);
 
     trials_.reserve(static_cast<size_t>(total));
     for (int i = 0; i < total; ++i) {
         TrialSpec t = realTrials[static_cast<size_t>(i)];
         t.trialIndex = i;
+        t.pairSeed = MotionPairSeed(motionSeed, static_cast<uint64_t>(i));
         // Map test/reference modes depending on A/B assignment; catches always use test.
         if (t.isCatchTrial) t.vrrIsA = true;
         t.modeA = t.vrrIsA ? testMode_ : referenceMode_;
         t.modeB = (t.isCatchTrial || !t.vrrIsA) ? testMode_ : referenceMode_;
-        t.xMatchesA = t.isCatchTrial || coin(rng) == 1;
+        t.xMatchesA = t.isCatchTrial || (draw() >> 63) != 0;
         t.modeX = t.xMatchesA ? t.modeA : t.modeB;
         t.preset = preset_;
         t.answered = false;
@@ -254,8 +260,8 @@ void BlindTestController::ConfigureFrameRateSession(BlindProtocol protocol,
                                                     double testFps,
                                                     double referenceFps,
                                                     StabilityPreset preset,
-                                                    uint32_t seed) {
-    ConfigureSession(protocol, realTrialCount, sharedSyncMode, sharedSyncMode, preset, seed);
+                                                    uint32_t seed, uint64_t motionSeed) {
+    ConfigureSession(protocol, realTrialCount, sharedSyncMode, sharedSyncMode, preset, seed, motionSeed);
     comparisonKind_ = BlindComparisonKind::FrameRate;
     const auto clampFps = [](double fps) { return std::isnan(fps) ? 30.0 : std::clamp(fps, 30.0, 1000.0); };
     testFps_ = clampFps(testFps);
@@ -582,7 +588,7 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
            "target_faction,comparison_kind,test_fps,ref_fps,fps_a,fps_b,fps_x,shared_sync_mode,fluctuation_mode,"
            "track_score_a,track_score_b,track_score_x,track_on_head_pct_a,track_on_head_pct_b,track_on_head_pct_x,"
            "track_rms_err_deg_a,track_rms_err_deg_b,track_rms_err_deg_x,mean_score_test,mean_score_ref,"
-           "mean_on_head_pct_test,mean_on_head_pct_ref,mean_rms_err_deg_test,mean_rms_err_deg_ref\n";
+           "mean_on_head_pct_test,mean_on_head_pct_ref,mean_rms_err_deg_test,mean_rms_err_deg_ref,lock_style,motion_seed,lock_version,pair_seed\n";
 
     const std::string protocolCol = CsvEscape(CsvProtocol(meta.protocol));
     const std::string seedCol = std::to_string(meta.seed);
@@ -615,6 +621,8 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
                                       CsvDouble(summary.meanOnHeadPctTest) + "," + CsvDouble(summary.meanOnHeadPctRef) +
                                       "," + CsvDouble(summary.meanRmsErrDegTest) + "," + CsvDouble(summary.meanRmsErrDegRef);
 
+    const std::string lockCols = std::string(LockStyleName(meta.lockStyle)) + "," +
+        std::to_string(meta.motionSeed) + "," + std::to_string(meta.lockVersion);
     for (const auto& t : trials) {
         out << t.trialIndex << "," << CsvBool(t.isCatchTrial) << "," << CsvBool(t.vrrIsA) << ","
             << CsvSyncMode(t.modeA) << "," << CsvSyncMode(t.modeB) << "," << CsvSyncMode(t.modeX) << ","
@@ -627,7 +635,7 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
             << "," << sharedCols << "," << CsvDouble(t.trackScoreA) << "," << CsvDouble(t.trackScoreB) << ","
             << CsvDouble(t.trackScoreX) << "," << CsvDouble(t.trackOnHeadPctA) << "," << CsvDouble(t.trackOnHeadPctB)
             << "," << CsvDouble(t.trackOnHeadPctX) << "," << CsvDouble(t.trackRmsErrDegA) << ","
-            << CsvDouble(t.trackRmsErrDegB) << "," << CsvDouble(t.trackRmsErrDegX) << "," << trackingMeans << "\n";
+            << CsvDouble(t.trackRmsErrDegB) << "," << CsvDouble(t.trackRmsErrDegX) << "," << trackingMeans << "," << lockCols << "," << t.pairSeed << "\n";
     }
     if (trials.empty()) {
         // Leave the eleven trial fields empty before the session metadata.
@@ -635,7 +643,7 @@ std::string FormatBlindSessionCsv(const std::vector<TrialSpec>& trials,
             << waveformCol << "," << rawReplayCol << "," << cameraCol << "," << targetLabelCol << "," << targetSpeedCol
             << "," << flickTargetCol << "," << flickDurationCol << "," << flickAccelCol << "," << flickDecelCol << ","
             << cs2FovCol << "," << aspectCol << "," << stimulusDurationCol << "," << summaryTail << ","
-            << comparisonCols << ",,,," << sharedCols << std::string(10, ',') << trackingMeans << "\n";
+            << comparisonCols << ",,,," << sharedCols << std::string(10, ',') << trackingMeans << "," << lockCols << ",\n";
     }
     return out.str();
 }
@@ -647,6 +655,9 @@ std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
     root["meta"] = {
         {"protocol", JsonProtocol(meta.protocol)},
         {"seed", meta.seed},
+        {"lock_style", LockStyleName(meta.lockStyle)},
+        {"motion_seed", meta.motionSeed},
+        {"lock_version", meta.lockVersion},
         {"displayHz", JsonFiniteDouble(meta.displayHz)},
         {"stimulusDurationSec", JsonFiniteDouble(meta.stimulusDurationSec)},
         {"presetName", meta.presetName},
@@ -701,6 +712,7 @@ std::string FormatBlindSessionJson(const std::vector<TrialSpec>& trials,
         trialArray.push_back({
             {"trialIndex", t.trialIndex},
             {"isCatchTrial", t.isCatchTrial},
+            {"pair_seed", t.pairSeed},
             {"vrrIsA", t.vrrIsA},
             {"modeA", JsonSyncMode(t.modeA)},
             {"modeB", JsonSyncMode(t.modeB)},

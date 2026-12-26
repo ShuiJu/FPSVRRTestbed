@@ -21,6 +21,8 @@ add_library(vrr_core STATIC
     src/core/InputScore.cpp
     src/core/TelemetryAnalyzer.cpp
     src/core/BlindTestController.cpp
+    src/core/Trajectory.cpp
+    src/core/HumanLock.cpp
 )
 
 target_include_directories(vrr_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -31,7 +33,7 @@ if(WIN32)
 endif()
 
 target_compile_options(vrr_core PUBLIC
-    $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /fp:precise /utf-8 /permissive- /EHsc>
 )
 target_compile_definitions(vrr_core PUBLIC
     $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE>
@@ -67,10 +69,12 @@ if(VRR_BUILD_TESTS)
         tests/test_telemetry.cpp
         tests/test_blind_controller.cpp
         tests/test_low_latency.cpp
+        tests/test_human_lock.cpp
+        tests/test_trajectory.cpp
     )
     target_link_libraries(vrr_tests PRIVATE vrr_latency)
     target_compile_options(vrr_tests PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /fp:precise /utf-8 /permissive- /EHsc>
     )
     target_compile_definitions(vrr_tests PRIVATE
         VRR_CS2_SAMPLE_JSON="C:/Users/Admin/Documents/CapFrameX/Captures/CapFrameX-cs2.exe-2026-07-20T155531.json"
@@ -86,6 +90,8 @@ if(VRR_BUILD_TESTS)
         telemetry
         blind_controller
         low_latency
+        human_lock
+        trajectory
     )
     if(VRR_BUILD_APP AND WIN32)
         target_sources(vrr_tests PRIVATE src/app/MotionExperiment.cpp tests/test_motion_experiment.cpp)
@@ -126,7 +132,10 @@ if(VRR_BUILD_APP AND WIN32)
     vrr_compile_shader(OverlayQuad.hlsl VSMain vs_5_0 OverlayQuadVS.h g_OverlayQuadVS)
     vrr_compile_shader(OverlayQuad.hlsl PSMain ps_5_0 OverlayQuadPS.h g_OverlayQuadPS)
 
+    vrr_compile_shader(RangeScene.hlsl ReflectSceneLayout vs_5_0 RangeSceneLayout.h g_RangeSceneLayout)
+
     add_custom_target(vrr_shaders DEPENDS
+        ${VRR_GENERATED_SHADER_DIR}/RangeSceneLayout.h
         ${VRR_GENERATED_SHADER_DIR}/RangeSceneVS.h
         ${VRR_GENERATED_SHADER_DIR}/RangeScenePS.h
         ${VRR_GENERATED_SHADER_DIR}/SyntheticLoadCS.h
@@ -150,7 +159,7 @@ if(VRR_BUILD_APP AND WIN32)
         d3d12 dxgi d3dcompiler dxguid user32 gdi32 winmm windowscodecs ole32
     )
     target_compile_options(vrr_render PUBLIC
-        $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /fp:precise /utf-8 /permissive- /EHsc>
     )
     target_compile_definitions(vrr_render PUBLIC
         $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE>
@@ -205,7 +214,7 @@ if(VRR_BUILD_APP AND WIN32)
         VERBATIM
     )
     target_compile_options(FPSVRRTestbed PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8 /permissive- /EHsc>
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /fp:precise /utf-8 /permissive- /EHsc>
     )
     target_compile_definitions(FPSVRRTestbed PRIVATE
         $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE>

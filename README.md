@@ -27,6 +27,7 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\FPSVRRTestbed.exe --self-test --low-latency on --trigger-flash-interval-ms 250
 .\build\Release\FPSVRRTestbed.exe --capture-screenshots .\build\screenshots_m57
 .\build\Release\FPSVRRTestbed.exe --headless --run-seconds 5 --lock-target near --target-speed 1.5
+.\build\Release\FPSVRRTestbed.exe --headless --run-seconds 3 --lock-target near --human-lock --motion-seed 42
 .\build\Release\FPSVRRTestbed.exe --headless --run-seconds 3 --flick-target near --fov 90 --aspect 4:3
 .\build\Release\FPSVRRTestbed.exe --run-seconds 5 --presentmon-csv .\build\capture.csv --capture-latency-report .\build\latency.json
 .\build\Release\FPSVRRTestbed.exe --headless --run-seconds 5
@@ -35,14 +36,14 @@ ctest --test-dir build -C Release --output-on-failure
 | CLI 参数 | 用途 |
 |---|---|
 | `--self-test` | 在无焦点隐藏窗口校准 GPU 负载、验证帧标记并报告实测数据，自动退出。 |
-| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 16 张 DX12 后缓冲 PNG，包含控制台、靶场、盲测倒计时和追头 HUD，自动退出。 |
+| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 18 张 DX12 后缓冲 PNG：保留原 16 张，新增固定时刻的 `m61_hold.png` 和 `m61_catch.png`，自动退出。 |
 | `--hide-console` | 交互启动时隐藏控制台；仍可按 `F1` / `Tab` 切换。 |
 | `--target-fps <fps>` | 设置交互初始目标平均帧率，限制为 30–1000 FPS。 |
 | `--fluctuation <perfect\|async\|reflex>` | 设置交互初始波动模式，默认 `async`。 |
 | `--interactive-seconds <秒>` | 限时运行交互模式并正常退出；省略时运行至窗口关闭。 |
 | `--run-seconds <秒>` | 限时渲染、不绘制控制台，默认显示窗口。 |
 | `--headless` | 以无焦点隐藏窗口执行 CLI 任务；须与限时、自测或截图参数同用。隐藏窗口不用于验证实际显示翻转或光学时延。 |
-| `--sync-mode <vrr\|vsync_off\|vsync_on\|fastsync>` | 选择初始同步模式，默认 `vrr`。 |
+| `--sync-mode <vrr\|vsync_off\|tearing\|vsync_on\|fastsync>` | 选择初始同步模式，默认 `vrr`。 |
 | `--low-latency <off\|on\|boost>` | 设置初始低延迟模式，默认 `off`。 |
 | `--gpu-load-ms <ms>` | 指定合成 GPU 负载，GPU 工况绕过外部步调器。 |
 | `--capture-latency-report <JSON>` | 退出前写入适配器、同步模式、帧标记、PCL 和 Reflex 上限估计。 |
@@ -51,14 +52,19 @@ ctest --test-dir build -C Release --output-on-failure
 | `--hitch-ms <ms>` | 限时运行时按间隔注入一次卡顿；须与 `--hitch-interval` 同用。 |
 | `--hitch-interval <sec>` | 卡顿注入间隔，首次在运行后一个间隔处触发。 |
 | `--lock-target <near\|mid>` | 交互或限时模式启动时锁定近距（5 m）或中距（15 m）移动靶中心点；不能与 `--flick-target` 同用。 |
-| `--target-speed <倍率>` | 移动靶动画速度倍率，限幅到 `0.25–4.0`，默认 `1.0`。 |
+| `--human-lock` | 无值，默认关闭。仅与交互或限时（最多 600 秒）的 `--lock-target near/mid` 同用。固定眼位、离线烘焙，仅为被动正弦刺激原型，不是因果反应模型；不能用于一次定位、自测、截图或主动任务。 |
+| `--motion-seed <u64>` | 仅配 `--human-lock`；严格 ASCII 十进制整数 `0..18446744073709551615`，默认演示根 `0x5652523200000001`。 |
+| `--target-speed <倍率>` | 移动靶动画速度倍率，范围 `0.25–4.0`，默认 `1.0`。 |
 | `--target-faction <ct\|t>` | 选择初始 3D 干员靶型：`ct`（SAS，默认）或 `t`（Phoenix）。 |
-| `--fov <度>` | CS2 的 4:3 基准水平视野，默认 `90`，限幅到 `60–120`。 |
+| `--fov <度>` | CS2 的 4:3 基准水平视野，默认 `90`，范围 `60–120`。 |
 | `--aspect <16:9\|16:10\|3:2\|4:3\|5:4>` | 游戏画面比例，默认 `16:9`；切换时保持垂直 FOV，画面横向铺满窗口。 |
 | `--flick-target <near\|mid>` | 交互或限时模式启动时向近距（5 m）或中距（15 m）固定靶执行一次定位。 |
-| `--flick-duration <秒>` | 定位移动时间，默认 `0.50`，限幅到 `0.10–3.00`；不计起止停留时间。 |
-| `--flick-accel <倍率>` | 加速权重，默认 `3.0`，限幅到 `0.25–10.0`。 |
-| `--flick-decel <倍率>` | 减速权重，默认 `1.0`，限幅到 `0.25–10.0`。 |
+| `--flick-duration <秒>` | 定位移动时间，默认 `0.50`，范围 `0.10–3.00`；不计起止停留时间。 |
+| `--flick-accel <倍率>` | 加速权重，默认 `3.0`，范围 `0.25–10.0`。 |
+| `--flick-decel <倍率>` | 减速权重，默认 `1.0`，范围 `0.25–10.0`。 |
+
+参数组合与顺序无关；未知、重复、缺值或非法组合在建窗前返回 `2`。限时锁定会输出 `lockStyle`、根种子、`pairSeed`、烘焙样本数，以及 `T=1.575 s` 的镜头探针。
+交互与不超过 60 秒的限时预览共用 60 秒烘焙计划；交互到期会提示并从头循环，滑块松手后应用速度。控制台可选择拟人不完美锁；切入不兼容任务时会解除并显示原因。被动锁靶盲测每题 A/B/X 共用同一烘焙镜头，锁型、种子及版本在结果中导出，不进入刺激 HUD。固定截图使用近靶、1×、根种子 42，分别取 Hold `1.575 s` 和 CatchDecel `1.755 s`。
 
 | 快捷键 | 功能 |
 |---|---|

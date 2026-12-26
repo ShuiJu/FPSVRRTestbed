@@ -288,7 +288,7 @@ void DoubleSlider(const char* id, const char* label, double& value, double lo, d
 // Returns live slider changes or, for deferred settings, changes on release or text commit.
 bool SliderWithInput(const char* sliderId, const char* inputId, const char* label,
                      double& value, double lo, double hi, const char* sliderFormat, const char* inputFormat,
-                     bool commitOnRelease = false) {
+                     bool commitOnRelease = false, bool* sliderActive = nullptr) {
     Field(label);
     const float avail = ImGui::GetContentRegionAvail().x;
     const float gap = ImGui::GetStyle().ItemSpacing.x;
@@ -300,6 +300,7 @@ bool SliderWithInput(const char* sliderId, const char* inputId, const char* labe
     ImGui::SetNextItemWidth(sliderW);
     const bool sliderChanged = ImGui::SliderScalar(sliderId, ImGuiDataType_Double, &value, &lo, &hi,
                                                   sliderFormat, ImGuiSliderFlags_AlwaysClamp);
+    if (sliderActive) *sliderActive = ImGui::IsItemActive();
     const bool sliderCommitted = ImGui::IsItemDeactivatedAfterEdit() && !ImGui::IsKeyPressed(ImGuiKey_Escape);
     if (!std::isfinite(value)) value = previous;
     ImGui::SameLine();
@@ -537,6 +538,7 @@ void CameraControls(ConsoleState& s, ConsoleActions& actions) {
     const auto modeChanged = EnumButtons(s.uiCameraMode, kCameraLabels, 6.8f);
     if (modeChanged) {
         s.targetLock.enabled = s.uiCameraMode == UiCameraMode::TargetLock;
+        s.targetLock.speedDraft.reset();
         switch (s.uiCameraMode) {
         case UiCameraMode::FreeAim:
             s.score.freeAim = true;
@@ -556,6 +558,7 @@ void CameraControls(ConsoleState& s, ConsoleActions& actions) {
         }
     }
     constexpr const char* targets[] = {"近距 5 m", "中距 15 m"};
+    Status(s.targetLock.status);
     switch (s.uiCameraMode) {
     case UiCameraMode::FreeAim:
         Notice("按 F1 / Tab 隐藏控制台后，鼠标控制视角、WASD 移动。");
@@ -564,9 +567,17 @@ void CameraControls(ConsoleState& s, ConsoleActions& actions) {
         ImGui::PushID("camLock");
         auto& lock = s.targetLock;
         EnumButtons(lock.target, targets, 5.2f);
-        SliderWithInput("##targetSpeedSlider", "##targetSpeedInput", "移动速度", lock.speedScale,
-                        0.25, 4.0, "%.2f×", "%.2f");
-        ImGui::TextWrapped("目标 X %.2f m · Yaw %.1f° · Pitch %.1f° · 可用 WASD 看视差",
+        double draft = lock.speedDraft.value_or(lock.speedScale);
+        bool dragging = false;
+        if (SliderWithInput("##targetSpeedSlider", "##targetSpeedInput", "移动速度", draft,
+                            0.25, 4.0, "%.2f×", "%.2f", true, &dragging)) {
+            lock.speedScale = draft;
+        }
+        if (dragging) lock.speedDraft = draft;
+        else lock.speedDraft.reset();
+        ImGui::Checkbox("拟人不完美锁（仅被动正弦演示）", &lock.human);
+        ImGui::TextWrapped(lock.human ? "目标 X %.2f m · Yaw %.1f° · Pitch %.1f° · 固定眼位" :
+                           "目标 X %.2f m · Yaw %.1f° · Pitch %.1f° · 可用 WASD 看视差",
                            lock.liveTargetX, lock.liveYawDeg, lock.livePitchDeg);
         ImGui::PopID();
         break;
@@ -983,8 +994,15 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
     if (rounds.Button("30", s.totalRounds == 30)) s.totalRounds = 30;
     ImGui::TextUnformatted("盲测镜头");
     constexpr const char* viewModes[] = {"乐谱横扫", "锁移动靶", "一次定位", "追头跟枪"};
-    EnumButtons(s.cameraMode, viewModes, 5.2f);
+    const auto previousCamera = s.cameraMode;
+    if (EnumButtons(s.cameraMode, viewModes, 5.2f) && previousCamera == core::BlindCameraMode::TargetLock &&
+        s.cameraMode != core::BlindCameraMode::TargetLock && targetLock.human) {
+        targetLock.human = false;
+        targetLock.status = "已解除拟人锁：盲测镜头已离开被动移动靶锁定。";
+        s.status = targetLock.status;
+    }
     if (s.cameraMode == core::BlindCameraMode::TargetLock) {
+        ImGui::Checkbox("拟人不完美锁（同题共享轨迹）", &targetLock.human);
         ImGui::TextWrapped("继承：%s · 速度 %.2f×", core::GetMovingTargetDesc(targetLock.target).label,
                            targetLock.speedScale);
     } else if (s.cameraMode == core::BlindCameraMode::SingleFlick) {

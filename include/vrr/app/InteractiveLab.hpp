@@ -23,7 +23,8 @@ public:
     void SetConsoleVisible(bool visible);
     void ConfigureInitialProjection(double cs2FovDeg, core::AspectRatioPreset aspect);
     void ConfigureInitialTargetFaction(core::TargetFaction faction);
-    void ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale);
+    void ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale,
+                                    bool human = false, std::optional<uint64_t> seed = std::nullopt);
     void ConfigureInitialFlick(std::optional<core::MovingTargetId> target, double durationSec, double accelWeight,
                                double decelWeight);
     struct ScreenshotSetup {
@@ -44,6 +45,7 @@ public:
         std::optional<core::BlindCameraMode> blindCameraMode;
         bool blindCountdownPreview = false;
         bool blindHeadTrackPreview = false;
+        bool humanLock = false;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);
@@ -61,7 +63,8 @@ public:
     bool IsMouseClaimed() const { return console_.WantsMouse(); }
     bool IsKeyboardClaimed() const { return console_.WantsKeyboard(); }
     double SceneTime(double normalTimeSec) const;
-    render::SceneCameraInput Camera(double sceneTimeSec) const;
+    render::SceneCameraInput Camera(double normalTimeSec, std::optional<core::LockedTarget>* locked = nullptr,
+                                    std::optional<DemoLockProbe>* probe = nullptr) const;
     render::SceneCameraInput Camera() const;
 
 private:

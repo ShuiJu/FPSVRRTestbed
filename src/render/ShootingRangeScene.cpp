@@ -10,6 +10,10 @@
 #include <iterator>
 #include <utility>
 #include <wincodec.h>
+#include <d3dcompiler.h>
+#include <d3d11shader.h>
+
+#include "RangeSceneLayout.h"
 
 #include "RangeScenePS.h"
 #include "vrr/core/TargetTracking.hpp"
@@ -29,6 +33,52 @@ std::string HrToString(HRESULT hr) {
 }
 
 constexpr UINT kSceneRootConstants = 36;
+struct Float4 { float x, y, z, w; };
+struct alignas(16) SceneCB {
+    float m[16];
+    Float4 camTime, params, lightDir, instanceOffset, instanceState;
+};
+static_assert(sizeof(SceneCB) == 144);
+static_assert(sizeof(SceneCB) == kSceneRootConstants * sizeof(float));
+static_assert(offsetof(SceneCB, m) == 0);
+static_assert(offsetof(SceneCB, camTime) == 64);
+static_assert(offsetof(SceneCB, params) == 80);
+static_assert(offsetof(SceneCB, lightDir) == 96);
+static_assert(offsetof(SceneCB, instanceOffset) == 112);
+static_assert(offsetof(SceneCB, instanceState) == 128);
+
+bool ReflectSceneAbi() {
+    ComPtr<ID3D11ShaderReflection> reflection;
+    if (FAILED(D3DReflect(g_RangeSceneLayout, sizeof(g_RangeSceneLayout), IID_PPV_ARGS(&reflection)))) return false;
+    auto* buffer = reflection->GetConstantBufferByName("SceneParams");
+    D3D11_SHADER_BUFFER_DESC desc{};
+    D3D11_SHADER_INPUT_BIND_DESC binding{};
+    if (FAILED(buffer->GetDesc(&desc)) || desc.Size != sizeof(SceneCB) || desc.Variables != 6 ||
+        FAILED(reflection->GetResourceBindingDescByName("SceneParams", &binding)) ||
+        binding.Type != D3D_SIT_CBUFFER || binding.BindPoint != 0 || binding.BindCount != 1) return false;
+    constexpr const char* names[] = {"g_ViewProj", "g_CamTime", "g_Params", "g_LightDir", "g_InstanceOffset", "g_InstanceState"};
+    constexpr UINT offsets[] = {0, 64, 80, 96, 112, 128};
+    for (UINT i = 0; i < 6; ++i) {
+        auto* variable = buffer->GetVariableByName(names[i]);
+        D3D11_SHADER_VARIABLE_DESC v{};
+        D3D11_SHADER_TYPE_DESC type{};
+        if (FAILED(variable->GetDesc(&v)) || v.StartOffset != offsets[i] || v.Size != (i == 0 ? 64u : 16u) ||
+            FAILED(variable->GetType()->GetDesc(&type)) || type.Type != D3D_SVT_FLOAT || type.Columns != 4 ||
+            type.Rows != (i == 0 ? 4u : 1u) ||
+            type.Class != (i == 0 ? D3D_SVC_MATRIX_ROWS : D3D_SVC_VECTOR)) return false;
+    }
+    if (FAILED(D3DReflect(g_RangeSceneVS, sizeof(g_RangeSceneVS), IID_PPV_ARGS(&reflection)))) return false;
+    D3D11_SHADER_DESC shader{};
+    if (FAILED(reflection->GetDesc(&shader)) || shader.InputParameters != 4) return false;
+    constexpr const char* semantics[] = {"POSITION", "NORMAL", "TEXCOORD", "MATERIAL"};
+    constexpr BYTE masks[] = {7, 7, 3, 1};
+    for (UINT i = 0; i < 4; ++i) {
+        D3D11_SIGNATURE_PARAMETER_DESC input{};
+        if (FAILED(reflection->GetInputParameterDesc(i, &input)) || std::strcmp(input.SemanticName, semantics[i]) != 0 ||
+            input.SemanticIndex != 0 || input.Mask != masks[i] || input.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32) return false;
+    }
+    return true;
+}
 constexpr auto kAgentTextureFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr float kAgentMaterials[] = {9.0f, 10.0f};
 constexpr const wchar_t* kAgentAssetNames[] = {L"ct_sas", L"t_phoenix"};
@@ -280,6 +330,10 @@ ShootingRangeScene::~ShootingRangeScene() {
 }
 
 bool ShootingRangeScene::CreateRootSignatureAndPso(Dx12Context& ctx, std::string* outError) {
+    if (!ReflectSceneAbi()) {
+        if (outError) *outError = "FXC scene constant/vertex ABI mismatch";
+        return false;
+    }
     ID3D12Device* device = ctx.GetDevice();
 
     D3D12_DESCRIPTOR_RANGE textures{};
@@ -326,7 +380,6 @@ bool ShootingRangeScene::CreateRootSignatureAndPso(Dx12Context& ctx, std::string
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, uv), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
         {"MATERIAL", 0, DXGI_FORMAT_R32_FLOAT, 0, offsetof(Vertex, mat), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-        {"ANIM", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, anim), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
     };
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
@@ -502,7 +555,7 @@ void ShootingRangeScene::AddBox(const float lo[3], const float hi[3], float mat,
 
 void ShootingRangeScene::AddAgentVertex(Vertex& vertex, const float pos[3], const float normal[3],
                                         const float uv[2], float mat) {
-    vertex = {{pos[0], pos[1], pos[2]}, {normal[0], normal[1], normal[2]}, {uv[0], uv[1]}, mat, {}};
+    vertex = {{pos[0], pos[1], pos[2]}, {normal[0], normal[1], normal[2]}, {uv[0], uv[1]}, mat};
 }
 
 void ShootingRangeScene::BuildCorridor() {
@@ -530,32 +583,12 @@ void ShootingRangeScene::BuildCorridor() {
     const float bw0[3] = {-6, 0, 50}, bw1[3] = {6, 0, 50}, bw2[3] = {6, 7, 50}, bw3[3] = {-6, 7, 50};
     AddQuad(bw0, bw1, bw2, bw3, bwN, 6.0f);
 
-    // Cross wall with door opening at z = 15: opening x in [-2.5, 2.5], y in [0, 3.0].
+    // Cross wall and door panels (0.10 m gap); identical to the CPU visibility boxes.
     const float wN[3] = {0, 0, -1};
-    // Left block x[-6,-2.5]
-    {
-        const float p0[3] = {-6, 0, 15}, p1[3] = {-2.5f, 0, 15}, p2[3] = {-2.5f, 7, 15}, p3[3] = {-6, 7, 15};
-        AddQuad(p0, p1, p2, p3, wN, 1.0f);
-    }
-    // Right block x[2.5,6]
-    {
-        const float p0[3] = {2.5f, 0, 15}, p1[3] = {6, 0, 15}, p2[3] = {6, 7, 15}, p3[3] = {2.5f, 7, 15};
-        AddQuad(p0, p1, p2, p3, wN, 1.0f);
-    }
-    // Top block x[-2.5,2.5], y[3.0,7]
-    {
-        const float p0[3] = {-2.5f, 3.0f, 15}, p1[3] = {2.5f, 3.0f, 15}, p2[3] = {2.5f, 7, 15}, p3[3] = {-2.5f, 7, 15};
-        AddQuad(p0, p1, p2, p3, wN, 1.0f);
-    }
-
-    // Door panels (2 panels with narrow 0.10 m gap).
-    {
-        const float p0[3] = {-2.5f, 0.0f, 14.98f}, p1[3] = {-0.05f, 0.0f, 14.98f}, p2[3] = {-0.05f, 3.0f, 14.98f},
-                    p3[3] = {-2.5f, 3.0f, 14.98f};
-        AddQuad(p0, p1, p2, p3, wN, 2.0f);
-        const float q0[3] = {0.05f, 0.0f, 14.98f}, q1[3] = {2.5f, 0.0f, 14.98f}, q2[3] = {2.5f, 3.0f, 14.98f},
-                    q3[3] = {0.05f, 3.0f, 14.98f};
-        AddQuad(q0, q1, q2, q3, wN, 2.0f);
+    for (const auto& wall : core::kCorridorOccluders) {
+        const float p0[3] = {wall.x0, wall.y0, wall.z}, p1[3] = {wall.x1, wall.y0, wall.z};
+        const float p2[3] = {wall.x1, wall.y1, wall.z}, p3[3] = {wall.x0, wall.y1, wall.z};
+        AddQuad(p0, p1, p2, p3, wN, wall.material);
     }
     // Door frame: orange top lintel and side posts.
     {
@@ -762,7 +795,11 @@ void ShootingRangeScene::Shutdown() {
     initialized_ = false;
 }
 
-void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec) {
+double ShootingRangeScene::GetMeshHeadCenterY() const {
+    return agents_[targetFaction_ == core::TargetFaction::T ? 1 : 0].headCenterY;
+}
+
+void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, double timeSec, const core::SceneSample& sample) {
     if (!initialized_ || !msaa_) return;
     ID3D12GraphicsCommandList* cmd = ctx.GetCommandList();
     ID3D12Resource* backBuffer = ctx.GetCurrentBackBuffer();
@@ -771,17 +808,7 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
 
     const float clearCol[4] = {0.50f * 0.60f, 0.50f * 0.60f, 0.50f * 0.60f, 1.0f};
 
-    struct Float4 { float x, y, z, w; };
-    struct SceneCB {
-        float m[16];
-        Float4 camTime;
-        Float4 params;
-        Float4 lightDir;
-        Float4 instanceOffset;
-        Float4 instanceAnim;
-    } cb{};
-    static_assert(sizeof(SceneCB) == kSceneRootConstants * sizeof(float));
-
+    SceneCB cb{};
     const vrr::core::Mat4 vp = vrr::core::BuildViewProj(cam.yawDeg, cam.pitchDeg, cam.moveOffsetX, cam.moveOffsetZ,
                                                        cs2FovDeg_, aspectPreset_);
     std::memcpy(cb.m, vp.m, sizeof(cb.m));
@@ -820,16 +847,17 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     cb.params.y = static_cast<float>(factionIndex);
     cb.params.z = mesh.textured ? 1.0f : 0.0f;
     cb.params.w = kAgentMaterials[factionIndex];
-    const auto drawAgent = [&](float x, float headY, float z) {
-        cb.instanceOffset = {x, 0.0f, z, headY / mesh.headCenterY};
+    const auto drawAgent = [&](const core::TargetState& target) {
+        if (!target.enabled) return;
+        const auto& head = target.head;
+        cb.instanceOffset = {static_cast<float>(head.x), 0.0f, static_cast<float>(head.z),
+                             static_cast<float>(target.scale)};
+        cb.instanceState = {static_cast<float>(target.hitMix), 0, 0, 0};
         cmd->SetGraphicsRoot32BitConstants(0, kSceneRootConstants, &cb, 0);
         cmd->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
     };
-    for (const auto& t : core::kStaticTargets) drawAgent(t.x, t.y, t.z);
-    for (const auto& t : core::kMovingTargets) {
-        cb.instanceAnim = {t.amplitudeX, t.angularSpeed, t.phase, 0.0f};
-        drawAgent(t.baseX, t.centerY, t.centerZ);
-    }
+    for (const auto& target : sample.fixed) drawAgent(target);
+    for (const auto& target : sample.moving) drawAgent(target);
 
     // Resolve MSAA into the back buffer.
     D3D12_RESOURCE_BARRIER barriers[3];
