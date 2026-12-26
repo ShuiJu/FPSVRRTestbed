@@ -6,9 +6,34 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 using namespace vrr::core;
+
+VRR_TEST(input_score, cs2_edpi_and_cm_per_360) {
+    VRR_CHECK_NEAR(ComputeCs2Edpi(1600, 1.0), 1600.0, 1e-12);
+    VRR_CHECK_NEAR(ComputeCs2CmPer360(1600, 1.0), 25.9772727272727, 1e-10);
+    VRR_CHECK_NEAR(ComputeCs2Edpi(800, 1.0), 800.0, 1e-12);
+    VRR_CHECK_NEAR(ComputeCs2CmPer360(800, 1.0), 51.9545454545455, 1e-10);
+    VRR_CHECK_NEAR(ComputeCs2Edpi(400, 2.0), 800.0, 1e-12);
+    VRR_CHECK_NEAR(ComputeCs2CmPer360(400, 2.0), 51.9545454545455, 1e-10);
+    VRR_CHECK_NEAR(ComputeCs2Edpi(800, 1.25), 1000.0, 1e-12);
+    VRR_CHECK_NEAR(ComputeCs2CmPer360(800, 1.25), 41.5636363636364, 1e-10);
+    VRR_CHECK_NEAR(ComputeCs2CmPer360(800, 1.0, 0.044), 25.9772727272727, 1e-10);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    for (int dpi : {0, -1}) {
+        VRR_CHECK(ComputeCs2Edpi(dpi, 1.0) == 0.0);
+        VRR_CHECK(ComputeCs2CmPer360(dpi, 1.0) == 0.0);
+    }
+    for (double sensitivity : {0.0, -1.0, nan, inf, -inf}) {
+        VRR_CHECK(ComputeCs2Edpi(800, sensitivity) == 0.0);
+        VRR_CHECK(ComputeCs2CmPer360(800, sensitivity) == 0.0);
+    }
+    for (double yaw : {0.0, -1.0, nan, inf, -inf})
+        VRR_CHECK(ComputeCs2CmPer360(800, 1.0, yaw) == 0.0);
+}
 
 namespace {
 

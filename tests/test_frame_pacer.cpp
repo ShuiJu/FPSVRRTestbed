@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <vector>
 
@@ -72,4 +74,92 @@ VRR_TEST(frame_pacer, invalid_interval_is_safe) {
         VRR_CHECK(std::isfinite(dt));
         VRR_CHECK(dt >= 0.0);
     }
+}
+
+VRR_TEST(frame_pacer, tearing_keep_alive_interval_math) {
+    VRR_CHECK(std::abs(ComputeTearingKeepAliveIntervalMs(144.0) - 1000.0 / 144.0 / 5.0) < 0.0001);
+    VRR_CHECK(std::abs(ComputeTearingKeepAliveIntervalMs(540.0) - 1000.0 / 540.0 / 5.0) < 0.0001);
+    VRR_CHECK(ComputeTearingKeepAliveIntervalMs(50.0) == 2.0);
+    VRR_CHECK(ComputeTearingKeepAliveIntervalMs(2000.0) == 0.20);
+    for (double hz : {0.0, 1.0, -1.0, static_cast<double>(NAN), static_cast<double>(INFINITY), -static_cast<double>(INFINITY)}) {
+        VRR_CHECK(ComputeTearingKeepAliveIntervalMs(hz) == 2.0);
+    }
+}
+
+VRR_TEST(frame_pacer, wait_frame_with_keep_alive_pumps_and_preserves_cadence) {
+    FramePacer pacer;
+    pacer.SetMode(PacingMode::RelativeInterval);
+    int calls = 0;
+    const double elapsed = pacer.WaitFrameWithKeepAlive(40.0, 3.0, 2.0, [&] {
+        ++calls;
+        return false;
+    });
+    VRR_CHECK(calls == 1);
+    VRR_CHECK(elapsed >= 35.0 && elapsed < 300.0);
+    calls = 0;
+    std::vector<double> callbackTimes;
+    pacer.WaitFrameWithKeepAlive(40.0, 3.0, 2.0, [&] {
+        ++calls;
+        callbackTimes.push_back(FramePacer::QueryTimeMs());
+        return true;
+    });
+    VRR_CHECK(calls >= 2);
+    for (size_t i = 1; i < callbackTimes.size(); ++i) {
+        VRR_CHECK(callbackTimes[i] - callbackTimes[i - 1] >= 2.9);
+    }
+    pacer.Reset();
+    pacer.SetMode(PacingMode::PhaseLocked);
+    const double start = FramePacer::QueryTimeMs();
+    for (int frame = 0; frame < 4; ++frame) {
+        int frameCalls = 0;
+        pacer.WaitFrameWithKeepAlive(20.0, 2.0, 2.0, [&] { ++frameCalls; return true; });
+        VRR_CHECK(frameCalls >= 2);
+    }
+    const double total = FramePacer::QueryTimeMs() - start;
+    VRR_CHECK(total >= 72.0 && total < 200.0);
+}
+
+VRR_TEST(frame_pacer, keep_alive_fallback_and_phase_schedule) {
+    FramePacer pacer;
+    pacer.SetMode(PacingMode::PhaseLocked);
+    int calls = 0;
+    auto callback = [&] { ++calls; return true; };
+    const double start = FramePacer::QueryTimeMs();
+    pacer.WaitFrameWithKeepAlive(10.0, 0.0, 2.0, callback);
+    pacer.WaitFrameWithKeepAlive(10.0, NAN, 2.0, callback);
+    pacer.WaitFrameWithKeepAlive(10.0, -1.0, 2.0, callback);
+    pacer.WaitFrameWithKeepAlive(10.0, INFINITY, 2.0, callback);
+    pacer.WaitFrameWithKeepAlive(10.0, 2.0, 2.0, {});
+    pacer.WaitFrameWithKeepAlive(10.0, 100.0, 2.0, callback);
+    const double elapsed = FramePacer::QueryTimeMs() - start;
+    VRR_CHECK(calls == 0);
+    VRR_CHECK(elapsed >= 50.0 && elapsed < 300.0);
+}
+
+VRR_TEST(frame_pacer, keep_alive_adapts_to_callback_cost) {
+    FramePacer pacer;
+    pacer.SetMode(PacingMode::RelativeInterval);
+    int calls = 0;
+    double lastStart = 0.0;
+    const double start = FramePacer::QueryTimeMs();
+    const double elapsed = pacer.WaitFrameWithKeepAlive(45.0, 3.0, 2.0, [&] {
+        ++calls;
+        lastStart = FramePacer::QueryTimeMs();
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        return true;
+    });
+    VRR_CHECK(calls >= 1);
+    VRR_CHECK(lastStart - start < 39.0);
+    VRR_CHECK(elapsed >= 40.0 && elapsed < 300.0);
+}
+
+VRR_TEST(frame_pacer, keep_alive_shares_phase_with_wait_frame) {
+    FramePacer pacer;
+    pacer.SetMode(PacingMode::PhaseLocked);
+    const double start = FramePacer::QueryTimeMs();
+    pacer.WaitFrame(15.0);
+    const double elapsed = pacer.WaitFrameWithKeepAlive(15.0, 2.0, 2.0, [] { return true; });
+    const double total = FramePacer::QueryTimeMs() - start;
+    VRR_CHECK(elapsed > 0.0 && elapsed < 200.0);
+    VRR_CHECK(total >= 25.0 && total < 300.0);
 }

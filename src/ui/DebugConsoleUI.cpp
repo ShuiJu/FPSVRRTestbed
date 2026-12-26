@@ -452,6 +452,11 @@ void LowLatencyControls(LatencyTabState& s) {
 void DisplayControls(ConsoleState& s) {
     ImGui::TextUnformatted("显示同步");
     EnumButtons(s.latency.sync, kSyncShort, 4.0f);
+    if (s.latency.sync == core::SyncMode::Fixed_VSyncOff_Tearing) {
+        char notice[256];
+        std::snprintf(notice, sizeof(notice), "以高于显示器最高刷新率（%.0f Hz）的频率重复提交，保持最高刷新率并产生真实撕裂。", s.latency.cap.refreshHz);
+        Notice(notice, kWarning);
+    }
     LowLatencyControls(s.latency);
     ImGui::TextUnformatted("靶场照明");
     constexpr const char* lighting[] = {"亮场", "暗场"};
@@ -495,6 +500,37 @@ void ScorePlaybackButtons(ScoreTabState& s, ConsoleActions& actions, const char*
         actions.stopScore = ImGui::Button("停止并复位", {-FLT_MIN, 0});
         ImGui::EndTable();
     }
+}
+
+void MouseSensitivityControls(ScoreTabState& s) {
+    ImGui::PushID("mouseSens");
+    ImGui::BeginDisabled(s.recording);
+    if (ImGui::BeginTable("##mouseInputs", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableNextColumn();
+        ImGui::TextWrapped("鼠标灵敏度");
+        ImGui::TableNextColumn();
+        ImGui::TextWrapped("鼠标 DPI");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        CommitNumberInline("##sens", s.sensitivity, 0.001, 100.0, "%.3f");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        CommitNumberInline("##dpi", s.dpi, 1, 100000, "%d");
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
+    if (ImGui::BeginTable("##mouseCalc", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableNextColumn();
+        ImGui::TextColored(kSubtle, "等效 CS2 eDPI");
+        ImGui::TableNextColumn();
+        ImGui::TextColored(kSubtle, "等效 cm/360");
+        ImGui::TableNextColumn();
+        ImGui::TextColored(kAccent, "%.1f", core::ComputeCs2Edpi(s.dpi, s.sensitivity));
+        ImGui::TableNextColumn();
+        ImGui::TextColored(kAccent, "%.2f cm", core::ComputeCs2CmPer360(s.dpi, s.sensitivity));
+        ImGui::EndTable();
+    }
+    ImGui::PopID();
 }
 
 void CameraControls(ConsoleState& s, ConsoleActions& actions) {
@@ -581,6 +617,8 @@ void CameraControls(ConsoleState& s, ConsoleActions& actions) {
         ImGui::PopID();
         break;
     }
+    ImGui::Separator();
+    MouseSensitivityControls(s.score);
 }
 
 void FrameMonitor(WaveformTabState& s) {
@@ -630,6 +668,11 @@ void LatencyTab(LatencyTabState& s, float scale) {
     if (BeginCard("##cardSync", "同步与定时", scale)) {
         ImGui::TextUnformatted("显示同步");
         EnumButtons(s.sync, kSyncShort, 4.0f);
+        if (s.sync == core::SyncMode::Fixed_VSyncOff_Tearing) {
+            char notice[256];
+            std::snprintf(notice, sizeof(notice), "以高于显示器最高刷新率（%.0f Hz）的频率重复提交，保持最高刷新率并产生真实撕裂。", s.cap.refreshHz);
+            Notice(notice, kWarning);
+        }
         Notice("启用 VRR 还需在显卡控制面板中开启可变刷新率。");
         constexpr const char* pacing[] = {"相位锁定", "相对间隔"};
         EnumCombo("##pacing", "CPU 定时方式", s.pacing, pacing);
@@ -853,23 +896,7 @@ void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
     }
     EndCard();
     if (BeginCard("##cardScoreFiles", "鼠标录制与文件", scale)) {
-        ImGui::BeginDisabled(s.recording);
-        if (ImGui::BeginTable("##mouseSettings", 2, ImGuiTableFlags_SizingStretchSame)) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TextWrapped("鼠标 DPI");
-            ImGui::TableNextColumn();
-            ImGui::TextWrapped("游戏灵敏度");
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            CommitNumberInline("##dpi", s.dpi, 1, 100000, "%d");
-            ImGui::TableNextColumn();
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            CommitNumberInline("##sens", s.sensitivity, 0.001, 100.0, "%.3f");
-            ImGui::EndTable();
-        }
-        ImGui::EndDisabled();
+        MouseSensitivityControls(s);
         actions.recordScore = AccentButton(s.recording ? "停止录制" : "开始录制");
         Field(".vrrscore 文件路径（UTF-8）");
         ImGui::InputText("##scorePath", s.path.data(), s.path.size());

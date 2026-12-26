@@ -404,8 +404,18 @@ bool RunSelfTest(Dx12Context& ctx, Win32Window& window, FrameRenderer& frames, S
     const bool markersPassed = !snapshot.supported ||
         (snapshot.calledSleepCount == presents && snapshot.completedMarkerFrames == presents &&
          snapshot.pairingViolationCount == 0 && (opt.flashIntervalMs <= 0.0 || snapshot.flashMarkerCount > 0));
-    const bool passed = adapterOk && calibOk && loadPassed && smokeFrames == 120 && markersPassed;
+    bool keepAlivePassed = true;
+    if (opt.syncMode == SyncMode::Fixed_VSyncOff_Tearing) {
+        keepAlivePassed = ctx.HasCachedBackBuffer();
+        for (int i = 0; i < 3; ++i) {
+            const bool presented = ctx.PresentCachedFrame();
+            keepAlivePassed = presented && keepAlivePassed;
+        }
+        keepAlivePassed = keepAlivePassed && ctx.GetKeepAlivePresentCount() >= 3;
+    }
+    const bool passed = adapterOk && calibOk && loadPassed && smokeFrames == 120 && markersPassed && keepAlivePassed;
     auto json = LatencyJson(snapshot, cap, opt.latencyMode);
+    json["keepAlivePresents"] = ctx.GetKeepAlivePresentCount();
     json["adapter"] = AdapterJson(adapter);
     json["adapter"]["physical"] = adapterOk;
     json["tearingSupported"] = ctx.IsTearingSupported();
@@ -447,6 +457,8 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         {"m4_console_overview.png", LightingPreset::BrightNeutral,
          {.tab = ConsoleTab::Waveform, .uiCameraMode = UiCameraMode::SingleFlick,
           .fluctuationMode = FluctuationMode::Async, .targetAvgFps = 300.0}},
+        {"m5_console_tearing.png", LightingPreset::BrightNeutral,
+         {.tab = ConsoleTab::Waveform, .syncMode = SyncMode::Fixed_VSyncOff_Tearing}},
         {"m4_playback_clean.png", LightingPreset::BrightNeutral, {.playback = true}},
         {"m4_dark_stress.png", LightingPreset::DarkStress, {}},
         {"m4_osltt_flash.png", LightingPreset::BrightNeutral, {}, true},

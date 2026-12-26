@@ -35,7 +35,7 @@ ctest --test-dir build -C Release --output-on-failure
 | CLI 参数 | 用途 |
 |---|---|
 | `--self-test` | 在无焦点隐藏窗口校准 GPU 负载、验证帧标记并报告实测数据，自动退出。 |
-| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 12 张 DX12 后缓冲 PNG：六张 `m4_*.png`，以及场景页、乐谱页、移动靶锁定、固定靶落点、4:3 拉伸和 T 阵营展示 `m5_target_t_phoenix.png`，自动退出。 |
+| `--capture-screenshots <目录>` | 在无焦点隐藏窗口输出 13 张 DX12 后缓冲 PNG，包含控制台撕裂模式、各实验页面和靶场展示，自动退出。 |
 | `--run-seconds <秒>` | 限时渲染、不绘制控制台，默认显示窗口。 |
 | `--headless` | 以无焦点隐藏窗口执行 CLI 任务；须与限时、自测或截图参数同用。隐藏窗口不用于验证实际显示翻转或光学时延。 |
 | `--sync-mode <vrr\|vsync_off\|vsync_on\|fastsync>` | 选择初始同步模式，默认 `vrr`。 |
@@ -73,6 +73,10 @@ ctest --test-dir build -C Release --output-on-failure
 - **延迟**：查看 CPU 定时、Reflex / Anti-Lag 2 遥测、PC 延迟曲线和 Reflex 自动限帧参考。
 - **测量**：运行 OSLTT 光电测试或 PresentMon 5 秒采集，设置负载、卡顿注入及进阶波形参数。
 - **乐谱**：选择、回放、录制和导入／导出 `.vrrscore`；**盲测**：配置 2AFC / ABX 对比并导出结果。
+
+在「控制台 → 镜头动作」与「乐谱」页可编辑同一组鼠标灵敏度和 DPI，并查看等效 CS2 eDPI 与 cm/360。录制期间参数锁定。
+
+交互模式选择撕裂时，程序在模拟帧之间以高于显示器最高刷新率的频率重复提交缓存画面，尝试让 VRR 显示器保持最高刷新率并在新画面到来时产生撕裂；实际显示状态仍需通过驱动、显示器或光学测量验证。
 
 在「控制台 → 同步与画面 → 干员靶型（CS2 默认）」可切换 **CT (SAS)** / **T (Phoenix)**，同时替换固定靶和移动靶。模型和贴图随可执行文件打包在 `assets/agents/`；加载失败时，该阵营改用程序生成的 3D 人形靶。盲测在开始时锁定靶型，并在 CSV/JSON 中记录 `target_faction`。
 

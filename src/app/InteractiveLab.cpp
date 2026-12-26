@@ -166,6 +166,8 @@ void InteractiveLab::ConfigureInitialFlick(std::optional<core::MovingTargetId> t
 }
 
 void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
+    state_.latency.sync = setup.syncMode.value_or(core::SyncMode::VRR_VSyncOn);
+    ctx_.SetSyncMode(state_.latency.sync);
     visible_ = setup.tab.has_value();
     if (setup.tab) console_.SelectTab(*setup.tab);
     if (setup.fluctuationMode || setup.targetAvgFps) {
@@ -522,7 +524,18 @@ render::SceneCameraInput InteractiveLab::Camera(double sceneTimeSec) const {
 render::SceneCameraInput InteractiveLab::Camera() const { return motion_.Camera(); }
 
 void InteractiveLab::Pace() {
-    if (nextIntervalMs_ > 0.0) pacer_.WaitFrame(nextIntervalMs_);
+    if (nextIntervalMs_ <= 0.0) return;
+    if (interactive_ && ctx_.GetSyncMode() == SyncMode::Fixed_VSyncOff_Tearing &&
+        !motion_.MasksScene() && ctx_.HasCachedBackBuffer()) {
+        const double reportedHz = ctx_.GetAdapterInfo().refreshHz;
+        const double refreshHz = std::isfinite(reportedHz) && reportedHz > 1.0 ? reportedHz : 60.0;
+        const double keepAliveMs = core::ComputeTearingKeepAliveIntervalMs(refreshHz);
+        const double maxGuardMs = std::max(0.5, (1000.0 / refreshHz) * 1.15);
+        pacer_.WaitFrameWithKeepAlive(nextIntervalMs_, keepAliveMs, maxGuardMs,
+                                     [this] { return ctx_.PresentCachedFrame(); });
+    } else {
+        pacer_.WaitFrame(nextIntervalMs_);
+    }
 }
 
 void InteractiveLab::UpdateStimulus(double timeSec) {

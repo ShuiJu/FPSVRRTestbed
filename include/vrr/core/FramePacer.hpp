@@ -3,8 +3,11 @@
 #include "vrr/core/Types.hpp"
 
 #include <cstdint>
+#include <functional>
 
 namespace vrr::core {
+
+double ComputeTearingKeepAliveIntervalMs(double displayRefreshHz);
 
 class FramePacer {
 public:
@@ -25,11 +28,19 @@ public:
 
     double WaitFrame(double targetIntervalMs);
 
+    // Returning false stops further callbacks for this frame; the frame wait continues.
+    // An invalid keep-alive interval or empty callback falls back to WaitFrame.
+    double WaitFrameWithKeepAlive(double targetIntervalMs, double keepAliveIntervalMs, double maxGuardMs,
+                                 const std::function<bool()>& callback);
+
     static double QueryTimeMs();
     static int64_t QueryCounter();
     static int64_t QueryFrequency();
 
 private:
+    double WaitFrameImpl(double targetIntervalMs, double keepAliveIntervalMs, double maxGuardMs,
+                         const std::function<bool()>& callback);
+
     void* timerHandle_ = nullptr; // HANDLE
     PacingMode mode_ = PacingMode::PhaseLocked;
     double wakeMarginMs_ = 0.6;

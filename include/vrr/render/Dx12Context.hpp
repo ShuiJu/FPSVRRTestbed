@@ -67,6 +67,9 @@ public:
     // Transitions a submitted readback frame to PRESENT after capture. Requires GPU idle.
     void PrepareReadbackForPresent();
     void PresentSubmittedFrame();
+    // Presents the most recently submitted rendered frame. Returns false if unavailable
+    // or another frame is in progress; does not start a new application frame.
+    bool PresentCachedFrame();
 
     void WaitForGpuIdle();
 
@@ -84,13 +87,18 @@ public:
     const AdapterInfo& GetAdapterInfo() const { return adapterInfo_; }
     bool IsTearingSupported() const { return tearingSupported_; }
 
-    void SetSyncMode(vrr::core::SyncMode mode) { syncMode_ = mode; }
+    void SetSyncMode(vrr::core::SyncMode mode) {
+        if (syncMode_ != mode) hasCachedBackBuffer_ = false;
+        syncMode_ = mode;
+    }
     vrr::core::SyncMode GetSyncMode() const { return syncMode_; }
     uint64_t GetPresentCallCount() const { return presentCallCount_; }
     HRESULT GetLastPresentHr() const { return lastPresentHr_; }
 
     ID3D12Resource* GetMotionVectorBuffer() const { return motionVectorBuffer_.Get(); }
     ID3D12Resource* GetResolvedDepthBuffer() const { return resolvedDepthBuffer_.Get(); }
+    bool HasCachedBackBuffer() const { return hasCachedBackBuffer_; }
+    uint64_t GetKeepAlivePresentCount() const { return keepAlivePresentCount_; }
 
 private:
     bool CreateSwapChain(const Dx12InitOptions& options, std::string* outError);
@@ -127,6 +135,10 @@ private:
     // Reserved for future Reflex 2 Frame Warp extension (created but not written yet).
     Microsoft::WRL::ComPtr<ID3D12Resource> motionVectorBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> resolvedDepthBuffer_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> cachedBackBuffer_;
+    bool hasCachedBackBuffer_ = false;
+    bool frameClearedBlack_ = false;
+    uint64_t keepAlivePresentCount_ = 0;
 
     uint64_t presentCallCount_ = 0;
     HRESULT lastPresentHr_ = S_OK;

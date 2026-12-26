@@ -8,7 +8,19 @@
 namespace vrr::core {
 
 constexpr double kCs2DefaultMYaw = 0.022;              // deg/count
+constexpr double kCmPerInch = 2.54;
 constexpr double kCs2StandardHfovDeg = 106.260205;     // 16:9 horizontal FOV
+
+inline double ComputeCs2Edpi(int dpi, double sensitivity) {
+    if (dpi <= 0 || !std::isfinite(sensitivity) || sensitivity <= 0.0) return 0.0;
+    return static_cast<double>(dpi) * sensitivity;
+}
+
+inline double ComputeCs2CmPer360(int dpi, double sensitivity, double mYaw = kCs2DefaultMYaw) {
+    const double edpi = ComputeCs2Edpi(dpi, sensitivity);
+    if (edpi <= 0.0 || !std::isfinite(mYaw) || mYaw <= 0.0) return 0.0;
+    return 360.0 * kCmPerInch / (edpi * mYaw);
+}
 
 inline double QuantizationSigmaDeg(double sensitivity, double mYaw = kCs2DefaultMYaw) {
     return (sensitivity * mYaw) / std::sqrt(12.0);

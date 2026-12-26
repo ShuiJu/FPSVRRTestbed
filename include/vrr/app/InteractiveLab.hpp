@@ -26,6 +26,7 @@ public:
                                double decelWeight);
     struct ScreenshotSetup {
         std::optional<ui::ConsoleTab> tab;
+        std::optional<core::SyncMode> syncMode;
         std::optional<ui::UiCameraMode> uiCameraMode;
         std::optional<core::FluctuationMode> fluctuationMode;
         std::optional<double> targetAvgFps;

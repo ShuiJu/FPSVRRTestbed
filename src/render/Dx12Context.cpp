@@ -319,6 +319,29 @@ bool Dx12Context::Initialize(const Dx12InitOptions& options, std::string* outErr
         return false;
     }
 
+    // Match the swap-chain resource exactly so CopyResource can be used in both directions.
+    D3D12_HEAP_PROPERTIES cacheHeap{};
+    cacheHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC cacheDesc{};
+    cacheDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    cacheDesc.Width = width_;
+    cacheDesc.Height = height_;
+    cacheDesc.DepthOrArraySize = 1;
+    cacheDesc.MipLevels = 1;
+    cacheDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    cacheDesc.SampleDesc.Count = 1;
+    cacheDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    cacheDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    hr = device_->CreateCommittedResource(&cacheHeap, D3D12_HEAP_FLAG_NONE, &cacheDesc,
+                                           D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                           IID_PPV_ARGS(&cachedBackBuffer_));
+    if (FAILED(hr)) {
+        if (outError) *outError = "CreateCommittedResource(cached frame) failed: " + HrToString(hr);
+        Shutdown();
+        return false;
+    }
+    hasCachedBackBuffer_ = false;
+
     // Reserved Frame Warp resources (created but not yet written).
     auto createTex = [&](DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out) {
         D3D12_HEAP_PROPERTIES hp{};
@@ -375,6 +398,10 @@ void Dx12Context::Shutdown() {
     commandList_.Reset();
     motionVectorBuffer_.Reset();
     resolvedDepthBuffer_.Reset();
+    cachedBackBuffer_.Reset();
+    hasCachedBackBuffer_ = false;
+    frameClearedBlack_ = false;
+    keepAlivePresentCount_ = 0;
     rtvHeap_.Reset();
     swapChain_.Reset();
     fence_.Reset();
@@ -424,6 +451,8 @@ void Dx12Context::BeginComputeFrame() {
 }
 
 void Dx12Context::ClearBackBufferBlack() {
+    frameClearedBlack_ = true;
+    hasCachedBackBuffer_ = false;
     constexpr float black[] = {0.0f, 0.0f, 0.0f, 1.0f};
     const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_PRESENT,
                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -433,6 +462,7 @@ void Dx12Context::ClearBackBufferBlack() {
 
 void Dx12Context::BeginFrameCommands(bool waitForSwapChain) {
     if (!initialized_ || frameBegun_) return;
+    frameClearedBlack_ = false;
     // frameIndex_ keeps in sync with swapchain back buffer index.
     frameIndex_ = swapChain_->GetCurrentBackBufferIndex();
     // Wait if the allocator for this frame slot is still in flight.
@@ -453,7 +483,27 @@ void Dx12Context::BeginFrameCommands(bool waitForSwapChain) {
 
 void Dx12Context::SubmitFrame(FrameOutput output) {
     if (!initialized_ || !frameBegun_ || frameListClosed_) return;
-    if (output == FrameOutput::Present) {
+    const bool cacheFrame = output == FrameOutput::Present &&
+        syncMode_ == vrr::core::SyncMode::Fixed_VSyncOff_Tearing &&
+        !frameClearedBlack_ && cachedBackBuffer_;
+    if (cacheFrame) {
+        auto* backBuffer = GetCurrentBackBuffer();
+        const D3D12_RESOURCE_BARRIER toCopy[] = {
+            d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE),
+            d3dutil::Transition(cachedBackBuffer_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST),
+        };
+        commandList_->ResourceBarrier(2, toCopy);
+        commandList_->CopyResource(cachedBackBuffer_.Get(), backBuffer);
+        const D3D12_RESOURCE_BARRIER afterCopy[] = {
+            d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_PRESENT),
+            d3dutil::Transition(cachedBackBuffer_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE),
+        };
+        commandList_->ResourceBarrier(2, afterCopy);
+    } else if (output == FrameOutput::Present) {
         const auto barrier = d3dutil::Transition(GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                  D3D12_RESOURCE_STATE_PRESENT);
         commandList_->ResourceBarrier(1, &barrier);
@@ -462,6 +512,7 @@ void Dx12Context::SubmitFrame(FrameOutput output) {
     if (SUCCEEDED(hr)) {
         ID3D12CommandList* lists[] = {commandList_.Get()};
         commandQueue_->ExecuteCommandLists(1, lists);
+        if (cacheFrame) hasCachedBackBuffer_ = true;
     }
     frameListClosed_ = true;
     if (output == FrameOutput::ComputeOnly) FinishFrame();
@@ -508,6 +559,33 @@ void Dx12Context::PresentSubmittedFrame() {
     lastPresentHr_ = swapChain_->Present(syncInterval, presentFlags);
     ++presentCallCount_;
     FinishFrame();
+}
+
+bool Dx12Context::PresentCachedFrame() {
+    if (!initialized_ || frameBegun_ || !hasCachedBackBuffer_ || !cachedBackBuffer_ ||
+        syncMode_ != vrr::core::SyncMode::Fixed_VSyncOff_Tearing) return false;
+    BeginFrameCommands(true);
+    if (!frameBegun_) return false;
+
+    auto* backBuffer = GetCurrentBackBuffer();
+    const auto toDest = d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT,
+                                             D3D12_RESOURCE_STATE_COPY_DEST);
+    commandList_->ResourceBarrier(1, &toDest);
+    commandList_->CopyResource(backBuffer, cachedBackBuffer_.Get());
+    const auto toPresent = d3dutil::Transition(backBuffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_PRESENT);
+    commandList_->ResourceBarrier(1, &toPresent);
+    const HRESULT closeHr = commandList_->Close();
+    frameListClosed_ = true;
+    if (SUCCEEDED(closeHr)) {
+        ID3D12CommandList* lists[] = {commandList_.Get()};
+        commandQueue_->ExecuteCommandLists(1, lists);
+    }
+    lastPresentHr_ = swapChain_->Present(0, tearingSupported_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    ++presentCallCount_;
+    ++keepAlivePresentCount_;
+    FinishFrame();
+    return SUCCEEDED(closeHr) && SUCCEEDED(lastPresentHr_);
 }
 
 void Dx12Context::FinishFrame() {
