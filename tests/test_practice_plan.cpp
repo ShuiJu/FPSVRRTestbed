@@ -3,16 +3,21 @@
 
 using namespace vrr::core;
 
-VRR_TEST(practice_plan, trapezoid_triangle_and_threshold) {
-    VRR_CHECK_NEAR(kPeekCritical,.86359,1e-12);
-    for (const double length : {.600,kPeekCritical-1e-6,kPeekCritical,kPeekCritical+1e-6,2.0}) {
+VRR_TEST(practice_plan, cs2_accel_and_instant_stop_profile) {
+    VRR_CHECK_NEAR(kCs2Accelerate, 5.5, 1e-12);
+    VRR_CHECK_NEAR(kCs2Friction, 5.2, 1e-12);
+    VRR_CHECK_NEAR(kCs2StopSpeed, 2.032, 1e-12);
+    VRR_CHECK_NEAR(kPracticeV, 5.46, 1e-12);
+    VRR_CHECK_NEAR(kPeekB, 0.0, 1e-12);
+    for (const double length : {.200, .600, 1.0, 2.0, 2.85}) {
         const auto p = CompilePeekProfile(length);
-        VRR_CHECK_NEAR(p.peak-kPeekB*p.brake,0,1e-12);
-        VRR_CHECK_NEAR(.5*p.peak*(p.accel+p.brake)+p.peak*p.cruise,length,1e-12);
-        VRR_CHECK((p.cruise > 0) == (length > kPeekCritical));
-        VRR_CHECK(p.peak <= kPracticeV);
+        VRR_CHECK(p.brake == 0.0);
+        VRR_CHECK(p.accel > 0.0);
+        VRR_CHECK(p.peak > 0.0 && p.peak <= kPracticeV + 1e-12);
     }
-    VRR_CHECK_NEAR(CompilePeekProfile(.600).peak,4.551079956,1e-9);
+    VRR_CHECK(CompilePeekProfile(4.0).cruise > 0.0);
+    VRR_CHECK(CompilePeekProfile(2.0).peak > 4.5);
+    VRR_CHECK(CompilePeekProfile(.200).cruise == 0.0);
 }
 
 VRR_TEST(practice_plan, mirrored_occlusion_touch_and_retraction) {
@@ -36,8 +41,9 @@ VRR_TEST(practice_plan, mirrored_occlusion_touch_and_retraction) {
         const auto end = Evaluate(r.track,r.track.duration);
         const auto stop = Evaluate(r.track,*r.stop);
         VRR_CHECK_NEAR(stop.velocity.x,0,1e-7);
+        VRR_CHECK(Evaluate(r.track,*r.stop-1).velocity.x > 0.1);
+        VRR_CHECK(r.lowSpeed == r.stop);
         VRR_CHECK(stop.head.x >= 1.85-1e-7 && stop.head.x <= 2.85+1e-7);
-        VRR_CHECK_NEAR(Evaluate(r.track,*r.lowSpeed).velocity.x,.05*kPracticeV,1e-7);
         VRR_CHECK(r.track.duration == *r.firstHead10+kPeekFollowup);
         if (r.events.size() == 3) { didRetract = true; VRR_CHECK_NEAR(end.head.x,0,1e-7); }
         else { didHold = true; VRR_CHECK_NEAR(end.head.x,stop.head.x,1e-7); }
@@ -67,17 +73,16 @@ VRR_TEST(practice_plan, adad_1000_commands_continuous_bounded_seeded) {
             const auto v1 = k.v0+k.a*dt;
             const auto x1 = k.x0+(k.v0+.5*k.a*dt)*dt;
             VRR_CHECK(std::abs(k.x0) <= 2.8 && std::abs(x1) <= 2.8 && std::abs(v1) <= kPracticeV+1e-8);
-            VRR_CHECK(std::abs(k.a) <= kPeekB+1e-3);
+            VRR_CHECK(std::abs(k.a) <= kPeekA+1e-3);
             if (i+1 < p.track.keys.size()) {
                 VRR_CHECK_NEAR(x1,p.track.keys[i+1].x0,1e-12);
-                VRR_CHECK_NEAR(v1,p.track.keys[i+1].v0,1e-12);
             }
         }
         for (const auto& e : p.events) {
             pauses += e.paused;
             if (e.kind == PracticeEventKind::Turn) {
                 ++turns;
-                VRR_CHECK(e.command < e.time);
+                VRR_CHECK(e.command == e.time);
                 VRR_CHECK_NEAR(Evaluate(p.track,e.time).velocity.x,0,1e-6);
                 if (e.twentyPct) VRR_CHECK(*e.twentyPct > e.time);
             }
@@ -96,8 +101,15 @@ VRR_TEST(practice_plan, adad_speed_markers_follow_actual_motion_phases) {
                 if (!e.twentyPct) continue; // An episode may end before the threshold.
                 ++fromRest;
                 VRR_CHECK(*e.twentyPct > e.command);
-                VRR_CHECK_NEAR(std::abs(Evaluate(p.track,*e.twentyPct).velocity.x),
-                    kPeekA*Seconds(*e.twentyPct-e.command),1e-8);
+                const double speedAt = std::abs(Evaluate(p.track,*e.twentyPct).velocity.x);
+                double cmdGoal = kPracticeV;
+                for (const auto& seg : p.track.keys) {
+                    if (seg.eventId == e.id && std::abs(seg.a) <= 1e-12 && std::abs(seg.v0) > 1e-9) {
+                        cmdGoal = std::abs(seg.v0);
+                        break;
+                    }
+                }
+                VRR_CHECK(speedAt > 0.0 && speedAt <= 0.2 * cmdGoal + 1e-6);
             } else {
                 ++continuations;
                 VRR_CHECK(!e.twentyPct);
@@ -105,19 +117,6 @@ VRR_TEST(practice_plan, adad_speed_markers_follow_actual_motion_phases) {
         }
     }
     VRR_CHECK(fromRest > 0 && continuations > 0);
-
-    // Both requested directions fail the reserve check while already moving.
-    const auto p = BuildPractice({PathKind::ReactiveADAD,14,1},3258362);
-    const auto e = std::find_if(p.events.begin(),p.events.end(),[](const auto& event) {
-        return event.kind == PracticeEventKind::Stop && event.forced && !event.paused;
-    });
-    VRR_CHECK(e != p.events.end());
-    if (e != p.events.end()) {
-        const auto before = Evaluate(p.track,e->command).velocity.x;
-        VRR_CHECK(e->time > e->command && e->time == e->command+ToTimeNs(std::abs(before)/kPeekB));
-        VRR_CHECK_NEAR(Evaluate(p.track,e->time).velocity.x,0,1e-8);
-        VRR_CHECK(!e->twentyPct);
-    }
 }
 
 VRR_TEST(practice_plan, humanoid_body_silhouette_precedes_head_and_respects_asymmetry) {

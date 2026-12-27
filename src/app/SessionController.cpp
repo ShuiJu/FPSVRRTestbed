@@ -83,7 +83,7 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
                 return reject("请先结束当前操作或确认预设。");
             if (c.activity == Activity::GrayField && (c.grayStep < 1 || c.grayStep > 3)) return reject("请选择 1 至 3 号灰阶档位。");
             if (c.activity == Activity::Recording && s.draftDirty)
-                return reject("请先保存当前乐谱草稿，再开始新录制。");
+                return reject("请先保存当前轨迹草稿，再开始新录制。");
             s.activity = c.activity;
             ++s.sessionId;
             s.plan = {s.plan.version + 1, c.activity, s.config};
@@ -144,16 +144,6 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
             s.config = c.config;
         } else if constexpr (std::is_same_v<C, ApplyPreset>) {
             if (!available) return reject("请在任务结束后应用预设。");
-            if (c.preset == Preset::ScoreCompare) {
-                // Comparing a score projects a result; it is not a configuration edit.
-                t.effect = Effect::ReviewScore;
-                return;
-            }
-            if (c.preset == Preset::Cadence300 && std::abs(s.config.outputHz - 540.0) > 1.0 && !c.confirmed) {
-                s.pendingPreset = c.preset;
-                t.reason = "当前显示器刷新率与 540 Hz 有差异，确认后将按实际刷新率应用预设。";
-                return;
-            }
             if (c.preset == Preset::DarkSweep && !c.confirmed) {
                 s.pendingPreset = c.preset;
                 t.reason = "请确认光电传感器已就绪，再应用暗场测试光照。";
@@ -161,11 +151,7 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
             }
             s.pendingPreset.reset();
             s.previousPreset = SessionState::PresetSnapshot{s.config, s.page};
-            if (c.preset == Preset::Cadence300) {
-                s.config.targetFps = 300;
-                s.config.controlFps = s.config.outputHz > 0 ? s.config.outputHz / 2 : 0;
-                s.config.perfect = s.config.human = s.config.requestVrr = true;
-            } else if (c.preset == Preset::Queue35) s.config.gpuMs = 3.5;
+            if (c.preset == Preset::Queue35) s.config.gpuMs = 3.5;
             for (const auto& entry : kPracticePresets) if (c.preset == entry.id) {
                 s.config.practiceMode = entry.mode;
                 ++s.practicePresetRevision;

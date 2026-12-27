@@ -4,8 +4,8 @@
 namespace vrr::ui::detail {
 
 void ScorePicker(ScoreTabState& s, ConsoleActions& actions) {
-    constexpr const char* builtins[] = {"跟枪平移", "急停甩枪", "横移锁头", "负载扇区横扫"};
-    Field("内建动作乐谱");
+    constexpr const char* builtins[] = {"匀速跟枪平移", "入点急停甩枪", "等高横移锁头", "负载扇区横扫"};
+    Field("内建鼠标轨迹");
     actions.selectScore = ImGui::Combo("##builtins", &s.builtin, builtins, IM_ARRAYSIZE(builtins));
 }
 
@@ -54,7 +54,7 @@ void MouseSensitivityControls(ScoreTabState& s) {
 
 void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
     const bool diagnostic = !s.packetStatus.empty();
-    if (diagnostic && BeginCard("##cardPacketQpc", "高精度鼠标输入与乐谱信息", scale)) {
+    if (diagnostic && BeginCard("##cardPacketQpc", "高精度鼠标输入与轨迹信息", scale)) {
         Status(s.scoreKind);
         Notice(s.packetStatus.c_str());
         const auto& r = s.rate;
@@ -89,13 +89,8 @@ void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
         } else ImGui::TextUnformatted("输入间隔：待采集");
     }
     if (diagnostic) EndCard();
-    if (BeginCard("##cardScorePlay", "内建乐谱与回放", scale)) {
+    if (BeginCard("##cardScorePlay", "内建轨迹与回放", scale)) {
         ScorePicker(s, actions);
-        constexpr const char* descriptions[] = {
-            "平滑平移，检查跟枪时的运动清晰度。", "模拟入点后急停并甩枪。",
-            "横向移动时保持瞄准高度。", "横扫负载扇区，观察降帧过渡。",
-        };
-        Notice(descriptions[s.builtin]);
         if (s.bound) {
             ImGui::Checkbox("按录制原始帧对齐回放", &s.originalCuts);
         } else {
@@ -128,7 +123,7 @@ void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
         Field(".vrrscore 文件路径（UTF-8）");
         if (ImGui::InputText("##scorePath", s.path.data(), s.path.size())) s.overwrite = false;
         if (diagnostic) {
-            if (!s.resolvedPath.empty()) Notice(s.resolvedPath.c_str());
+            if (!s.resolvedPath.empty() && s.resolvedPath != std::string_view(s.path.data())) Notice(s.resolvedPath.c_str());
             ImGui::BeginDisabled(s.fixture != 0);
             actions.browseScore = ImGui::Button("选择路径…");
             if (actions.browseScore) s.overwrite = false;
@@ -142,7 +137,7 @@ void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
             ImGui::EndDisabled();
             ImGui::SameLine();
             ImGui::BeginDisabled(s.bound);
-            actions.bindLegacy = ImGui::Button("绑定当前视角升级乐谱");
+            actions.bindLegacy = ImGui::Button("绑定当前视角升级轨迹");
             ImGui::EndDisabled();
             ImGui::EndDisabled();
         }

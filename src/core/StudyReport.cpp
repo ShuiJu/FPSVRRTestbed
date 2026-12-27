@@ -22,7 +22,7 @@ constexpr const char* kinds[] = {"comparison", "same_test", "same_reference", "n
 constexpr const char* reasons[] = {"", "late_frame", "focus_lost", "cancelled", "not_reached", "device_error"};
 Json Optional(std::optional<double> x) { return x && std::isfinite(*x) ? Json(*x) : Json(nullptr); }
 Json TrialRow(const TrialSpec& t, const SessionLog& log) {
-    const bool comparable = t.assignment.kind == TrialKind::Comparison && t.answered && t.missing == MissingReason::None && !log.practice;
+    const bool comparable = t.assignment.kind == TrialKind::Comparison && t.answered && t.missing == MissingReason::None;
     const auto metric = [](auto x, bool hasTracking, double onHead) { return x ? x : hasTracking ? std::optional{onHead} : std::nullopt; };
     auto a = metric(t.metricA, t.hasTrackingA, t.trackOnHeadPctA);
     auto b = metric(t.metricB, t.hasTrackingB, t.trackOnHeadPctB);
@@ -144,7 +144,7 @@ AnalysisInput Finalize(const SessionLog& log) {
         if (!valid) ++out.missing;
         switch (t.assignment.kind) {
         case TrialKind::Comparison:
-            if (valid && !log.practice) {
+            if (valid) {
                 ++out.comparisonAnswered;
                 if (t.choseVrrOrCorrect) ++out.testOrCorrect;
                 auto& answered = lastTrials.contains(t.trialIndex) ? out.terminalBlockAnswered : out.otherBlockAnswered;

@@ -120,7 +120,7 @@ bool SaveReportScore(const fs::path& path, const core::ScoreDocument& doc, const
                      bool overwrite, std::string& error) {
     std::error_code ec;
     if (!IsAbsoluteReportDir(path.native()) || path.filename().empty() || path.filename() == L".") {
-        error = "请填写有效的乐谱保存路径。"; return false;
+        error = "请填写有效的轨迹保存路径。"; return false;
     }
     const auto destination = NativeReportPath(path);
     const auto occupied = fs::exists(destination,ec);
@@ -129,7 +129,7 @@ bool SaveReportScore(const fs::path& path, const core::ScoreDocument& doc, const
         if (protectedPath->empty()) continue;
         const auto p = Canonical(path,ec), q = Canonical(*protectedPath,ec);
         if ((!p.empty() && !q.empty() && SameComponent(p,q)) || fs::equivalent(destination,NativeReportPath(*protectedPath),ec)) {
-            error = "已导入的乐谱为只读样本，请另存为新文件名。"; return false;
+            error = "已导入的轨迹为只读样本，请另存为新文件名。"; return false;
         }
         ec.clear();
     }

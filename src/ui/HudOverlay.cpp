@@ -61,7 +61,7 @@ void PracticeHud(const WorkbenchView& view, ImVec2 display) {
         if (p.warmup) ImGui::Text("热身 · %.1f s",p.remaining);
         else if (benchmark) {
             // A CoverPeek countdown would reveal the random onset or the catch interval.
-            if (cover) ImGui::TextUnformatted("基准进行中");
+            if (cover) ImGui::TextUnformatted("正式测试进行中");
             else ImGui::Text("剩余 %.1f s",p.remaining);
         } else {
             if (cover) ImGui::Text("掩体拉枪 · %.0f m",p.depth);

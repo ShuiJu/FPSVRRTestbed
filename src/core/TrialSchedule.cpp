@@ -49,10 +49,12 @@ TrialSchedule Counterbalance(const StudyPlan& plan, uint64_t seed) {
     for (std::size_t b = 0; b < out.blockSizes.size(); ++b) add(out.blockSizes[b], b);
 
     // Round n/4, i.e. about 20% of comparison + identical-control trials.
-    const auto same = controls.Balanced(plan.comparisons / 4 + (plan.comparisons % 4 >= 2 ? 1u : 0u));
     std::vector<TrialAssignment> catches;
-    for (const int test : same)
-        catches.push_back({test ? TrialKind::SameTest : TrialKind::SameReference, test != 0, false, std::nullopt});
+    if (plan.includeSameControls) {
+        const auto same = controls.Balanced(plan.comparisons / 4 + (plan.comparisons % 4 >= 2 ? 1u : 0u));
+        for (const int test : same)
+            catches.push_back({test ? TrialKind::SameTest : TrialKind::SameReference, test != 0, false, std::nullopt});
+    }
     for (std::size_t i = 0; i < plan.noTargetControls; ++i)
         catches.push_back({TrialKind::NoTarget, controls.Below(2) != 0, false, std::nullopt});
     controls.Shuffle(catches);

@@ -17,7 +17,7 @@ enum class Activity { Idle, Formal, Practice, Benchmark, Capture, Recording, Pla
 using core::PublicPhase;
 using core::SubjectView;
 enum class Page { Home, Wave, Latency, Measurement, Score, Blind, Practice, Review };
-enum class Preset { Cadence300, ScoreCompare, Queue35, DarkSweep, PeekRT, Reactive };
+enum class Preset { Queue35, DarkSweep, PeekRT, Reactive };
 enum class PracticeMode { Reactive, PeekAcquisition, PeekSimple, CausalDemo };
 struct PracticePreset { Preset id; unsigned version; const char* name; PracticeMode mode;
     const char* hardware; const char* metric; const char* restriction; };

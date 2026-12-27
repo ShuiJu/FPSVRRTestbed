@@ -5,7 +5,7 @@ namespace vrr::ui::detail {
 
 namespace {
 
-constexpr const char* kCameraLabels[] = {"自由视角", "锁移动靶 (L)", "一次定位 (K)", "乐谱回放"};
+constexpr const char* kCameraLabels[] = {"自由视角", "锁移动靶 (L)", "一次定位 (K)", "轨迹回放"};
 
 } // namespace
 
@@ -98,7 +98,7 @@ void CameraControls(ConsoleState& s, ConsoleActions& actions) {
         ImGui::PushID("camScore");
         ScorePicker(s.score, actions);
         ScorePlaybackButtons(s.score, actions, "倒计时回放 (Space)");
-        Notice("录制或导入 .vrrscore 请前往「乐谱」页。");
+        Notice("录制或导入 .vrrscore 请前往「轨迹」页。");
         Status(s.score.status);
         ImGui::PopID();
         break;

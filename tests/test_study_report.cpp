@@ -95,3 +95,29 @@ VRR_TEST(study_report, failed_staged_validation_keeps_both_destinations) {
     VRR_CHECK(std::distance(std::filesystem::directory_iterator(dir), std::filesystem::directory_iterator{}) == 2);
     std::filesystem::remove_all(dir);
 }
+
+VRR_TEST(study_report, quick_4_trial_practice_exports_real_scores) {
+    SessionLog log;
+    log.locked = true;
+    log.practice = true;
+    log.session = "quick4";
+    log.trials.resize(4);
+    for (int i = 0; i < 4; ++i) {
+        log.trials[i].trialIndex = i;
+        log.trials[i].answered = true;
+        log.trials[i].chosenIndex = 0;
+        log.trials[i].choseVrrOrCorrect = (i < 3);
+    }
+    const auto input = Finalize(log);
+    VRR_CHECK(input.comparisonAnswered == 4 && input.testOrCorrect == 3);
+    const auto dir = std::filesystem::temp_directory_path() / ("vrr-study-q4-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(dir);
+    const ReportRoot root{dir / "study.csv", dir / "study.json"};
+    VRR_CHECK(ExportStudy(input, root).ok);
+    const auto doc = nlohmann::json::parse(std::ifstream(root.json));
+    VRR_CHECK(doc.at("practice") == true);
+    VRR_CHECK(doc.at("comparison_answered") == 4);
+    VRR_CHECK_NEAR(doc.at("comparison_proportion").get<double>(), 0.75, 1e-12);
+    std::filesystem::remove_all(dir);
+}

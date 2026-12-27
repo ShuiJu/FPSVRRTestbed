@@ -143,7 +143,7 @@ private:
         std::optional<core::TimeNs> flashAt, lastFire;
         core::TimeNs elapsed = 0, hudAt = 0;
         uint64_t generation = 0, session = 0, lastSeq = core::kEmptySequence, dropped = 0;
-        bool showFeedback = false, finishing = false, benchmark = false, killed = false;
+        bool showFeedback = false, finishing = false, benchmark = false, killed = false, automaticDemo = false;
     };
     struct PracticeResult {
         uint64_t session;
@@ -155,6 +155,7 @@ private:
         std::vector<core::PracticeFrame> frames;
         std::vector<core::PracticeEvent> events;
         std::optional<core::TimeNs> lowSpeed;
+        bool automaticDemo = false;
     };
     static PracticeResult ScorePractice(PracticeCapture, const std::filesystem::path&);
     static bool WritePracticeResult(PracticeResult&);
@@ -185,21 +186,12 @@ private:
         bool freeAim;
     };
     std::optional<ActivityBackup> activityBackup_;
-    struct CadenceBackup {
-        core::WarpOptions options;
-        core::FluctuationMode fluctuation;
-        std::vector<double> source;
-        std::string sourceLabel;
-        bool rawReplay, yawSector, useImportedWaveform;
-        int hitchFrames;
-    };
     struct PresetBackup {
         TargetLockState lock;
         ui::UiCameraMode camera;
         core::SyncMode sync;
         render::LightingPreset lighting;
         bool gpu;
-        std::optional<CadenceBackup> cadence;
     };
     std::optional<PresetBackup> presetBackup_;
     std::string feedback_, presetDiff_, reportPath_;

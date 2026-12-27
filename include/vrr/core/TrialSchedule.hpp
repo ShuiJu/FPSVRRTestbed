@@ -12,6 +12,7 @@ enum class TrialKind { Comparison, SameTest, SameReference, NoTarget };
 struct StudyPlan {
     std::size_t comparisons = 0;
     std::size_t noTargetControls = 0;
+    bool includeSameControls = true;
 };
 struct TrialAssignment {
     TrialKind kind = TrialKind::Comparison;

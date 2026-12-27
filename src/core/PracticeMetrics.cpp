@@ -60,7 +60,7 @@ EpisodeMetrics ScoreEpisode(const PracticePlan& plan, const InputTimeline& input
     EpisodeMetrics out;
     out.kind = plan.task.kind; out.depth = plan.task.depth; out.side = plan.side;
     out.catchTrial = plan.catchTrial; out.simpleRt = plan.task.simpleRt;
-    out.valid = input.valid && input.hz > 0 && (!input.automatic ||
+    out.valid = input.valid && input.hz > 0 && (!(input.automatic || input.perfectLock) ||
         (plan.task.kind == PathKind::ReactiveADAD && input.packets.empty()));
     out.complete = input.duration >= plan.track.duration;
     out.commands = plan.commands; out.forcedCommands = plan.forcedCommands;
@@ -103,7 +103,10 @@ EpisodeMetrics ScoreEpisode(const PracticePlan& plan, const InputTimeline& input
             if (frame.present && *frame.present > now) break;
             if (frame.present) {
                 lastSubmitted = frame.sample;
-                if (input.automatic) {
+                if (input.perfectLock) {
+                    const auto camera = ComputeCameraLookAtPoint(plan.eye.x,plan.eye.z,Evaluate(plan.track,frame.sample).head,plan.eye.y);
+                    submittedPose.yaw = camera.yawDeg; submittedPose.pitch = camera.pitchDeg;
+                } else if (input.automatic) {
                     const auto camera = QueryCausalTracker(*input.automatic,frame.sample);
                     submittedPose.yaw = camera.yaw; submittedPose.pitch = camera.pitch;
                 } else if (frame.lastSeq != kEmptySequence) {
@@ -151,7 +154,10 @@ EpisodeMetrics ScoreEpisode(const PracticePlan& plan, const InputTimeline& input
         if (i+1 == breaks.size()) break;
         const auto dt = breaks[i+1]-now;
         auto aim = pose;
-        if (input.automatic) {
+        if (input.perfectLock) {
+            const auto camera = ComputeCameraLookAtPoint(plan.eye.x,plan.eye.z,Evaluate(plan.track,now+dt/2).head,plan.eye.y);
+            aim.yaw = camera.yawDeg; aim.pitch = camera.pitchDeg;
+        } else if (input.automatic) {
             const auto camera = QueryCausalTracker(*input.automatic,now+dt/2);
             aim.yaw = camera.yaw; aim.pitch = camera.pitch;
         }

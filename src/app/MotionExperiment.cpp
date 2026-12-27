@@ -421,13 +421,14 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
         lastLiveInputSec_.reset();
         lastTargetTickSec_.reset();
         blind.preset = std::clamp(blind.preset, 0, static_cast<int>(presets_.size()) - 1);
-        blind.totalRounds = blind.totalRounds < 8 ? std::max(1, blind.totalRounds) : blind.totalRounds == 30 ? 30 : 24;
+        blind.totalRounds = blind.totalRounds < 8 ? 4 : blind.totalRounds == 30 ? 30 : 24;
+        const bool quickMode = blind.totalRounds < 8;
         blindCameraMode_ = blind.cameraMode;
         if (BlindIsActiveTask()) blind.protocol = core::BlindProtocol::TwoAFC;
-        const std::size_t noTarget = BlindIsActiveTask() ? 2 : 0;
+        const std::size_t noTarget = (!quickMode && BlindIsActiveTask()) ? 2 : 0;
         activePreset_ = static_cast<std::size_t>(blind.preset);
         const auto& preset = *ActivePreset();
-        const int catchRounds = static_cast<int>(std::lround(blind.totalRounds * core::BlindTestController::kCatchTrialRatio));
+        const int catchRounds = quickMode ? 0 : static_cast<int>(std::lround(blind.totalRounds * core::BlindTestController::kCatchTrialRatio));
         std::random_device random;
         uint64_t fixtureIndex = 0;
         const auto nextSeed = [&] {
@@ -454,10 +455,10 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
         if (compareFps) {
             blind_.ConfigureFrameRateSession(blind.protocol, blind.totalRounds - catchRounds,
                                              blindFpsSharedSync_, blind.fpsTest, blind.fpsRef,
-                                             core::StabilityPreset::TightJitter, seed, blindMotionSeed_, noTarget);
+                                             core::StabilityPreset::TightJitter, seed, blindMotionSeed_, noTarget, !quickMode);
         } else {
             blind_.ConfigureSession(blind.protocol, blind.totalRounds - catchRounds,
-                                    preset.modeA, preset.modeB, preset.stability, seed, blindMotionSeed_, noTarget);
+                                    preset.modeA, preset.modeB, preset.stability, seed, blindMotionSeed_, noTarget, !quickMode);
         }
         blindTestFps_ = blind_.GetTestFps();
         blindRefFps_ = blind_.GetReferenceFps();
@@ -601,7 +602,7 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
         meta.sensitivity = state.sensitivity;
         SelectScore(core::GenerateBuiltinScore(static_cast<core::BuiltinScoreId>(state.builtin), meta));
         scoreSource_.clear(); DescribeScore(state);
-        state.status = "已选择内置乐谱：" + selectedScore_.meta.name;
+        state.status = "已选择内置轨迹：" + selectedScore_.meta.name;
     }
     const auto path = (actions.loadScore || actions.saveScore) ?
         ResolveReportPath(reportRoot_,DecodeReportUtf8(state.path.data())) : std::nullopt;
@@ -609,13 +610,13 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
         core::ScoreDocument loaded;
         std::string error = "请填写有效路径。";
         if (!path || !core::LoadScoreDocument(NativeReportPath(*path),loaded,error)) {
-            state.status = "乐谱载入出错：" + error;
+            state.status = "轨迹载入出错：" + error;
         } else {
             ResetScorePlayback();
             if (loaded.version == 1) SelectScore(std::move(loaded.legacy));
             else bound_ = std::move(loaded);
             scoreSource_ = *path; DescribeScore(state);
-            state.status = "已载入乐谱：" + (bound_ ? bound_->meta.name : selectedScore_.meta.name);
+            state.status = "已载入轨迹：" + (bound_ ? bound_->meta.name : selectedScore_.meta.name);
         }
     }
     if (actions.bindLegacy && !bound_ && !state.recording) {
@@ -641,7 +642,7 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
             prevWasd = sample.wasdMask;
         }
         if (selectedScore_.samples.size() >= core::kMaxScoreRecords) {
-            state.status = "绑定失败：旧版乐谱帧数超过上限。";
+            state.status = "绑定失败：旧版轨迹帧数超过上限。";
             return;
         }
         core::ScoreDocument d;
@@ -674,16 +675,16 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
         }
         d.durationTicks = d.cuts.back().cutTick;
         ResetScorePlayback(); bound_ = std::move(d); DescribeScore(state);
-        state.status = "已绑定到当前视角与移动靶，请另存为新版乐谱。";
+        state.status = "已绑定到当前视角与移动靶，请另存为新版轨迹。";
     }
     if (actions.saveScore) {
         std::string error = "请填写有效路径。";
-        if (!bound_) state.status = "请先绑定为新版乐谱，或开始高精度录制。";
+        if (!bound_) state.status = "请先绑定为新版轨迹，或开始高精度录制。";
         else if (path && SaveReportScore(*path,*bound_,scoreSource_,state.overwrite,error)) {
-            state.status = "乐谱已保存。";
+            state.status = "轨迹已保存。";
             state.draftDirty = false;
         }
-        else state.status = "乐谱保存出错：" + error;
+        else state.status = "轨迹保存出错：" + error;
         state.overwrite = false;
     }
     if (actions.playScore && !state.recording) StartScore(state, nowSec);
@@ -705,11 +706,11 @@ void MotionExperiment::SelectScore(core::InputScoreData score) {
 void MotionExperiment::StartScore(ScoreTabState& state, double nowSec) {
     ResetScorePlayback();
     if (bound_) {
-        if (!core::CanReplay(*bound_)) { state.status = "当前乐谱仅含参数记录，请载入含轨迹的乐谱。"; return; }
+        if (!core::CanReplay(*bound_)) { state.status = "当前文件仅含参数记录，请载入含完整轨迹的文件。"; return; }
         resumeFreeAim_ = freeAim_;
         boundReplay_.Reset(*bound_);
         boundSample_ = boundReplay_.AtCut(*bound_,0);
-        if (!boundSample_.evaluable) { state.status = "请载入包含完整轨迹的乐谱再回放。"; return; }
+        if (!boundSample_.evaluable) { state.status = "请载入包含完整轨迹的文件再回放。"; return; }
         boundPlaying_ = true;
     } else {
         scorePlayer_.Trigger();
@@ -732,11 +733,11 @@ void MotionExperiment::DescribeScore(ScoreTabState& state) {
     state.bound = bound_.has_value();
     state.canPlay = !bound_ || core::CanReplay(*bound_);
     if (!bound_) {
-        state.scoreKind = "v1 旧版乐谱";
+        state.scoreKind = "v1 旧版轨迹";
         state.rate = {};
         return;
     }
-    state.scoreKind = state.canPlay ? "场景绑定乐谱" : "仅参数乐谱";
+    state.scoreKind = state.canPlay ? "场景绑定轨迹" : "仅参数记录";
     if (bound_->meta.quality != core::PerPacket || bound_->meta.dropped) state.scoreKind += " · 常规精度";
     state.rate = core::EstimateRate(bound_->packets,bound_->qpcHz);
     state.rate.configuredHz = bound_->meta.configuredHz;
@@ -754,7 +755,7 @@ void MotionExperiment::StopRecordingOnFocusLoss(ScoreTabState& state) {
 
 void MotionExperiment::FinishRecording(ScoreTabState& state) {
     state.recording = false;
-    if (!recording_) { state.status = "录制已取消，保留原乐谱。"; return; }
+    if (!recording_) { state.status = "录制已取消，保留原轨迹。"; return; }
     ResetScorePlayback();
     auto& d = *recording_;
     d.durationTicks = d.cuts.back().cutTick;
@@ -961,7 +962,7 @@ void MotionExperiment::Advance(MotionState& state, double nowSec, std::optional<
     if (targetLockEnabled_ && !activePreset_ && state.targetLock.enabled) UpdateLockPlan(state.targetLock);
     if (!targetLockEnabled_ && state.targetLock.human && IsScorePlaying()) {
         state.targetLock.human = false;
-        state.targetLock.status = "已切出拟人跟枪演示，进入乐谱回放。";
+        state.targetLock.status = "已切出拟人跟枪演示，进入轨迹回放。";
     }
 
     const auto playback = scorePlayer_.GetState();

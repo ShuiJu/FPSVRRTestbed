@@ -188,7 +188,8 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
                                            SyncMode testMode,
                                            SyncMode referenceMode,
                                            StabilityPreset preset,
-                                           uint32_t seed, uint64_t motionSeed, std::size_t noTargetControls) {
+                                           uint32_t seed, uint64_t motionSeed, std::size_t noTargetControls,
+                                           bool includeSameControls) {
     protocol_ = protocol;
     comparisonKind_ = BlindComparisonKind::SyncMode;
     testFps_ = 0.0;
@@ -204,7 +205,8 @@ void BlindTestController::ConfigureSession(BlindProtocol protocol,
     phaseRemainingSec_ = 0.0;
     currentPlayDurationSec_ = 0.0;
 
-    const auto schedule = Counterbalance({static_cast<std::size_t>(std::max(0, realTrialCount)), noTargetControls}, seed);
+    const auto schedule = Counterbalance(
+        {static_cast<std::size_t>(std::max(0, realTrialCount)), noTargetControls, includeSameControls}, seed);
     practice_ = schedule.practice;
     trials_.reserve(schedule.assignments.size());
     for (const auto& entry : schedule.assignments) {
@@ -229,8 +231,10 @@ void BlindTestController::ConfigureFrameRateSession(BlindProtocol protocol,
                                                     double testFps,
                                                     double referenceFps,
                                                     StabilityPreset preset,
-                                                    uint32_t seed, uint64_t motionSeed, std::size_t noTargetControls) {
-    ConfigureSession(protocol, realTrialCount, sharedSyncMode, sharedSyncMode, preset, seed, motionSeed, noTargetControls);
+                                                    uint32_t seed, uint64_t motionSeed, std::size_t noTargetControls,
+                                                    bool includeSameControls) {
+    ConfigureSession(protocol, realTrialCount, sharedSyncMode, sharedSyncMode, preset, seed, motionSeed,
+                     noTargetControls, includeSameControls);
     comparisonKind_ = BlindComparisonKind::FrameRate;
     const auto clampFps = [](double fps) { return std::isnan(fps) ? 30.0 : std::clamp(fps, 30.0, 1000.0); };
     testFps_ = clampFps(testFps);
@@ -500,7 +504,7 @@ BlindAnalysisSummary BlindTestController::Analyze() const {
             }
         } else {
             ++s.realTrials;
-            if (valid && !practice_) {
+            if (valid) {
                 ++realAnswered;
                 if (t.metricA && t.metricB) s.pairedDifferences.push_back(t.vrrIsA ? *t.metricA - *t.metricB : *t.metricB - *t.metricA);
                 else if (t.hasTrackingA && t.hasTrackingB) s.pairedDifferences.push_back(t.vrrIsA ? t.trackOnHeadPctA - t.trackOnHeadPctB : t.trackOnHeadPctB - t.trackOnHeadPctA);

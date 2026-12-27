@@ -65,11 +65,54 @@ struct Builder {
         if (dt <= limit) v = speed;
     }
 };
+double StepCs2Speed(double speed, double targetSpeed, double dt) {
+    double v = speed;
+    if (v > 0.1 * kCs2UnitMeters) {
+        const double control = std::max(v, kCs2StopSpeed);
+        v = std::max(0.0, v - control * kCs2Friction * dt);
+    }
+    const double add = targetSpeed - v;
+    if (add > 0.0) {
+        v += std::min(add, kCs2Accelerate * dt * targetSpeed);
+    }
+    return v;
+}
+
+template<class Emit>
+double WalkPull(double length, Emit&& emit) {
+    double dist = 0.0;
+    double cur = 0.0;
+    while (dist < length - 1e-12) {
+        const double rem = length - dist;
+        if (cur >= kPracticeV - 1e-9) {
+            emit(rem / kPracticeV, 0.0, true, false);
+            return kPracticeV;
+        }
+        const double next = StepCs2Speed(cur, kPracticeV, kCs2TickSec);
+        const double aMag = (next - cur) / kCs2TickSec;
+        const double stepDist = 0.5 * (cur + next) * kCs2TickSec;
+        if (stepDist >= rem) {
+            const double dt = aMag > 1e-12
+                ? (-cur + std::sqrt(cur * cur + 2.0 * aMag * rem)) / aMag
+                : (rem / std::max(cur, 1e-12));
+            emit(dt, aMag, false, true);
+            return cur + aMag * dt;
+        }
+        emit(kCs2TickSec, aMag, false, false);
+        cur = next;
+        dist += stepDist;
+    }
+    return cur;
+}
+
 void Pull(Builder& b, double length, int side, uint32_t id) {
-    const auto p = CompilePeekProfile(length);
-    b.ToSpeed(side*p.peak,kPeekA,id,INT64_MAX);
-    b.AddSec(p.cruise,0,id);
-    b.ToSpeed(0,kPeekB,id,INT64_MAX);
+    WalkPull(length, [&](double dt, double aMag, bool cruise, bool partial) {
+        if (cruise) b.Add(ToTimeNs(dt), 0.0, id);
+        else if (partial) b.Add(std::max<TimeNs>(1, ToTimeNs(dt)), side * aMag, id);
+        else b.Add(kCs2TickNs, side * aMag, id);
+    });
+    // Instant counter-strafe stop at peak peek offset; position b.x remains continuous.
+    b.v = 0.0;
 }
 template<class Pred>
 TimeNs FirstTrue(TimeNs lo, TimeNs hi, Pred pred) {
@@ -97,7 +140,7 @@ void Cover(PracticePlan& p, Builder& b, Draws& rng) {
     p.events.push_back({hidden,1,PracticeEventKind::Start});
     Pull(b,length,p.side,1);
     p.stop = b.time;
-    p.lowSpeed = b.time-ToTimeNs(.05*kPracticeV/kPeekB);
+    p.lowSpeed = b.time;
     p.events.push_back({b.time,2,PracticeEventKind::Stop,b.time,{},static_cast<double>(p.side)});
     // Query the same quantized, compiled polynomial used by the renderer.
     CompiledTrack path{p.track.spec,b.keys,{},b.time};
@@ -121,22 +164,44 @@ void Cover(PracticePlan& p, Builder& b, Draws& rng) {
     }
     b.Add(*p.firstHead10+kPeekFollowup-b.time,0,4);
 }
-// Advance toward a requested velocity, braking to zero before reversing.
-// A candidate is admitted only if its extrema AND the reserved stopping
-// point stay in bounds. No coordinate or velocity clamp is used on the path.
+// Advance toward a requested velocity using CS2 64-tick ground acceleration.
+// Counter-strafing (reversal or goal==0) stops instantly without braking distance.
 void Drive(Builder& b, double goal, TimeNs dt, uint32_t id) {
-    const auto until = b.time+dt;
-    if (b.v*goal < 0) b.ToSpeed(0,kPeekB,id,until-b.time);
-    const double rate = goal*b.v >= 0 && std::abs(goal) > std::abs(b.v) ? kPeekA : kPeekB;
-    b.ToSpeed(goal,rate,id,until-b.time);
-    b.Add(until-b.time,0,id);
+    if (dt <= 0) return;
+    if (goal == 0.0) {
+        b.v = 0.0;
+        b.Add(dt, 0.0, id);
+        return;
+    }
+    if (b.v * goal < 0.0) b.v = 0.0;
+    const double sign = goal < 0.0 ? -1.0 : 1.0;
+    const double targetMag = std::abs(goal);
+    const TimeNs until = b.time + dt;
+    while (b.time < until) {
+        const TimeNs stepNs = std::min(until - b.time, kCs2TickNs);
+        const double stepSec = Seconds(stepNs);
+        const double cur = std::abs(b.v);
+        if (std::abs(cur - targetMag) <= 1e-9) {
+            b.v = sign * targetMag;
+            b.Add(until - b.time, 0.0, id);
+            break;
+        }
+        double next = cur;
+        if (cur < targetMag) {
+            next = StepCs2Speed(cur, targetMag, stepSec);
+        } else {
+            const double control = std::max(cur, kCs2StopSpeed);
+            next = std::max(targetMag, cur - control * kCs2Friction * stepSec);
+        }
+        b.Add(stepNs, sign * (next - cur) / stepSec, id);
+        if (std::abs(next - targetMag) <= 1e-9) b.v = sign * targetMag;
+    }
 }
 bool Safe(const Builder& b, double goal, TimeNs dt) {
     constexpr double limit = 2.8-1e-8;
     Builder candidate{{},0,b.x,b.v};
     Drive(candidate,goal,dt,0);
-    const double stop = candidate.x+candidate.v*std::abs(candidate.v)/(2*kPeekB);
-    if (std::abs(stop) > limit || std::abs(candidate.x) > limit) return false;
+    if (std::abs(candidate.x) > limit) return false;
     return std::all_of(candidate.keys.begin(),candidate.keys.end(),[&](const Segment& k) {
         return std::abs(k.x0) <= limit;
     });
@@ -152,12 +217,10 @@ void Adad(PracticePlan& p, Builder& b, Draws& rng) {
         const auto ms = std::min(ToTimeNs(rng.Exp(.3,.18,.55)),duration-begin);
         const double decision = rng.Uniform();
         const bool pause = id > 1 && decision >= .85;
-        const auto brake = ToTimeNs(std::abs(before)/kPeekB);
         if (pause) {
-            // Pause duration is stationary time, after the finite brake.
-            const auto dt = std::min(brake+ToTimeNs(rng.In(.05,.18)),duration-begin);
+            const auto dt = std::min(ToTimeNs(rng.In(.05,.18)),duration-begin);
             Drive(b,0,dt,id);
-            if (brake <= dt) p.events.push_back({begin+brake,id,PracticeEventKind::Stop,begin,{},0,false,true});
+            p.events.push_back({begin,id,PracticeEventKind::Stop,begin,{},0,false,true});
             continue;
         }
         const int chosen = id == 1 || decision >= .60 ? sign : -sign;
@@ -172,20 +235,30 @@ void Adad(PracticePlan& p, Builder& b, Draws& rng) {
         if (goal == 0) {
             forced = true; ++p.forcedCommands;
             const double trial = -chosen*speed();
-            // If neither sustained direction fits, brake and retry at the next command.
             if (Safe(b,trial,ms)) goal = trial;
         }
+        const size_t firstSeg = b.keys.size();
         Drive(b,goal,ms,id);
         if (goal == 0) {
-            if (brake <= ms) p.events.push_back({begin+brake,id,PracticeEventKind::Stop,begin,{},0,forced});
-            continue; // An episode ending during braking has no measured zero-speed event.
+            p.events.push_back({begin,id,PracticeEventKind::Stop,begin,{},0,forced});
+            continue;
         }
-        const bool turn = before*goal < 0 && brake < ms;
-        PracticeEvent event{turn ? begin+brake : begin,id,
+        const bool turn = before*goal < 0;
+        PracticeEvent event{begin,id,
             turn ? PracticeEventKind::Turn : PracticeEventKind::Start,begin,{},turn ? (before > 0 ? 1. : -1.) : 0.,forced};
         if (turn || before == 0) {
-            const auto at = event.time+ToTimeNs(.2*std::abs(goal)/kPeekA);
-            if (at <= b.time) event.twentyPct = at;
+            const double thresh = 0.2 * std::abs(goal);
+            for (size_t si = firstSeg; si < b.keys.size(); ++si) {
+                const auto& seg = b.keys[si];
+                const double v0 = std::abs(seg.v0);
+                const double segSec = Seconds(seg.end - seg.begin);
+                const double v1 = std::abs(seg.v0 + seg.a * segSec);
+                if (v1 >= thresh && std::abs(seg.a) > 1e-12) {
+                    const double dtCross = std::clamp((thresh - v0) / std::abs(seg.a), 0.0, segSec);
+                    event.twentyPct = seg.begin + ToTimeNs(dtCross);
+                    break;
+                }
+            }
         }
         p.events.push_back(event);
         sign = goal < 0 ? -1 : 1;
@@ -195,9 +268,13 @@ void Adad(PracticePlan& p, Builder& b, Draws& rng) {
 
 PeekProfile CompilePeekProfile(double length) {
     if (!(length > 0 && std::isfinite(length))) throw std::invalid_argument("invalid pull length");
-    const bool triangle = length < kPeekCritical;
-    const double peak = triangle ? std::sqrt(2*length/(1/kPeekA+1/kPeekB)) : kPracticeV;
-    return {peak,peak/kPeekA,triangle ? 0. : (length-kPeekCritical)/peak,peak/kPeekB};
+    double accelTime = 0.0;
+    double cruiseTime = 0.0;
+    const double cur = WalkPull(length, [&](double dt, double, bool cruise, bool) {
+        if (cruise) cruiseTime += dt;
+        else accelTime += dt;
+    });
+    return {cur, accelTime, cruiseTime, 0.0};
 }
 WallBox CoverWall(double depth) {
     const auto z = .75*depth;

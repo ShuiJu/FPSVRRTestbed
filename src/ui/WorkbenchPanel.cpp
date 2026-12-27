@@ -29,57 +29,39 @@ void WorkbenchPanel(const WorkbenchView& view, CommandSink& cmd) {
         if (ImGui::Button("取消预设")) cmd.emplace_back(UndoPreset{});
     } else if (view.session.canUndo && ImGui::Button("撤销预设")) cmd.emplace_back(UndoPreset{});
     Section("选择任务");
-    struct Card { const char* title; const char* hint; Page page; };
+    struct Card { const char* title; Page page; };
     constexpr Card cards[] = {
-        {"帧率与画面", "调目标帧率、波动曲线、同步模式和靶场视野", Page::Wave},
-        {"录制与回放", "录制鼠标轨迹、导入或回放 .vrrscore 乐谱", Page::Score},
-        {"瞄准练习", "掩体拉枪与急停追头练习，全人形靶实时计分", Page::Practice},
-        {"双盲测试", "隐藏条件盲测，对比同步模式或高低帧率的手感", Page::Blind},
-        {"光电与负载", "测光电延迟、5 秒抓帧采集与显卡负载压测", Page::Measurement},
-        {"结果复盘", "查看练习成绩、跟枪对比曲线与历史报告", Page::Review},
+        {"帧率与画面设置", Page::Wave},
+        {"录制与回放鼠标轨迹", Page::Score},
+        {"瞄准练习", Page::Practice},
+        {"双盲测试", Page::Blind},
+        {"端到端延迟测量与手动卡顿触发测试", Page::Measurement},
+        {"结果复盘", Page::Review},
     };
-    const int columns = ImGui::GetContentRegionAvail().x > 430 ? 2 : 1;
-    if (ImGui::BeginTable("##taskCards", columns, ImGuiTableFlags_SizingStretchSame)) {
-        for (int i = 0; i < IM_ARRAYSIZE(cards); ++i) {
-            const auto& card = cards[i];
-            ImGui::TableNextColumn();
-            if (ImGui::Button(card.title, {-FLT_MIN, ImGui::GetFrameHeight() * 1.25f}))
-                cmd.emplace_back(Navigate{card.page});
-            Notice(card.hint);
-        }
-        ImGui::EndTable();
+    for (const auto& card : cards) {
+        if (ImGui::Button(card.title, {-FLT_MIN, ImGui::GetFrameHeight() * 1.25f}))
+            cmd.emplace_back(Navigate{card.page});
     }
     Section("快捷预设");
-    Notice("点一下自动配好参数，随时可撤销。");
-    if (ImGui::Button("300 FPS 流畅度对比")) cmd.emplace_back(ApplyPreset{Preset::Cadence300});
-    Notice("设为 300 FPS 恒定帧率、VRR 和近距人形靶跟枪，方便看画面流畅度。");
-    if (ImGui::Button("乐谱三轨对比")) cmd.emplace_back(ApplyPreset{Preset::ScoreCompare});
-    Notice("把当前录制的鼠标轨迹、完美锁头和拟人跟枪叠在一起对比。");
     ImGui::BeginDisabled(!view.gpuCalibrated);
-    if (ImGui::Button("3.5 ms 显卡负载延迟")) cmd.emplace_back(ApplyPreset{Preset::Queue35});
+    if (ImGui::Button(view.gpuCalibrated ? "开启 3.5 ms 显卡负载压测" : "开启 3.5 ms 显卡负载压测（先完成显卡校准）", {-FLT_MIN, 0}))
+        cmd.emplace_back(ApplyPreset{Preset::Queue35});
     ImGui::EndDisabled();
-    Notice("开启 3.5 ms 显卡负载压测，观察高负载下的延迟表现（完成显卡校准后可用）。");
     for (const auto& preset : kPracticePresets) {
-        if (ImGui::Button(preset.name)) cmd.emplace_back(ApplyPreset{preset.id});
-        char desc[256];
-        std::snprintf(desc, sizeof(desc), "%s，记录%s。", preset.hardware, preset.metric);
-        Notice(desc);
+        if (ImGui::Button(preset.name, {-FLT_MIN, 0})) cmd.emplace_back(ApplyPreset{preset.id});
     }
     ImGui::BeginDisabled(!view.hasDisplayResult);
-    if (ImGui::Button("暗场测试光照")) cmd.emplace_back(ApplyPreset{Preset::DarkSweep});
+    if (ImGui::Button(view.hasDisplayResult ? "切换暗场测试光照" : "切换暗场测试光照（先完成 5 秒采集）", {-FLT_MIN, 0}))
+        cmd.emplace_back(ApplyPreset{Preset::DarkSweep});
     ImGui::EndDisabled();
-    Notice("切到低亮度暗场，配合光电探头测暗部响应（完成 5 秒采集后可用）。");
     Section("暗场灰阶测试");
-    Notice(core::kGrayCodeEvidence);
-    Notice("建议先关闭 HDR 与自动亮度；展示期间保持纯色画面，按 Esc 返回。");
     ButtonRow gray(5, 3);
     for (int step = 1; step <= 3; ++step) {
-        constexpr const char* names[] = {"灰阶 39", "灰阶 63", "灰阶 89"};
+        constexpr const char* names[] = {"纯色暗灰 RGB 39", "纯色暗灰 RGB 63", "纯色暗灰 RGB 89"};
         if (gray.Button(names[step - 1])) cmd.emplace_back(StartSession{.activity = Activity::GrayField, .grayStep = step});
     }
     if (ImGui::Button(view.cameraGuide ? "关闭相机构图框 (G)" : "开启相机构图框 (G)"))
         cmd.emplace_back(ToggleCameraGuide{});
-    if (ImGui::Button("更多面板")) cmd.emplace_back(Navigate{Page::Wave});
     ImGui::SameLine();
     if (ImGui::Button("退出程序")) cmd.emplace_back(CloseRequested{});
 }

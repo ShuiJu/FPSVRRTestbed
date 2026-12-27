@@ -177,7 +177,7 @@ public:
                           SyncMode referenceMode,
                           StabilityPreset preset,
                           uint32_t seed = 42u, uint64_t motionSeed = kDemoMotionSeed,
-                          std::size_t noTargetControls = 0);
+                          std::size_t noTargetControls = 0, bool includeSameControls = true);
 
     void ConfigureFrameRateSession(BlindProtocol protocol,
                                    int realTrialCount,
@@ -186,7 +186,7 @@ public:
                                    double referenceFps,
                                    StabilityPreset preset,
                                    uint32_t seed = 42u, uint64_t motionSeed = kDemoMotionSeed,
-                          std::size_t noTargetControls = 0);
+                                   std::size_t noTargetControls = 0, bool includeSameControls = true);
 
     bool StartNextTrial(bool restDue = false);
     void ExpectObjectiveMetric(bool expected) { if (phase_ == BlindPhase::Idle) trackingExpected_ = expected; }

@@ -311,7 +311,7 @@ VRR_TEST(blind_controller, export_csv_and_json_with_special_strings_and_non_fini
     VRR_CHECK(parsed["summary"]["totalTrials"] == summary.totalTrials);
     VRR_CHECK(parsed["summary"]["realTrials"] == summary.realTrials);
     VRR_CHECK(parsed["summary"]["catchTrials"] == summary.catchTrials);
-    VRR_CHECK(parsed["summary"]["accuracy"].is_null() && summary.practice);
+    VRR_CHECK(parsed["summary"]["binomialTrials"] == 2 && parsed["summary"]["accuracy"].is_number() && summary.practice);
     VRR_CHECK(parsed["trials"].is_array() && parsed["trials"].size() == trials.size());
     for (size_t i = 0; i < trials.size(); ++i) {
         const auto& jt = parsed["trials"][i];
@@ -747,5 +747,29 @@ VRR_TEST(blind_controller, abort_keeps_first_missing_reason_and_marks_future_tri
         const auto& trials = ctrl.GetTrials();
         VRR_CHECK(trials.front().missing == (first == MissingReason::None ? MissingReason::Cancelled : first));
         for (std::size_t i = 1; i < trials.size(); ++i) VRR_CHECK(trials[i].missing == MissingReason::NotReached);
+    }
+}
+
+VRR_TEST(blind_controller, quick_4_trial_direct_results) {
+    for (const BlindProtocol protocol : {BlindProtocol::TwoAFC, BlindProtocol::ABX}) {
+        BlindTestController ctrl;
+        ctrl.ConfigureSession(protocol, 4, SyncMode::VRR_VSyncOn, SyncMode::Fixed_VSyncOn,
+                              StabilityPreset::TightJitter, 17u, kDemoMotionSeed, 0, false);
+        VRR_CHECK(ctrl.IsPractice());
+        int count = 0;
+        while (ctrl.StartNextTrial()) {
+            ++count;
+            while (ctrl.GetPhase() != BlindPhase::AwaitResponse) ctrl.AdvancePhase(30.0, 0.5);
+            const auto& t = *ctrl.GetCurrentTrial();
+            VRR_CHECK(!t.isCatchTrial);
+            const bool pickA = protocol == BlindProtocol::ABX ? t.xMatchesA : t.vrrIsA;
+            VRR_CHECK(ctrl.SubmitResponse(pickA ? 0 : 1));
+        }
+        VRR_CHECK(count == 4 && ctrl.IsLocked());
+        const auto s = ctrl.Analyze();
+        VRR_CHECK(s.practice && s.totalTrials == 4 && s.realTrials == 4 && s.catchTrials == 0);
+        VRR_CHECK(s.binomial.trials == 4 && s.binomial.successes == 4);
+        VRR_CHECK_NEAR(s.binomial.accuracy, 1.0, 1e-12);
+        VRR_CHECK(s.pairedDifferences.size() == (protocol == BlindProtocol::TwoAFC ? 4u : 0u));
     }
 }

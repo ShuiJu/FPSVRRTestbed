@@ -44,7 +44,7 @@ void ConsoleHeader(const ConsoleState& s) {
     if (s.wave.rawReplay) std::snprintf(fps, sizeof(fps), "原样 %.0f FPS", s.wave.stats.avgFps);
     else std::snprintf(fps, sizeof(fps), "%.1f FPS (%s)", s.wave.options.targetAvgFps,
                        kFluctuationLabels[static_cast<int>(s.wave.fluctuationMode)]);
-    constexpr const char* cameras[] = {"自由视角", "锁移动靶", "一次定位", "乐谱回放"};
+    constexpr const char* cameras[] = {"自由视角", "锁移动靶", "一次定位", "轨迹回放"};
     ImGui::PushStyleColor(ImGuiCol_Text, kSubtle);
     const auto& projection = s.boundProjection ? *s.boundProjection : s.projection;
     ImGui::TextWrapped("%s · %s · %s · FOV %.0f° · %s%s · %s", fps, kSyncShort[static_cast<int>(s.latency.sync)],
@@ -301,7 +301,7 @@ ConsoleActions DebugConsoleUI::BuildImpl(ConsoleState* normal, ConsoleUiMode mod
             ImGui::SetNextWindowSize({std::min(350.0f, display.x - 24), 0}, ImGuiCond_Always);
             ImGui::SetNextWindowPos({display.x * .5f, display.y * .5f}, ImGuiCond_Always, {.5f, .5f});
             if (ImGui::BeginPopupModal("丢弃草稿？", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                Notice("当前有待保存的乐谱草稿，按 Esc 可保留草稿并返回工作台。");
+                Notice("当前有待保存的轨迹草稿，按 Esc 可保留草稿并返回工作台。");
                 if (ImGui::Button("保留草稿")) ui.commands.emplace_back(app::KeepDraft{});
                 if (ImGui::Button("确认丢弃并退出")) ui.commands.emplace_back(app::DiscardDraft{});
                 if (!view.session.discard || !ui.commands.empty()) ImGui::CloseCurrentPopup();

@@ -75,10 +75,9 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
     EnumButtons(s.comparisonKind, comparisons, 7.5f);
     ImGui::TextUnformatted("轮次方案");
     ButtonRow rounds(5.5f, 3);
+    if (rounds.Button("小试牛刀 4 轮", s.totalRounds < 8)) s.totalRounds = 4;
     if (rounds.Button("标准 24 轮", s.totalRounds == 24)) s.totalRounds = 24;
     if (rounds.Button("进阶 30 轮", s.totalRounds == 30)) s.totalRounds = 30;
-    if (rounds.Button("热身 4 轮", s.totalRounds < 8)) s.totalRounds = 4;
-    Notice("24 / 30 轮用于正式双盲对比，4 轮适合快速熟悉流程。");
     ImGui::TextUnformatted("盲测任务");
     constexpr const char* viewModes[] = {"自动横扫", "自动锁靶", "自动甩枪", "手跟移动靶", "掩体拉枪", "急停追头"};
     const auto previousCamera = s.cameraMode;
@@ -105,7 +104,6 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
     const bool activeTask = s.cameraMode == core::BlindCameraMode::CoverPeek || s.cameraMode == core::BlindCameraMode::ReactiveADAD;
     if (activeTask) {
         s.protocol = core::BlindProtocol::TwoAFC;
-        Notice("每段生成同难度的随机路线：掩体拉枪点射露头人形靶，急停追头持续锁头。");
         constexpr const char* cohorts[] = {"路线顺序 1", "路线顺序 2"};
         ImGui::Combo("路线顺序", &s.activeCohort, cohorts, IM_ARRAYSIZE(cohorts));
     } else {
@@ -113,9 +111,6 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         constexpr const char* protocols[] = {"二选一（选更流畅的）", "三段对比（判断 X 同 A 或 B）"};
         EnumButtons(s.protocol, protocols, 8.0f);
     }
-    ImGui::TextWrapped("画面：CS2 FOV %.1f° · %s · %s", projection.cs2FovDeg,
-                       core::GetAspectRatioDesc(projection.aspect).shortLabel,
-                       core::GetTargetFactionDesc(projection.targetFaction).shortLabel);
     bool canStart = true;
     if (s.comparisonKind == core::BlindComparisonKind::FrameRate) {
         ImGui::TextUnformatted("帧率组合");
@@ -129,9 +124,8 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         }
         const bool hasSource = !s.importedSourceName.empty();
         ImGui::BeginDisabled(!hasSource);
-        ImGui::Checkbox("使用当前波形", &s.useImportedWaveform);
+        ImGui::Checkbox(hasSource ? "使用已导入波形" : "使用已导入波形（先导入帧时间）", &s.useImportedWaveform);
         ImGui::EndDisabled();
-        if (!hasSource) Notice("当前使用内置实验预设波形，导入本地帧时间后可切换使用。");
 
         const auto& preset = presets[static_cast<size_t>(s.preset)];
         const char* load = preset.gpuBound ? "显卡压载" : "CPU 限帧";
@@ -145,9 +139,8 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         const char* modeA = kSyncLabels[static_cast<int>(preset.modeA)];
         const char* modeB = kSyncLabels[static_cast<int>(preset.modeB)];
         if (preset.allowHitch) ImGui::TextWrapped("%s 对比 %s · 含随机卡顿与对照轮次", modeA, modeB);
-        else ImGui::TextWrapped("%s 对比 %s · 平稳帧时间", modeA, modeB);
+        else ImGui::TextWrapped("%s 对比 %s", modeA, modeB);
     }
-    Notice("全部轮次完成后统一揭晓结果。");
     if (!view.legacyLayout) {
         Section("开始前检查");
         const bool onHead = s.cameraMode == core::BlindCameraMode::HeadTrack || s.cameraMode == core::BlindCameraMode::ReactiveADAD;
@@ -167,13 +160,12 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         if (!gpuReady) Notice("当前预设需要先完成显卡负载校准。", kWarning);
         if (!syncReady) Notice("当前环境需要显卡与显示器开启撕裂支持。", kWarning);
         canStart = canStart && gpuReady && syncReady;
-        Notice("正式测试期间保持纯画面展示，全部完成后自动揭晓条件并生成报告。");
         if (ImGui::Button("去瞄准练习热身")) { preflight = false; cmd.emplace_back(app::Navigate{app::Page::Practice}); }
         ImGui::Checkbox("已核对设置，准备开始盲测", &preflight);
         canStart = canStart && inputReady && preflight;
     }
     ImGui::BeginDisabled(!canStart);
-    actions.startBlind = AccentButton("开始正式盲测");
+    actions.startBlind = AccentButton(s.totalRounds < 8 ? "开始小试牛刀" : "开始正式盲测");
     ImGui::EndDisabled();
     if (actions.startBlind) preflight = false;
     Status(s.status);
@@ -186,10 +178,9 @@ void BlindResults(const BlindTabState& s, ConsoleActions& actions) {
         ImGui::TextWrapped("测试条件：%s", s.testConditionLabel.c_str());
         ImGui::TextWrapped("对照条件：%s", s.referenceConditionLabel.c_str());
         const auto& b = result.binomial;
-        if (result.practice) Notice("本次为热身体验轮次，用于熟悉双盲流程。");
+        if (result.practice) Notice("小试牛刀 4 轮快速结果");
         if (b.trials > 0) ImGui::Text("%s：%d / %d（%.1f%%）", s.protocol == core::BlindProtocol::ABX ?
             "X 匹配正确" : "偏好测试条件", b.successes, b.trials, b.accuracy * 100.0);
-        Notice("以上为本次双盲测试的实际选择记录。");
         ImGui::Text("校验轮：同为测试 %d · 同为对照 %d · 空靶 %d", result.sameTest, result.sameReference, result.noTarget);
         actions.exportBlindCsv = AccentButton("导出 CSV + JSON");
     } else {

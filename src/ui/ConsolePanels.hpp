@@ -18,8 +18,8 @@ struct TabInfo {
 inline constexpr TabInfo kTabs[] = {
     {ConsoleTab::Waveform, "控制台", "日常测试控制台", "##waveform"},
     {ConsoleTab::Latency, "延迟", "同步与低延迟", "##latency"},
-    {ConsoleTab::Scene, "测量", "光电测量与负载", "##scene"},
-    {ConsoleTab::Score, "乐谱", "轨迹乐谱与录制", "##score"},
+    {ConsoleTab::Scene, "测量", "端到端延迟测量与手动卡顿触发测试", "##scene"},
+    {ConsoleTab::Score, "轨迹", "录制与回放鼠标轨迹", "##score"},
     {ConsoleTab::Blind, "盲测", "双盲对比测试", "##blind"},
 };
 

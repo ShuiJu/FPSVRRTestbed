@@ -158,7 +158,7 @@ void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGp
     state_.score.packetStatus = !raw_ ? "高精度鼠标输入待就绪，请保持窗口在前台。" : raw_->ElevatedPriority()
         ? "高精度鼠标输入已就绪（高优先级）" : "高精度鼠标输入已就绪（常规优先级）";
     state_.score.legacyPath = ReportPathUtf8(DiscoverLegacyScore());
-    state_.score.scoreKind = "v1 旧版乐谱";
+    state_.score.scoreKind = "v1 旧版轨迹";
     visible_ = true;
     calibratedGpu_ = gpuCalibrationReady;
     motion_.SetDeterministicSceneTime(false);
@@ -543,7 +543,7 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
             state_.score.path.fill(0);
             std::copy(state_.score.legacyPath.begin(), state_.score.legacyPath.end(), state_.score.path.begin());
             actions.loadScore = true;
-        } else state_.score.status = "旧版乐谱路径过长，请重新选择文件。";
+        } else state_.score.status = "旧版轨迹路径过长，请重新选择文件。";
     }
     if (actions.browseScore) Dispatch(ChooseFile{FileMode::SelectSavePath}, timeSec);
     state_.lighting = state_.osltt.lighting == render::LightingPreset::DarkStress ?
@@ -554,7 +554,7 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
         state_.score.resolvedPath = path ? ReportPathUtf8(*path) : "请填写有效路径";
     }
     const bool replacing = actions.selectScore || actions.loadScore || actions.bindLegacy || actions.importLegacyScore;
-    if (replacing && state_.score.draftDirty) state_.score.status = "请先保存当前乐谱草稿。";
+    if (replacing && state_.score.draftDirty) state_.score.status = "请先保存当前轨迹草稿。";
     motion_.Apply(state_, {.selectScore = actions.selectScore && !state_.score.draftDirty,
         .saveScore = actions.saveScore, .loadScore = actions.loadScore && !state_.score.draftDirty,
         .bindLegacy = actions.bindLegacy && !state_.score.draftDirty}, timeSec);
@@ -704,7 +704,7 @@ void InteractiveLab::StopActivity(Activity activity, double timeSec, bool focusL
 void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
     const auto prior = session_.activity;
     const auto* preset = std::get_if<ApplyPreset>(&cmd);
-    if (std::holds_alternative<StartSession>(cmd) || (preset && preset->preset != Preset::ScoreCompare))
+    if (std::holds_alternative<StartSession>(cmd) || preset)
         session_ = Reduce(session_, EditSetting{ReadConfig()}).state;
     if (const auto* start = std::get_if<StartSession>(&cmd); start &&
         (start->activity == Activity::Recording || start->activity == Activity::Practice ||
@@ -789,7 +789,7 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
             std::holds_alternative<FocusLost>(cmd);
         StopActivity(prior, timeSec, std::holds_alternative<FocusLost>(cmd));
         feedback_ = session_.subject.phase == PublicPhase::Invalid ? "窗口切出后台，本轮已自动中断并返回安全状态。" :
-            (session_.draftDirty ? "已停止，当前乐谱草稿已保留。" : "已停止当前任务。");
+            (session_.draftDirty ? "已停止，当前轨迹草稿已保留。" : "已停止当前任务。");
         if (std::holds_alternative<CloseRequested>(cmd) && !session_.discardPrompt) {
             if (prior == Activity::Formal) ExportBlindSession();
             Dispatch(CloseRequested{}, timeSec);
@@ -827,27 +827,9 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         state_.osltt.flash.drawCameraGuide = !state_.osltt.flash.drawCameraGuide;
         overlay_.Configure(state_.osltt.flash);
         break;
-    case Effect::ReviewScore: {
-        const auto* score = motion_.BoundScore();
-        const bool ok = score && BuildScoreReview(*score);
-        session_.page = ok ? Page::Review : Page::Score;
-        session_.visible = true;
-        feedback_ = ok ? "乐谱三轨对比：已按原始画面时刻对齐真实、完美与拟人轨迹。" :
-            "请先选择可回放的新版跟枪乐谱（移动靶，时长 600 秒以内）。";
-        break;
-    }
     case Effect::ApplyConfig: {
         if (!preset && presetBackup_) {
             auto& backup = *presetBackup_;
-            if (backup.cadence) {
-                auto& saved = *backup.cadence;
-                state_.wave.options = saved.options;
-                state_.wave.fluctuationMode = saved.fluctuation;
-                state_.wave.yawSector = saved.yawSector;
-                wave_.hitchFrames = saved.hitchFrames;
-                UpdateProfile(saved.rawReplay, std::move(saved.source), std::move(saved.sourceLabel));
-                state_.blind.useImportedWaveform = saved.useImportedWaveform;
-            }
             state_.targetLock = backup.lock;
             state_.uiCameraMode = backup.camera;
             state_.latency.sync = backup.sync;
@@ -858,38 +840,21 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
             presetDiff_ = "已撤销预设。";
         } else if (preset) {
             presetBackup_ = PresetBackup{state_.targetLock, state_.uiCameraMode,
-                state_.latency.sync, state_.osltt.lighting, state_.wave.gpuBound, {}};
+                state_.latency.sync, state_.osltt.lighting, state_.wave.gpuBound};
             feedback_.clear();
             switch (preset->preset) {
-            case Preset::Cadence300:
-                presetBackup_->cadence = CadenceBackup{state_.wave.options, state_.wave.fluctuationMode,
-                    std::move(wave_.source), std::move(state_.wave.sourceLabel), state_.wave.rawReplay,
-                    state_.wave.yawSector, state_.blind.useImportedWaveform, wave_.hitchFrames};
-                state_.wave.yawSector = state_.wave.gpuBound = false;
-                wave_.hitchFrames = 0;
-                ApplyFluctuationMode(FluctuationMode::Perfect, session_.config.targetFps);
-                state_.targetLock.enabled = state_.targetLock.human = true;
-                state_.targetLock.target = MovingTargetId::Near5m;
-                state_.targetLock.motionSeed = 6300;
-                state_.targetLock.speedScale = 1;
-                state_.uiCameraMode = ui::UiCameraMode::TargetLock;
-                state_.latency.sync = SyncMode::VRR_VSyncOn;
-                presetDiff_ = "已应用「300 FPS 流畅度对比」：300 FPS 恒定帧率 · VRR · 近靶拟人跟枪（对照 " +
-                    std::to_string(static_cast<int>(std::lround(session_.config.controlFps))) + " FPS）。";
-                break;
             case Preset::PeekRT: case Preset::Reactive:
                 for (const auto& entry : kPracticePresets) if (preset->preset == entry.id)
                     presetDiff_ = std::string("已应用「") + entry.name + "」：" + entry.metric + "（确认后点击开始）。";
                 break;
-            case Preset::ScoreCompare: break; // Read-only projection handled by ReviewScore.
             case Preset::Queue35:
                 state_.wave.gpuBound = calibratedGpu_;
                 state_.wave.gpuTargetMs = 3.5;
-                presetDiff_ = calibratedGpu_ ? "已应用「3.5 ms 显卡负载延迟」：GPU 负载目标 3.5 ms。" : "显卡负载待校准，当前保持 CPU 步调。";
+                presetDiff_ = calibratedGpu_ ? "已启用 GPU 负载压测（目标 3.5 ms）。" : "显卡负载待校准，当前保持 CPU 步调。";
                 break;
             case Preset::DarkSweep:
                 state_.osltt.lighting = render::LightingPreset::DarkStress;
-                presetDiff_ = "已应用「暗场测试光照」：暗场压力光照已开启。";
+                presetDiff_ = "已开启暗场压力光照。";
                 break;
             }
         }
@@ -963,7 +928,7 @@ void InteractiveLab::BrowseFile(FileMode mode, double timeSec) {
     } else if (path.size() >= state_.score.path.size()) {
         feedback_ = "所选路径过长，已保留原路径。";
     } else if (mode == FileMode::OpenScore && state_.score.draftDirty) {
-        feedback_ = "请先保存当前乐谱草稿。";
+        feedback_ = "请先保存当前轨迹草稿。";
     } else {
         state_.score.path.fill(0);
         std::copy(path.begin(), path.end(), state_.score.path.begin());
@@ -1058,7 +1023,7 @@ void InteractiveLab::ArmPractice() {
     d.qpcHz = automatic ? ctx_.GetQpcFrequency() : raw_->Frequency();
     d.meta.dpi = static_cast<uint32_t>(state_.score.dpi);
     d.meta.sensitivity = state_.score.sensitivity;
-    d.meta.name = automatic ? "Reactive / passive" : simple ? "PeekRT / simple" : cover ? "PeekRT / acquisition" : "Reactive";
+    d.meta.name = automatic ? "Reactive / perfect_lock" : simple ? "PeekRT / simple" : cover ? "PeekRT / acquisition" : "Reactive";
     d.scene.track = run.plan.track.spec;
     d.scene.targetId = run.plan.catchTrial ? UINT32_MAX : static_cast<uint32_t>(d.scene.track.id);
     d.scene.layout = static_cast<uint32_t>(d.scene.track.kind);
@@ -1071,12 +1036,12 @@ void InteractiveLab::ArmPractice() {
     if (run.plan.wall) d.plan.walls.push_back(*run.plan.wall);
     for (const auto& k : run.plan.track.keys) d.keys.push_back({k,k.a == 0 ? (k.v0 == 0 ? 0u : 2u) : k.a*k.v0 < 0 ? 3u : 1u});
     if (automatic) {
+        run.automaticDemo = true;
         d.meta.quality = 0;
-        d.plan.tracker = ScoreTracker::CausalTrackerV1;
-        d.plan.params.assign(kCausalTrackerV1.begin(),kCausalTrackerV1.end());
-        run.automatic = BakeCausalTracker(run.plan.track,run.plan.eye,d.plan.motionSeed,run.plan.track.duration);
-        const auto start = QueryCausalTracker(run.automatic,0);
-        run.pose.yaw = start.yaw; run.pose.pitch = start.pitch;
+        d.plan.tracker = ScoreTracker::None;
+        const auto start = ComputeCameraLookAtPoint(run.plan.eye.x, run.plan.eye.z,
+            Evaluate(run.plan.track, 0).head, run.plan.eye.y);
+        run.pose.yaw = start.yawDeg; run.pose.pitch = start.pitchDeg;
     } else {
         run.generation = raw_->SetSession(true,true);
         if (simple) {
@@ -1122,7 +1087,7 @@ void InteractiveLab::UpdatePractice(double timeSec) {
     auto& run = *practice_;
     if (run.finishing) return;
     auto& d = run.score;
-    const bool automatic = !run.automatic.nodes.empty();
+    const bool automatic = run.automaticDemo;
     const auto cut = packets_.cut;
     if (!automatic && (!packets_.active || run.generation != packets_.generation || packets_.quality != PerPacket)) {
         // Ignore the receiver's asynchronous arming transition but never tolerate loss after the episode began.
@@ -1182,8 +1147,9 @@ void InteractiveLab::UpdatePractice(double timeSec) {
     d.cuts.push_back({tick,d.packets.empty() ? kEmptySequence : d.packets.back().seq,d.cuts.size(),run.elapsed});
     d.durationTicks = tick;
     if (automatic) {
-        const auto camera = QueryCausalTracker(run.automatic,run.elapsed);
-        run.pose.yaw = camera.yaw; run.pose.pitch = camera.pitch;
+        const auto camera = ComputeCameraLookAtPoint(run.plan.eye.x, run.plan.eye.z,
+            Evaluate(run.plan.track, run.elapsed).head, run.plan.eye.y);
+        run.pose.yaw = camera.yawDeg; run.pose.pitch = camera.pitchDeg;
     }
     if (run.elapsed >= run.hudAt) {
         run.hudAt = run.elapsed+ToTimeNs(.1);
@@ -1234,6 +1200,7 @@ void InteractiveLab::FinishPracticeIfReady() {
     // Keep the final scene and pose, but disarm capture before dispatching the one scoring job.
     practice_.emplace();
     practice_->finishing = true;
+    practice_->automaticDemo = snapshot.automaticDemo;
     practice_->pose = snapshot.pose;
     practice_->plan.eye = snapshot.plan.eye;
     practice_->elapsed = snapshot.elapsed;
@@ -1246,14 +1213,14 @@ void InteractiveLab::FinishPracticeIfReady() {
 InteractiveLab::PracticeResult InteractiveLab::ScorePractice(PracticeCapture run, const std::filesystem::path& root) {
     auto& d = run.score;
     auto metric = ScoreEpisode(run.plan,{d.qpcHz,run.elapsed,run.initial,d.packets,run.frames,
-        d.meta.sensitivity,d.meta.mYaw,d.meta.mPitch,true,run.automatic.nodes.empty() ? nullptr : &run.automatic});
+        d.meta.sensitivity,d.meta.mYaw,d.meta.mPitch,true,nullptr,run.automaticDemo});
     for (const auto& e : run.plan.events) if (e.time <= run.elapsed)
         d.plan.events.push_back({e.time,e.id,static_cast<uint32_t>(e.kind)});
     for (const auto& click : metric.clicks) if (click.fired)
         d.hits.push_back({d.packets[static_cast<size_t>(click.seq)].tick,click.seq,d.scene.targetId,static_cast<uint32_t>(click.world)});
     const auto folder = ResolveReportPath(root,"practice-"+std::to_string(d.originQpc)+"-"+std::to_string(run.plan.track.spec.seed));
     PracticeResult result{run.session,run.benchmark,std::move(metric),std::move(d),folder.value_or(std::filesystem::path{}),{},
-        std::move(run.frames),std::move(run.plan.events),run.plan.lowSpeed};
+        std::move(run.frames),std::move(run.plan.events),run.plan.lowSpeed,run.automaticDemo};
     WritePracticeResult(result);
     return result;
 }
@@ -1341,7 +1308,7 @@ void InteractiveLab::CollectPractice(double timeSec) {
     try {
         auto result = practiceJob_.get();
         if (!awaitingResult || result.session != session_.sessionId) return;
-        const bool automatic = result.score.plan.tracker == ScoreTracker::CausalTrackerV1;
+        const bool automatic = result.automaticDemo;
         reviewPracticeMode_ = automatic ? 2 : result.benchmark ? 1 : 0;
         auto& history = automatic ? causalResults_ : result.benchmark ? benchmarkResults_ : practiceResults_;
         auto tracking = std::exchange(result.metric.tracking,{});
@@ -1605,7 +1572,7 @@ void InteractiveLab::PrepareFrame(double timeSec) {
     controlled = activeForeground && !session_.paused && !session_.fileOpen &&
         ((!visible_ && session_.activity != Activity::Formal && session_.activity != Activity::Playback) ||
             motion_.AllowsBlindHeadTrackInput());
-    if (raw_) raw_->SetSession(controlled && (!practice_ || (!practice_->finishing && practice_->automatic.nodes.empty())));
+    if (raw_) raw_->SetSession(controlled && (!practice_ || (!practice_->finishing && !practice_->automaticDemo)));
     window_.SetClientCursorHidden(activeForeground && !session_.paused &&
         (motion_.SuppressesConsole() || (!visible_ && !motion_.AwaitsVote())));
     UpdateStimulus(timeSec);

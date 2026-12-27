@@ -15,8 +15,7 @@ bool Turns(std::span<const PlotPoint> points, size_t i) {
 void PracticeReview(const WorkbenchView& view) {
     using namespace core;
     if (view.practiceResults.empty()) return;
-    Section(view.practiceReportMode == 2 ? "急停追头自动演示" : view.practiceReportMode == 1 ? "纯净基准结果" : "瞄准练习结果");
-    Notice("按距离和出靶方式分组统计反应时间与锁头表现。");
+    Section(view.practiceReportMode == 2 ? "完美锁头自动演示" : view.practiceReportMode == 1 ? "正式测试结果" : "瞄准练习结果");
     auto& store = *ImGui::GetStateStorage();
     const auto key = ImGui::GetID("##result_task");
     const char* labels[] = {"急停变向追头","掩体拉枪（随机侧）","掩体拉枪（固定侧）"};
@@ -69,9 +68,8 @@ bool StudyReview(const WorkbenchView& view, CommandSink& cmd) {
     ImGui::Text("总计 %d 题 · 有效对比 %d 题", summary.totalTrials, summary.binomial.trials);
     if (summary.missing) {
         ImGui::TextColored(kWarning, "跳过或中断：%d 题（已单独记录原因）", summary.missing);
-        Notice("导出报告完整保留取消、切出后台与超时帧记录。");
     }
-    if (summary.practice) Notice("本次为热身体验轮次，方便熟悉操作流程。");
+    if (summary.practice) Notice("小试牛刀 4 轮快速结果");
     auto differences = summary.pairedDifferences;
     if (!differences.empty()) {
         std::sort(differences.begin(), differences.end());
@@ -92,7 +90,6 @@ bool StudyReview(const WorkbenchView& view, CommandSink& cmd) {
         }
         draw->AddLine(prev, {hi.x, prev.y}, colors[0], 2);
         ImGui::Text("%.3g - %.3g · 共 %zu 组配对", differences.front(), differences.back(), differences.size());
-        Notice("以上为本次单人测试的实测差值记录。");
     } else Notice("完成成对对比测试后在此显示差值分布。");
     if (ImGui::Button("导出盲测报告 CSV / JSON")) cmd.emplace_back(app::SaveReport{app::ReportKind::Study});
     return true;
@@ -106,7 +103,7 @@ void ReviewPanel(const WorkbenchView& view, CommandSink& cmd) {
     PracticeReview(view);
     const auto points = view.decimated;
     if (points.empty()) {
-        if (view.practiceResults.empty() && !studyShown) Notice("完成一次练习或载入跟枪乐谱后即可查看三轨对比。");
+        if (view.practiceResults.empty() && !studyShown) Notice("完成一次练习或载入鼠标轨迹后即可查看三轨对比。");
     }
     else {
         auto& store = *ImGui::GetStateStorage();

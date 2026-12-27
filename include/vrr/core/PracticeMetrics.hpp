@@ -20,6 +20,7 @@ struct InputTimeline {
     double sensitivity = .4, mYaw = .022, mPitch = .022;
     bool valid = true;
     const CausalCurve* automatic = nullptr; // passive ADAD only; cannot coexist with input packets
+    bool perfectLock = false; // passive ADAD exact head lock demo
 };
 struct PracticeClick {
     TimeNs at;

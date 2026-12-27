@@ -66,18 +66,13 @@ VRR_TEST(session_controller, PreserveDraftAndPausePractice) {
     VRR_CHECK(Reduce(closing.state, DiscardDraft{}).effect == Effect::Exit);
 }
 
-VRR_TEST(session_controller, PresetRetainsOutputAndCanUndo) {
+VRR_TEST(session_controller, Queue35PresetAppliesAndCanUndo) {
     SessionState idle;
-    idle.config.outputHz = 360;
-    idle.config.targetFps = 220;
-    const auto ask = Reduce(idle, ApplyPreset{Preset::Cadence300});
-    VRR_CHECK(ask.state.pendingPreset && ask.state.config.targetFps == 220);
-    VRR_CHECK(!Reduce(ask.state, StartSession{Activity::Formal}).accepted);
-    const auto applied = Reduce(ask.state, ApplyPreset{Preset::Cadence300,true});
-    VRR_CHECK(applied.effect == Effect::ApplyConfig && applied.state.config.outputHz == 360 &&
-        applied.state.config.controlFps == 180 && applied.state.config.targetFps == 300 && applied.state.config.human);
+    idle.config.gpuMs = 1.5;
+    const auto applied = Reduce(idle, ApplyPreset{Preset::Queue35});
+    VRR_CHECK(applied.accepted && applied.effect == Effect::ApplyConfig && applied.state.config.gpuMs == 3.5);
     const auto restored = Reduce(applied.state, UndoPreset{});
-    VRR_CHECK(restored.effect == Effect::ApplyConfig && restored.state.config.targetFps == 220);
+    VRR_CHECK(restored.accepted && restored.effect == Effect::ApplyConfig && restored.state.config.gpuMs == 1.5);
 }
 
 VRR_TEST(session_controller, DarkSweepRequiresSensorConfirmation) {
@@ -114,18 +109,6 @@ VRR_TEST(session_controller, CloseRecordingPromptsOnlyForActualDraft) {
     const auto flushed = Reduce(stopping.state, DraftChanged{true}).state;
     const auto closing = Reduce(flushed, CloseRequested{});
     VRR_CHECK(closing.state.discardPrompt && closing.effect != Effect::Exit);
-}
-
-VRR_TEST(session_controller, ScoreCompareLeavesPresetUndoIntact) {
-    SessionState idle;
-    idle.page = Page::Wave;
-    const auto noBackup = Reduce(idle, ApplyPreset{Preset::ScoreCompare});
-    VRR_CHECK(noBackup.effect == Effect::ReviewScore && !noBackup.state.previousPreset && noBackup.state.page == Page::Wave);
-    const auto preset = Reduce(idle, ApplyPreset{Preset::Cadence300, true}).state;
-    const auto review = Reduce(Reduce(preset, Navigate{Page::Review}).state, ApplyPreset{Preset::ScoreCompare});
-    const auto undone = Reduce(review.state, UndoPreset{});
-    VRR_CHECK(review.effect == Effect::ReviewScore && undone.effect == Effect::ApplyConfig &&
-        undone.state.page == Page::Wave && !undone.state.previousPreset && !undone.state.config.human);
 }
 
 VRR_TEST(session_controller, SamePracticePresetStillAdvancesUiRevision) {

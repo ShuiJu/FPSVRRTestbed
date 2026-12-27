@@ -14,7 +14,6 @@ void OpticalControls(OsLttTabState& s, ConsoleActions& actions, int viewportWidt
     if (ImGui::TreeNode("闪光块与准星位置")) {
         const int width = std::max(viewportWidth, 1);
         const int height = std::max(s.viewportHeight, 1);
-        Notice("坐标以画面左上角为原点；请让光电探头对准闪光块。");
         IntegerField("##flashX", "闪光块 X（px）", f.x, 0, std::max(width - f.width, 0));
         IntegerField("##flashY", "闪光块 Y（px，-1 居中）", f.y, -1, std::max(height - f.height, 0));
         const int roomX = std::min(240, width - std::clamp(f.x, 0, width - 1));
@@ -59,7 +58,6 @@ void SceneTab(OsLttTabState& s, WaveformTabState& wave, ConsoleActions& actions,
         actions.exportCsv = exports.Button("导出 CSV");
         actions.exportJson = exports.Button("导出 JSON");
         ImGui::EndDisabled();
-        Notice("以上为系统抓帧统计的翻转与显示数据，可搭配光电探头核对屏幕实际刷新。");
         Status(s.status);
     }
     EndCard();

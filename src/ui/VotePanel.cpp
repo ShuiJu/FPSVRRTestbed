@@ -34,14 +34,12 @@ void VoteModal(Ballot s, ConsoleActions& actions, ImVec2 display, bool newRound)
         const bool abx = s.protocol == core::BlindProtocol::ABX;
         ImGui::TextColored(kAccent, "题目 %d", s.ordinal);
         if (s.session) ImGui::TextColored(kSubtle, "S-%llu", static_cast<unsigned long long>(s.session));
-        Notice(abx ? "判断 X 与 A、B 中的哪一段相同。" : "在 A、B 两段中选择感觉更流畅的一段。");
         {
             ButtonRow choices(7.0f);
             if (choices.Button(abx ? "X 与 A 相同" : "A 更流畅", s.choice == 0)) s.choice = 0;
             if (choices.Button(abx ? "X 与 B 相同" : "B 更流畅", s.choice == 1)) s.choice = 1;
         }
-        Section("可选流畅度评分");
-        Notice("1 分最低，7 分最高，评分为选填项。");
+        Section("流畅度评分（1~7 分，选填）");
         Rating("##ratingA", "A 段评分", s.ratingA);
         Rating("##ratingB", "B 段评分", s.ratingB);
         ImGui::Spacing();

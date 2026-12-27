@@ -5,8 +5,15 @@
 
 namespace vrr::core {
 
-inline constexpr double kPeekA = 28, kPeekB = 45, kPracticeV = 5.46;
-inline constexpr double kPeekCritical = kPracticeV * kPracticeV * (1/kPeekA + 1/kPeekB) / 2;
+inline constexpr double kCs2UnitMeters = 0.0254;
+inline constexpr double kCs2Accelerate = 5.5;
+inline constexpr double kCs2Friction = 5.2;
+inline constexpr double kCs2StopSpeed = 80.0 * kCs2UnitMeters; // 2.032 m/s (sv_stopspeed)
+inline constexpr double kCs2TickSec = 1.0 / 64.0;
+inline constexpr TimeNs kCs2TickNs = 15'625'000;
+inline constexpr double kPracticeV = 5.46; // AK-47 215 u/s
+inline constexpr double kPeekA = kCs2Accelerate * kPracticeV;
+inline constexpr double kPeekB = 0.0; // instant counter-strafe stop
 inline constexpr std::array<double, 3> kPracticeDepths{5, 10, 14};
 inline constexpr TimeNs kPeekFollowup = 1'500'000'000;
 

@@ -43,3 +43,18 @@ VRR_TEST(trial_schedule, redaction_and_active_family) {
     VRR_CHECK(ActiveSegmentSeed(42,0) != ActiveSegmentSeed(42,1));
     VRR_CHECK(ActiveSegmentSeed(42,0) == ActiveSegmentSeed(42,0));
 }
+
+VRR_TEST(trial_schedule, quick_4_trial_omits_controls_and_balances_order) {
+    for (uint64_t seed = 0; seed < 40; ++seed) {
+        const auto schedule = Counterbalance({4, 0, false}, seed);
+        VRR_CHECK(schedule.practice);
+        VRR_CHECK(schedule.blockSizes.empty());
+        VRR_CHECK(schedule.assignments.size() == 4);
+        int testFirst = 0;
+        for (const auto& t : schedule.assignments) {
+            VRR_CHECK(t.kind == TrialKind::Comparison);
+            if (t.testFirst) ++testFirst;
+        }
+        VRR_CHECK(testFirst == 2);
+    }
+}

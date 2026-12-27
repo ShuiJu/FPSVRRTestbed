@@ -126,3 +126,13 @@ VRR_TEST(practice_metrics, depth_summary_weights_hittable_time_and_discloses_rec
     VRR_CHECK_NEAR(r.rms.value_or(-1),std::sqrt(13.),1e-12);
     VRR_CHECK(r.recoveries == 2 && r.recovered == 1 && r.recoveryCensored == 1 && r.neverLost == 1);
 }
+
+VRR_TEST(practice_metrics, perfect_lock_automatic_demo_achieves_zero_error) {
+    const auto plan = BuildPractice({PathKind::ReactiveADAD, 10}, 77);
+    const auto frames = Frames(plan.track.duration, 240);
+    const auto m = ScoreEpisode(plan, {1'000'000'000, plan.track.duration, {}, {}, frames, .4, .022, .022, true, nullptr, true});
+    VRR_CHECK(m.valid && m.onHeadPct && m.rms);
+    VRR_CHECK_NEAR(m.onHeadPct.value_or(-1), 100.0, 1e-12);
+    VRR_CHECK_NEAR(m.rms.value_or(-1), 0.0, 1e-12);
+    for (const auto& rec : m.recovery) VRR_CHECK(rec.neverLost);
+}

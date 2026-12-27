@@ -126,8 +126,6 @@ void DisplayControls(ConsoleState& s) {
 }
 
 void FrameMonitor(WaveformTabState& s) {
-    const auto& f = s.stats;
-    ImGui::TextWrapped("平均 %.1f FPS · 1%% Low %.1f · 波动标准差 %.3f ms", f.avgFps, f.low1P1Fps, f.stdDevMs);
     ButtonRow plots(6.5f, 2);
     if (plots.Button("实时帧时间", !s.showPreviewPlot)) s.showPreviewPlot = false;
     if (plots.Button("波形预览", s.showPreviewPlot)) s.showPreviewPlot = true;
@@ -174,7 +172,6 @@ void WaveDetails(WaveformTabState& s, ConsoleActions& actions) {
     if (f.count > 0) {
         ImGui::TextWrapped("1%% Low：P1 %.2f · 均值 %.2f · 积分 %.2f FPS",
                            f.low1P1Fps, f.low1AverageFps, f.low1IntegralFps);
-        Notice("P1 取慢端分位；均值取最慢 1% 帧的平均帧时间；积分按最慢帧累计至总时长的 1%。");
         ImGui::TextWrapped("P01 / P50 / P99  %.3f / %.3f / %.3f ms", f.p01Ms, f.medianMs, f.p99Ms);
         ImGui::Text("相邻帧相关性  %.3f", f.acf1);
     } else {

@@ -47,10 +47,8 @@ void LatencyTab(LatencyTabState& s, float scale) {
                            static_cast<unsigned long long>(keep.successes),
                            static_cast<unsigned long long>(keep.failures), static_cast<unsigned long long>(keep.skips));
         if (q.fixture == app::QueueEvidenceFixture::SimulatedDeep) {
-            Notice("深队列示例（界面预览）", kWarning);
-            ImGui::TextWrapped("连续排队（3 帧）/ 自由排队 · 上限 3/3 · 同步间隔 1 / 抓帧 0");
+            Notice("深队列示例（界面预览，抓帧 0）", kWarning);
         }
-        Notice("可在启动参数中切换旧式、帧首、2 帧或 3 帧排队；多帧排队适合显卡负载测试。");
     }
     EndCard();
     if (BeginCard("##cardSync", "同步与定时", scale)) {
@@ -65,12 +63,11 @@ void LatencyTab(LatencyTabState& s, float scale) {
         ImGui::Text("定时提前唤醒 %.3f ms", s.wakeMarginMs);
     }
     EndCard();
-    if (BeginCard("##cardTelemetry", "低延迟模式（Reflex / Anti-Lag 2）", scale)) {
+    if (BeginCard("##cardTelemetry", "低延迟模式", scale)) {
         const char* vendor = t.vendor == latency::LowLatencyVendor::NvidiaReflex ? "NVIDIA Reflex" :
             t.vendor == latency::LowLatencyVendor::AmdAntiLag2 ? "AMD Anti-Lag 2" : "待检测";
-        ImGui::TextWrapped("低延迟技术：%s · %s · 当前档位：%s", vendor,
-                           t.supported ? "已就绪" : "需要支持 Reflex 或 Anti-Lag 2 的显卡与驱动",
-                           kLowLatencyLabels[static_cast<int>(t.mode)]);
+        ImGui::TextWrapped("%s · %s", vendor,
+                           t.supported ? "已就绪" : "需要支持 Reflex 或 Anti-Lag 2 的显卡与驱动");
         LowLatencyControls(s);
         if (ImGui::BeginTable("##markerMetrics", 2, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextColumn();
@@ -98,7 +95,6 @@ void LatencyTab(LatencyTabState& s, float scale) {
     }
     EndCard();
     if (BeginCard("##cardAutoCap", "Reflex 自动限帧参考", scale)) {
-        Notice("H 为显示器刷新率，以下为公式计算的建议限帧值。");
         if (std::isfinite(s.cap.refreshHz) && s.cap.refreshHz > 0.0) {
             ImGui::Text("H = %.2f Hz", s.cap.refreshHz);
             const auto formula = [](const char* label, double fps, double margin) {
@@ -110,7 +106,6 @@ void LatencyTab(LatencyTabState& s, float scale) {
             };
             formula("H - H² / 3600", s.cap.formula3600Fps, s.cap.margin3600Ms);
             formula("H - H² / 4096", s.cap.formula4096Fps, s.cap.margin4096Ms);
-            Notice("帧时间余量 = 1000 / 限帧值 - 1000 / H");
         } else {
             Notice("取得显示器刷新率后自动计算。");
         }
