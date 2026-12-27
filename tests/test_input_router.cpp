@@ -68,6 +68,19 @@ VRR_TEST(input_router, HotkeysRespectFocusAndActivity) {
     VRR_CHECK(RouteScreenshotTab({}) == Page::Home && RouteScreenshotTab(Page::Blind) == Page::Blind);
 }
 
+VRR_TEST(input_router, CameraGuideHotkeyRespectsFocusAndActivity) {
+    InputContext ctx;
+    const auto idle = RouteKey({1, Key::G, EdgeKind::Down}, ctx);
+    VRR_CHECK(idle.action == KeyAction::ToggleCameraGuide && !idle.command);
+    ctx.editing = true;
+    const auto editing = RouteKey({2, Key::G, EdgeKind::Down}, ctx);
+    VRR_CHECK(editing.action == KeyAction::Pass && !editing.command);
+    ctx.editing = false;
+    ctx.activity = Activity::Formal;
+    const auto formal = RouteKey({3, Key::G, EdgeKind::Down}, ctx);
+    VRR_CHECK(formal.action == KeyAction::None && !formal.command);
+}
+
 VRR_TEST(input_router, EscapeAcknowledgesInvalidationWithoutHidingWorkbench) {
     const auto formal = Reduce({}, StartSession{Activity::Formal}).state;
     const auto invalid = Reduce(formal, FocusLost{}).state;

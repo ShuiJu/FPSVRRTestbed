@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback, DisplayManager
     private var mode = SceneMode.CENTER_LOCK
     private var targetFps: Double? = null
     private var consoleOpen = false
+    private var cameraGuide = false
     private var catalog: FrameRateCatalog? = null
     private var panel: DisplayModeInfo? = null
     private var panelHz = 60.0
@@ -54,10 +55,12 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback, DisplayManager
                 ?: SceneMode.CENTER_LOCK
             if (state.containsKey(STATE_RATE)) targetFps = state.getDouble(STATE_RATE)
             consoleOpen = state.getBoolean(STATE_CONSOLE)
+            cameraGuide = state.getBoolean(STATE_GUIDE)
         }
         displayManager = getSystemService(DisplayManager::class.java)
         renderer = EglSurfaceRenderer(assets, ::onRenderStats)
         renderer.setMode(mode)
+        renderer.setCameraGuide(cameraGuide)
         renderer.setReportStats(consoleOpen)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -112,6 +115,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback, DisplayManager
         outState.putString(STATE_MODE, mode.name)
         targetFps?.let { outState.putDouble(STATE_RATE, it) }
         outState.putBoolean(STATE_CONSOLE, consoleOpen)
+        outState.putBoolean(STATE_GUIDE, cameraGuide)
         super.onSaveInstanceState(outState)
     }
 
@@ -139,7 +143,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback, DisplayManager
         surfaceHeight = height
         if (width > 0 && height > 0) horizontalFov = SceneMath.horizontalFovDeg(width.toDouble() / height)
         updateDisplay(forceApply = true)
-        renderer.surfaceChanged(holder.surface, width, height)
+        val landscape = currentDisplay()?.let(::isDisplayLandscape) ?: (width >= height)
+        renderer.surfaceChanged(holder.surface, width, height, landscape)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -175,12 +180,13 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback, DisplayManager
 
     private fun buildConsole() {
         if (::console.isInitialized) root.removeView(console.view)
-        console = RangeConsole(this, ::toggleConsole, ::selectMode, ::selectFrameRate)
+        console = RangeConsole(this, ::toggleConsole, ::selectMode, ::selectFrameRate, ::toggleGuide)
         root.addView(console.view, FrameLayout.LayoutParams(-1, -1))
         consoleDensity = resources.configuration.densityDpi
         consoleFontScale = resources.configuration.fontScale
         console.setOpen(consoleOpen)
         console.setMode(mode)
+        console.setCameraGuide(cameraGuide)
         catalog?.let(console::setCatalog)
         targetFps?.let(console::setTargetRate)
         updateStatus()
@@ -204,6 +210,20 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback, DisplayManager
         targetFps = rate
         measuredFps = null
         updateDisplay(forceApply = true)
+    }
+
+    private fun toggleGuide() {
+        cameraGuide = !cameraGuide
+        console.setCameraGuide(cameraGuide)
+        renderer.setCameraGuide(cameraGuide)
+    }
+
+    private fun isDisplayLandscape(display: Display): Boolean {
+        val m = display.mode
+        val rotated = display.rotation == Surface.ROTATION_90 || display.rotation == Surface.ROTATION_270
+        val w = if (rotated) m.physicalHeight else m.physicalWidth
+        val h = if (rotated) m.physicalWidth else m.physicalHeight
+        return w >= h
     }
 
     @Suppress("DEPRECATION")
@@ -262,6 +282,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback, DisplayManager
             }
         }
         console.setTargetRate(target)
+        renderer.setDisplayLandscape(isDisplayLandscape(display))
         renderer.setTiming(EglSurfaceRenderer.Timing(target, panelHz, display.presentationDeadlineNanos))
         updateStatus()
     }
@@ -300,5 +321,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback, DisplayManager
         const val STATE_MODE = "sceneMode"
         const val STATE_RATE = "targetFps"
         const val STATE_CONSOLE = "consoleOpen"
+        const val STATE_GUIDE = "cameraGuide"
     }
 }

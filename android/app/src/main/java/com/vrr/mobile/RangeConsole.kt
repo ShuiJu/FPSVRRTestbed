@@ -31,6 +31,7 @@ internal class RangeConsole(
     toggleConsole: () -> Unit,
     selectMode: (SceneMode) -> Unit,
     private val selectRate: (Double) -> Unit,
+    toggleGuide: () -> Unit,
 ) {
     val view = FrameLayout(context)
 
@@ -50,6 +51,11 @@ internal class RangeConsole(
         setOnClickListener { toggleConsole() }
         minWidth = dp(48)
         minHeight = dp(48)
+        style(this, false)
+    }
+    private val guideButton = button().apply {
+        minHeight = dp(52)
+        setOnClickListener { toggleGuide() }
         style(this, false)
     }
     private val split = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
@@ -78,6 +84,7 @@ internal class RangeConsole(
         header.addView(toggle, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         controls.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         controls.addView(split, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+        controls.addView(guideButton, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         split.addView(modes, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
         modeButtons.values.forEachIndexed { index, button ->
             modes.addView(button, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply {
@@ -115,7 +122,13 @@ internal class RangeConsole(
         scrim.visibility = if (open) VISIBLE else GONE
         status.visibility = if (open) VISIBLE else INVISIBLE
         split.visibility = if (open) VISIBLE else GONE
+        guideButton.visibility = if (open) VISIBLE else GONE
         toggle.setText(if (open) R.string.console_hide else R.string.console_show)
+    }
+
+    fun setCameraGuide(enabled: Boolean) {
+        guideButton.setText(if (enabled) R.string.camera_guide_off else R.string.camera_guide_on)
+        style(guideButton, enabled)
     }
 
     fun setStatus(text: CharSequence) {

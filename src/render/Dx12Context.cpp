@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <vector>
 #include <utility>
 
@@ -42,6 +44,76 @@ bool IsVirtualAdapterName(const std::string& desc) {
 
 bool IsRealVendor(uint32_t vid) {
     return vid == 0x10DE || vid == 0x1002 || vid == 0x8086;
+}
+
+void QueryDisplayPhysicalGeometry(const wchar_t* gdiDeviceName, int desktopW, int desktopH, AdapterInfo& info) {
+    info.nativeWidth = desktopW > 0 ? desktopW : 1920;
+    info.nativeHeight = desktopH > 0 ? desktopH : 1080;
+    info.displayLandscape = info.nativeWidth >= info.nativeHeight;
+    info.displayPixelAspect = 1.0;
+    if (!gdiDeviceName || gdiDeviceName[0] == L'\0') return;
+
+    UINT32 pathCount = 0;
+    UINT32 modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS ||
+        pathCount == 0) {
+        return;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
+                           &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    paths.resize(pathCount);
+    modes.resize(modeCount);
+
+    for (const auto& path : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
+        sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        sourceName.header.size = sizeof(sourceName);
+        sourceName.header.adapterId = path.sourceInfo.adapterId;
+        sourceName.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) continue;
+        if (_wcsicmp(sourceName.viewGdiDeviceName, gdiDeviceName) != 0) continue;
+
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE preferred{};
+        preferred.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+        preferred.header.size = sizeof(preferred);
+        preferred.header.adapterId = path.targetInfo.adapterId;
+        preferred.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&preferred.header) != ERROR_SUCCESS ||
+            preferred.width == 0 || preferred.height == 0) {
+            break;
+        }
+
+        int prefW = static_cast<int>(preferred.width);
+        int prefH = static_cast<int>(preferred.height);
+        if (path.targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE90 ||
+            path.targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE270) {
+            std::swap(prefW, prefH);
+        }
+        info.nativeWidth = prefW;
+        info.nativeHeight = prefH;
+        info.displayLandscape = prefW >= prefH;
+
+        const bool stretched = path.targetInfo.scaling == DISPLAYCONFIG_SCALING_STRETCHED ||
+                               path.targetInfo.scaling == DISPLAYCONFIG_SCALING_CUSTOM;
+        const UINT32 modeIdx = path.sourceInfo.modeInfoIdx;
+        if (stretched && modeIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && modeIdx < modes.size() &&
+            modes[modeIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            const UINT32 srcW = modes[modeIdx].sourceMode.width;
+            const UINT32 srcH = modes[modeIdx].sourceMode.height;
+            if (srcW > 0 && srcH > 0) {
+                const double par = (static_cast<double>(prefW) / static_cast<double>(prefH)) /
+                                   (static_cast<double>(srcW) / static_cast<double>(srcH));
+                if (std::isfinite(par) && par >= 0.25 && par <= 4.0) {
+                    info.displayPixelAspect = par;
+                }
+            }
+        }
+        break;
+    }
 }
 
 std::string HrToString(HRESULT hr) {
@@ -107,6 +179,7 @@ bool Dx12Context::QueryBestPhysicalAdapter(AdapterInfo& outInfo, std::string& ou
                 c.info.desktopTop = odesc.DesktopCoordinates.top;
                 c.info.desktopWidth = odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left;
                 c.info.desktopHeight = odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top;
+                QueryDisplayPhysicalGeometry(odesc.DeviceName, c.info.desktopWidth, c.info.desktopHeight, c.info);
 
                 DEVMODEW dm{};
                 dm.dmSize = sizeof(dm);

@@ -75,6 +75,7 @@ struct WorkbenchView {
     app::PracticeMode latestPracticeMode = app::PracticeMode::Reactive;
     const core::BlindAnalysisSummary* study = nullptr; // locked review only
     bool gpuCalibrated = false, tearingAvailable = false;
+    bool cameraGuide = false;
 };
 using CommandSink = std::vector<app::LabCommand>;
 

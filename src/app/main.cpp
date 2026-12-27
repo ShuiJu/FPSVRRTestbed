@@ -49,6 +49,7 @@ struct Options {
     bool headless = false;
     bool hideConsole = false;
     bool captureM65Fixtures = false;
+    bool cameraGuide = false;
     double interactiveSeconds = 0.0;
     std::optional<double> targetFps;
     std::optional<vrr::core::FluctuationMode> fluctuation;
@@ -237,6 +238,7 @@ Options ParseArgs(int argc, wchar_t** argv) {
         else if (arg == L"--self-test") o.selfTest = true;
         else if (arg == L"--headless") o.headless = true;
         else if (arg == L"--hide-console") o.hideConsole = true;
+        else if (arg == L"--camera-guide") o.cameraGuide = true;
         else if (arg == L"--target-fps") o.targetFps = bounded(30.0, 1000.0);
         else if (arg == L"--interactive-seconds") o.interactiveSeconds = number(false);
         else if (arg == L"--fluctuation") {
@@ -504,6 +506,11 @@ private:
                 else {
                     if (window_.WasKeyPressed('1')) scene_.SetLightingPreset(LightingPreset::BrightNeutral);
                     if (window_.WasKeyPressed('2')) scene_.SetLightingPreset(LightingPreset::DarkStress);
+                    if (window_.WasKeyPressed('G')) {
+                        auto cfg = overlay_.GetConfig();
+                        cfg.drawCameraGuide = !cfg.drawCameraGuide;
+                        overlay_.Configure(cfg);
+                    }
                     if (flickParams_) {
                         cam = {};
                         if (timeSec > flickParams_->preHoldSec) {
@@ -1219,6 +1226,10 @@ bool CaptureScreenshots(Dx12Context& ctx, Win32Window& window, FrameRenderer& fr
         {"m67_gray02.png", LightingPreset::BrightNeutral, {.grayStep = 1}},
         {"m67_gray05.png", LightingPreset::BrightNeutral, {.grayStep = 2}},
         {"m67_gray10.png", LightingPreset::BrightNeutral, {.grayStep = 3}},
+        {"camera_guide_16_9.png", LightingPreset::BrightNeutral,
+         {.aspect = vrr::core::AspectRatioPreset::Ratio16_9, .crosshairOnly = true, .cameraGuide = true}},
+        {"camera_guide_4_3_stretched.png", LightingPreset::BrightNeutral,
+         {.aspect = vrr::core::AspectRatioPreset::Ratio4_3, .crosshairOnly = true, .cameraGuide = true}},
     };
     lab.SelectScreenshot({});
     for (int i = 0; i < 128; ++i) {
@@ -1657,6 +1668,11 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "Overlay init failed: %s\n", error.c_str());
         return 1;
     }
+    if (opt.cameraGuide) {
+        auto cfg = overlay.GetConfig();
+        cfg.drawCameraGuide = true;
+        overlay.Configure(cfg);
+    }
     SyntheticGpuLoad load;
     if (!load.Initialize(ctx, &error)) {
         std::fprintf(stderr, "GPU load init failed: %s\n", error.c_str());
@@ -1687,6 +1703,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (!window.ShouldQuit()) {
                     lab.ConfigureInitialProjection(opt.cs2FovDeg, opt.aspectPreset);
                     lab.ConfigureInitialTargetFaction(opt.targetFaction);
+                    lab.ConfigureInitialCameraGuide(opt.cameraGuide);
                     lab.ConfigureInitialTargetLock(opt.lockTarget, opt.targetSpeed, opt.humanLock, opt.motionSeed);
                     if (opt.flickTarget) {
                         lab.ConfigureInitialFlick(opt.flickTarget, opt.flickDurationSec, opt.flickAccelWeight,

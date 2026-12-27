@@ -122,6 +122,7 @@ void DisplayControls(ConsoleState& s) {
     const auto info = core::ComputeCs2ProjectionInfo(p.cs2FovDeg, p.aspect, displayAspect);
     ImGui::TextWrapped("垂直 %.1f° 锁定 · 水平 %.1f° · 横向 %.2f×", info.verticalFovDeg,
                       info.horizontalFovDeg, info.horizontalStretch);
+    ImGui::Checkbox("相机构图框 16:9（3×3 + 右中 3×3，快捷键 G）", &s.osltt.flash.drawCameraGuide);
 }
 
 void FrameMonitor(WaveformTabState& s) {

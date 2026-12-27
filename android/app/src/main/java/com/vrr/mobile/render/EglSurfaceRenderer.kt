@@ -57,6 +57,8 @@ internal class EglSurfaceRenderer(
     private var resumed = false
     private var callbackPending = false
     private var mode = SceneMode.CENTER_LOCK
+    private var cameraGuide = false
+    private var displayLandscape = false
     private var timing = Timing(60.0, 60.0, 0L)
     private var reportStats = false
     private var firstSampleNs: Long? = null
@@ -83,6 +85,19 @@ internal class EglSurfaceRenderer(
         handler.post { mode = value }
     }
 
+    fun setCameraGuide(value: Boolean) {
+        handler.post { cameraGuide = value }
+    }
+
+    fun setDisplayLandscape(value: Boolean) {
+        handler.post {
+            if (displayLandscape != value) {
+                displayLandscape = value
+                if (width > 0 && height > 0) range?.resize(width, height, displayLandscape)
+            }
+        }
+    }
+
     fun setTiming(value: Timing) {
         handler.post {
             if (timing != value) {
@@ -100,19 +115,20 @@ internal class EglSurfaceRenderer(
         }
     }
 
-    fun surfaceChanged(surface: Surface, width: Int, height: Int) {
+    fun surfaceChanged(surface: Surface, width: Int, height: Int, displayLandscape: Boolean) {
         if (closed || width <= 0 || height <= 0) return
         val generation = surfaceGeneration
         handler.post {
             if (generation == surfaceGeneration && surface.isValid) {
                 this.width = width
                 this.height = height
+                this.displayLandscape = displayLandscape
                 if (eglSurface == EGL.EGL_NO_SURFACE) {
                     nativeSurface = surface
                     boundGeneration = generation
                     attach(surface)
                 } else {
-                    range?.resize(width, height)
+                    range?.resize(width, height, displayLandscape)
                     resetSamples()
                 }
                 schedule()
@@ -180,7 +196,7 @@ internal class EglSurfaceRenderer(
             }
             check(EGL.eglSwapInterval(eglDisplay, 1)) { "EGL swap interval failed" }
             val renderer = checkNotNull(range)
-            renderer.resize(width, height)
+            renderer.resize(width, height, displayLandscape)
             pacer.reanchor()
             resetSamples()
             if (!startupLogged) {
@@ -295,7 +311,7 @@ internal class EglSurfaceRenderer(
             return
         }
 
-        renderer.draw(mode, frame.sceneTimeSec)
+        renderer.draw(mode, frame.sceneTimeSec, cameraGuide)
         if (boundGeneration != surfaceGeneration) return
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, frame.scheduledPtsNs)
         if (!EGL.eglSwapBuffers(eglDisplay, eglSurface)) {

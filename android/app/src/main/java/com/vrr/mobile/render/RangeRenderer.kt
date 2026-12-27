@@ -2,6 +2,8 @@ package com.vrr.mobile.render
 
 import android.content.res.AssetManager
 import android.opengl.GLES30 as GL
+import com.vrr.mobile.core.CameraGuide
+import com.vrr.mobile.core.GuideQuad
 import com.vrr.mobile.core.Point3
 import com.vrr.mobile.core.SceneMath
 import com.vrr.mobile.core.SceneMode
@@ -9,9 +11,12 @@ import java.nio.ByteBuffer
 
 internal class RangeRenderer(assets: AssetManager) {
     private val sceneProgram = program(RangeShaders.sceneVertex, RangeShaders.sceneFragment)
+    private val guideProgram = program(RangeShaders.guideVertex, RangeShaders.guideFragment)
     private val crosshairProgram = program(RangeShaders.crosshairVertex, RangeShaders.crosshairFragment)
     private val viewProjLocation = GL.glGetUniformLocation(sceneProgram, "uViewProj")
     private val instanceLocation = GL.glGetUniformLocation(sceneProgram, "uInstanceOffset")
+    private val guideRectLocation = GL.glGetUniformLocation(guideProgram, "uRect")
+    private val guideColorLocation = GL.glGetUniformLocation(guideProgram, "uColor")
     private val viewportLocation = GL.glGetUniformLocation(crosshairProgram, "uViewport")
 
     private val vaos = IntArray(3)
@@ -19,6 +24,9 @@ internal class RangeRenderer(assets: AssetManager) {
     private val agent = AgentMeshLoader.load(assets)
     private val viewProjection = FloatArray(16)
     private var projection = SceneMath.projection(1.0)
+    private var viewportWidth = 1f
+    private var viewportHeight = 1f
+    private var guideQuads: List<GuideQuad> = emptyList()
     var horizontalFovDeg = SceneMath.horizontalFovDeg(1.0)
         private set
 
@@ -56,16 +64,19 @@ internal class RangeRenderer(assets: AssetManager) {
         check(error == GL.GL_NO_ERROR) { "Scene setup: GL error ${error.toString(16)}" }
     }
 
-    fun resize(width: Int, height: Int) {
+    fun resize(width: Int, height: Int, displayLandscape: Boolean) {
+        viewportWidth = width.toFloat()
+        viewportHeight = height.toFloat()
         val aspect = width.toDouble() / height
         projection = SceneMath.projection(aspect)
         horizontalFovDeg = SceneMath.horizontalFovDeg(aspect)
+        guideQuads = CameraGuide.buildQuads(width.toDouble(), height.toDouble(), displayLandscape)
         GL.glViewport(0, 0, width, height)
         GL.glUseProgram(crosshairProgram)
-        GL.glUniform2f(viewportLocation, width.toFloat(), height.toFloat())
+        GL.glUniform2f(viewportLocation, viewportWidth, viewportHeight)
     }
 
-    fun draw(mode: SceneMode, timeSec: Double) {
+    fun draw(mode: SceneMode, timeSec: Double, cameraGuide: Boolean) {
         val near = SceneMath.nearMoving(timeSec)
         val camera = SceneMath.camera(mode, near)
         SceneMath.viewProjection(projection, camera, viewProjection)
@@ -87,8 +98,20 @@ internal class RangeRenderer(assets: AssetManager) {
         drawAgent(SceneMath.midMoving(timeSec))
 
         GL.glDisable(GL.GL_DEPTH_TEST)
-        GL.glUseProgram(crosshairProgram)
         GL.glBindVertexArray(vaos[2])
+        if (cameraGuide && guideQuads.isNotEmpty()) {
+            GL.glUseProgram(guideProgram)
+            for (q in guideQuads) {
+                val x0 = (q.x0 / viewportWidth) * 2f - 1f
+                val x1 = (q.x1 / viewportWidth) * 2f - 1f
+                val y0 = 1f - (q.y0 / viewportHeight) * 2f
+                val y1 = 1f - (q.y1 / viewportHeight) * 2f
+                GL.glUniform4f(guideRectLocation, x0, y0, x1, y1)
+                GL.glUniform4f(guideColorLocation, q.r, q.g, q.b, q.a)
+                GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            }
+        }
+        GL.glUseProgram(crosshairProgram)
         GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
     }
 

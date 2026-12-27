@@ -20,6 +20,7 @@ struct FlashOverlayConfig {
     int crosshairSize = 8;
     int crosshairGap = 3;
     int crosshairThickness = 2;
+    bool drawCameraGuide = false;
 };
 
 class OslttFlashOverlay {
@@ -37,6 +38,8 @@ public:
     const FlashOverlayConfig& GetConfig() const { return config_; }
     void SetCrosshairHighlight(bool highlighted) { crosshairHighlighted_ = highlighted; }
     bool IsCrosshairHighlighted() const { return crosshairHighlighted_; }
+    void SetCameraGuideSuppressed(bool suppressed) { cameraGuideSuppressed_ = suppressed; }
+    bool IsCameraGuideSuppressed() const { return cameraGuideSuppressed_; }
 
     // Attempts to trigger a 2-frame pure white flash. Returns true if accepted.
     bool Trigger(double nowMs);
@@ -68,6 +71,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> cbuffer_;
     FlashOverlayConfig config_{};
     bool crosshairHighlighted_ = false;
+    bool cameraGuideSuppressed_ = false;
     int flashFramesRemaining_ = 0;
     double currentNowMs_ = 0.0;
     double flashUntilMs_ = -1e9;

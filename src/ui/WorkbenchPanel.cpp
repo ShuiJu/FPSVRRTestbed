@@ -77,6 +77,8 @@ void WorkbenchPanel(const WorkbenchView& view, CommandSink& cmd) {
         constexpr const char* names[] = {"灰阶 39", "灰阶 63", "灰阶 89"};
         if (gray.Button(names[step - 1])) cmd.emplace_back(StartSession{.activity = Activity::GrayField, .grayStep = step});
     }
+    if (ImGui::Button(view.cameraGuide ? "关闭相机构图框 (G)" : "开启相机构图框 (G)"))
+        cmd.emplace_back(ToggleCameraGuide{});
     if (ImGui::Button("更多面板")) cmd.emplace_back(Navigate{Page::Wave});
     ImGui::SameLine();
     if (ImGui::Button("退出程序")) cmd.emplace_back(CloseRequested{});

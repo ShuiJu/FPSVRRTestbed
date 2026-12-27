@@ -31,6 +31,7 @@ void OpticalControls(OsLttTabState& s, ConsoleActions& actions, int viewportWidt
         ImGui::TreePop();
     }
     ImGui::EndDisabled();
+    ImGui::Checkbox("相机构图框 16:9（3×3 + 右中 3×3，快捷键 G）", &f.drawCameraGuide);
 }
 
 } // namespace

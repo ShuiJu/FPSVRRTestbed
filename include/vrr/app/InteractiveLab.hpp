@@ -27,6 +27,7 @@ public:
     void SetConsoleVisible(bool visible);
     void ConfigureInitialProjection(double cs2FovDeg, core::AspectRatioPreset aspect);
     void ConfigureInitialTargetFaction(core::TargetFaction faction);
+    void ConfigureInitialCameraGuide(bool enabled);
     void ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale,
                                     bool human = false, std::optional<uint64_t> seed = std::nullopt);
     void ConfigureInitialFlick(std::optional<core::MovingTargetId> target, double durationSec, double accelWeight,
@@ -57,6 +58,7 @@ public:
         int practiceFixture = 0;
         int studyFixture = 0; // 1 mask/countdown, 2 ballot, 3 locked review
         int grayStep = 0;
+        bool cameraGuide = false;
     };
     void SelectScreenshot(const ScreenshotSetup& setup);
     bool LoadBuiltinSample(size_t index);

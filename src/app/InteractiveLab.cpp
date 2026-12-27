@@ -189,6 +189,11 @@ void InteractiveLab::ConfigureInitialTargetFaction(core::TargetFaction faction) 
     scene_.SetTargetFaction(faction);
 }
 
+void InteractiveLab::ConfigureInitialCameraGuide(bool enabled) {
+    state_.osltt.flash.drawCameraGuide = enabled;
+    overlay_.Configure(state_.osltt.flash);
+}
+
 void InteractiveLab::ConfigureInitialTargetLock(std::optional<core::MovingTargetId> target, double speedScale,
                                                 bool human, std::optional<uint64_t> seed) {
     state_.targetLock.speedScale = std::clamp(speedScale, 0.25, 4.0);
@@ -275,6 +280,9 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
 
     ConfigureInitialProjection(setup.cs2FovDeg, setup.aspect);
     ConfigureInitialTargetFaction(setup.targetFaction);
+    state_.osltt.flash.drawCameraGuide = setup.cameraGuide;
+    overlay_.Configure(state_.osltt.flash);
+    overlay_.SetCameraGuideSuppressed(false);
     screenshotCrosshairOnly_ = setup.crosshairOnly;
     state_.score.fixture = setup.scoreFixture;
     if (setup.tab == ui::ConsoleTab::Score && !setup.scoreFixture) {
@@ -815,6 +823,10 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         window_.SetClientCursorHidden(false);
         window_.RequestQuit();
         break;
+    case Effect::ToggleCameraGuide:
+        state_.osltt.flash.drawCameraGuide = !state_.osltt.flash.drawCameraGuide;
+        overlay_.Configure(state_.osltt.flash);
+        break;
     case Effect::ReviewScore: {
         const auto* score = motion_.BoundScore();
         const bool ok = score && BuildScoreReview(*score);
@@ -1018,6 +1030,10 @@ bool InteractiveLab::RouteInput(double timeSec) {
         case KeyAction::Bright: state_.osltt.lighting = render::LightingPreset::BrightNeutral; break;
         case KeyAction::Dark: state_.osltt.lighting = render::LightingPreset::DarkStress; break;
         case KeyAction::Flash: requestFlash_ = true; break;
+        case KeyAction::ToggleCameraGuide:
+            state_.osltt.flash.drawCameraGuide = !state_.osltt.flash.drawCameraGuide;
+            overlay_.Configure(state_.osltt.flash);
+            break;
         default: break;
         }
         dispatched = route.action != KeyAction::Pass;
@@ -1367,7 +1383,7 @@ ui::WorkbenchView InteractiveLab::MakeWorkbenchView() const {
             std::span<const EpisodeMetrics>{}, reviewPracticeMode_,session_.practicePresetRevision,
         latestPractice_ ? latestPractice_->session : 0,latestMode,
         session_.activity == Activity::Idle && state_.blind.result ? &*state_.blind.result : nullptr,
-        calibratedGpu_, ctx_.IsTearingSupported()};
+        calibratedGpu_, ctx_.IsTearingSupported(), state_.osltt.flash.drawCameraGuide};
 }
 
 bool InteractiveLab::BuildScoreReview(const core::ScoreDocument& score) {
@@ -1665,6 +1681,7 @@ void InteractiveLab::UpdateBoundScene() {
 void InteractiveLab::UpdateStimulus(double timeSec) {
     overlay_.SetCrosshairHighlight(false);
     const auto* preset = motion_.ActivePreset();
+    overlay_.SetCameraGuideSuppressed(preset != nullptr);
     scene_.SetTargetFaction(preset ? motion_.BlindTargetFaction() : state_.projection.targetFaction);
     if (preset) {
         scene_.SetProjection(motion_.LastBlindMeta().cs2FovDeg, motion_.BlindAspectPreset());

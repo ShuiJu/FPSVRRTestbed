@@ -34,6 +34,10 @@ struct AdapterInfo {
     int desktopTop = 0;
     int desktopWidth = 1920;
     int desktopHeight = 1080;
+    int nativeWidth = 1920;
+    int nativeHeight = 1080;
+    double displayPixelAspect = 1.0;
+    bool displayLandscape = true;
     double refreshHz = 60.0;
 };
 

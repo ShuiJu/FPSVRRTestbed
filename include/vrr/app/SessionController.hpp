@@ -26,7 +26,7 @@ struct SessionState {
     std::optional<Preset> pendingPreset;
 };
 
-enum class Effect { None, ApplyConfig, ReviewScore, Start, Stop, Pause, Resume, Vote, File, Save, Exit };
+enum class Effect { None, ApplyConfig, ReviewScore, Start, Stop, Pause, Resume, Vote, File, Save, Exit, ToggleCameraGuide };
 struct Transition {
     SessionState state;
     Effect effect = Effect::None;

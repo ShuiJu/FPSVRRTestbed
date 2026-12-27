@@ -1,4 +1,5 @@
 #include "vrr/render/OslttFlashOverlay.hpp"
+#include "vrr/core/CameraGuide.hpp"
 #include "vrr/render/D3D12Helpers.hpp"
 
 #include <algorithm>
@@ -133,11 +134,11 @@ void OslttFlashOverlay::DrawQuad(Dx12Context& ctx, float x0px, float y0px, float
 
 void OslttFlashOverlay::Render(Dx12Context& ctx, DrawMode mode) {
     const bool crosshairOnly = mode == DrawMode::CrosshairOnly;
-    if (!initialized_ || (!crosshairOnly && !config_.enabled)) return;
-    const bool white = !crosshairOnly && IsFlashWhite();
-    const bool drawFlash = white || mode == DrawMode::IdlePatch;
-    const bool drawCrosshair = crosshairOnly || config_.drawCrosshair;
-    if (!drawFlash && !drawCrosshair) return;
+    const bool drawGuide = config_.drawCameraGuide && !cameraGuideSuppressed_;
+    const bool white = !crosshairOnly && config_.enabled && IsFlashWhite();
+    const bool drawFlash = !crosshairOnly && config_.enabled && (white || mode == DrawMode::IdlePatch);
+    const bool drawCrosshair = crosshairOnly || (config_.enabled && config_.drawCrosshair);
+    if (!initialized_ || (!drawFlash && !drawCrosshair && !drawGuide)) return;
     ID3D12GraphicsCommandList* cmd = ctx.GetCommandList();
     const uint32_t w = ctx.GetWidth();
     const uint32_t h = ctx.GetHeight();
@@ -152,6 +153,16 @@ void OslttFlashOverlay::Render(Dx12Context& ctx, DrawMode mode) {
     cmd->SetGraphicsRootSignature(rootSignature_.Get());
     cmd->SetPipelineState(pso_.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    if (drawGuide) {
+        const auto& adapter = ctx.GetAdapterInfo();
+        std::array<core::GuideQuad, core::kCameraGuideQuadCount> quads{};
+        const auto count = core::BuildCameraGuideQuads(static_cast<double>(w), static_cast<double>(h),
+                                                       adapter.displayLandscape, adapter.displayPixelAspect, quads);
+        for (std::size_t i = 0; i < count; ++i) {
+            DrawQuad(ctx, quads[i].x0, quads[i].y0, quads[i].x1, quads[i].y1, quads[i].color);
+        }
+    }
 
     if (drawFlash) {
         const int fy = config_.y < 0 ? static_cast<int>((h - static_cast<uint32_t>(config_.height)) / 2) : config_.y;

@@ -208,4 +208,31 @@ internal object RangeShaders {
             }
         }
     """.trimIndent()
+
+    val guideVertex = """
+        #version 300 es
+        precision highp float;
+        precision highp int;
+
+        uniform vec4 uRect;
+
+        void main() {
+            vec2 uv = vec2((gl_VertexID & 1) == 0 ? 0.0 : 1.0,
+                           (gl_VertexID & 2) == 0 ? 0.0 : 1.0);
+            gl_Position = vec4(mix(uRect.xy, uRect.zw, uv), 0.0, 1.0);
+        }
+    """.trimIndent()
+
+    val guideFragment = """
+        #version 300 es
+        precision highp float;
+        precision highp int;
+
+        uniform vec4 uColor;
+        out vec4 outColor;
+
+        void main() {
+            outColor = uColor;
+        }
+    """.trimIndent()
 }

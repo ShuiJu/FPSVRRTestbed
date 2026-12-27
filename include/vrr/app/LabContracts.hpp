@@ -58,6 +58,7 @@ struct FileClosed {};
 enum class ReportKind { All, Study, Other };
 struct SaveReport { ReportKind kind = ReportKind::All; };
 struct ToggleConsole {};
+struct ToggleCameraGuide {};
 struct Navigate { Page page; };
 struct CloseRequested {};
 struct KeepDraft {};
@@ -66,7 +67,7 @@ struct DraftChanged { bool dirty; };
 struct ObservePhase { uint64_t sessionId; SubjectView subject; };
 struct SessionFinished { uint64_t sessionId; bool success = true; };
 using LabCommand = std::variant<ApplyPreset, UndoPreset, EditSetting, StartSession, CancelSession, FocusLost,
-    ResumeSession, CastVote, ChooseFile, FileClosed, SaveReport, ToggleConsole, Navigate, CloseRequested,
+    ResumeSession, CastVote, ChooseFile, FileClosed, SaveReport, ToggleConsole, ToggleCameraGuide, Navigate, CloseRequested,
     KeepDraft, DiscardDraft, DraftChanged, ObservePhase, SessionFinished>;
 
 // Lower is more urgent. Preserve arrival order within one priority band.

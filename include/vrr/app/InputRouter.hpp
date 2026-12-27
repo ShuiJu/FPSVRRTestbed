@@ -7,7 +7,7 @@
 
 namespace vrr::app {
 
-enum class Key { Other, Escape, F1, Tab, L, K, Space, F, Bright, Dark, O, S, Count };
+enum class Key { Other, Escape, F1, Tab, L, K, Space, F, Bright, Dark, O, S, G, Count };
 enum class EdgeKind { Down, Up, FocusLost, Close };
 struct KeyEdge {
     uint64_t seq;
@@ -31,7 +31,7 @@ struct InputContext {
     bool popup = false;
     bool navigation = false;
 };
-enum class KeyAction { None, Pass, DismissEditor, DismissPopup, DismissFile, ToggleLock, Flick, Play, Flash, Bright, Dark };
+enum class KeyAction { None, Pass, DismissEditor, DismissPopup, DismissFile, ToggleLock, Flick, Play, Flash, Bright, Dark, ToggleCameraGuide };
 struct RouteResult {
     RoutingState routing;
     std::optional<LabCommand> command;

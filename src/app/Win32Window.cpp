@@ -19,6 +19,7 @@ Key NavigationKey(WPARAM vk) {
     case '2': return Key::Dark;
     case 'O': return Key::O;
     case 'S': return Key::S;
+    case 'G': return Key::G;
     default: return Key::Other;
     }
 }

@@ -93,6 +93,7 @@ if(VRR_BUILD_TESTS)
         tests/test_practice_plan.cpp
         tests/test_practice_metrics.cpp
         tests/test_causal_tracker.cpp
+        tests/test_camera_guide.cpp
     )
     target_link_libraries(vrr_tests PRIVATE vrr_latency)
     target_compile_options(vrr_tests PRIVATE
@@ -123,6 +124,7 @@ if(VRR_BUILD_TESTS)
         practice_plan
         practice_metrics
         causal_tracker
+        camera_guide
     )
     if(VRR_BUILD_APP AND WIN32)
         add_executable(vrr_console_contract tests/test_console_contract.cpp)

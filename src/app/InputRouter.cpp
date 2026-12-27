@@ -57,6 +57,7 @@ RouteResult RouteKey(const KeyEdge& key, const InputContext& ctx) {
     case Key::F: r.action = KeyAction::Flash; break;
     case Key::Bright: r.action = KeyAction::Bright; break;
     case Key::Dark: r.action = KeyAction::Dark; break;
+    case Key::G: r.action = KeyAction::ToggleCameraGuide; break;
     default: r.action = KeyAction::Pass; break;
     }
     return r;

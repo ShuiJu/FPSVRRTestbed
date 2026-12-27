@@ -120,6 +120,11 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
                 s.subject.phase == PublicPhase::Invalid)
                 return reject("当前测试期间工作台保持锁定。");
             s.visible = !s.visible;
+        } else if constexpr (std::is_same_v<C, ToggleCameraGuide>) {
+            if (s.fileOpen || s.discardPrompt || s.activity == Activity::Formal || s.activity == Activity::GrayField ||
+                s.subject.phase == PublicPhase::Invalid)
+                return reject("当前测试期间构图校准框保持锁定。");
+            t.effect = Effect::ToggleCameraGuide;
         } else if constexpr (std::is_same_v<C, Navigate>) {
             if (!available) return reject("当前任务进行中，结束后可切换页面。");
             s.visible = true;
