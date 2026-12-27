@@ -1123,11 +1123,11 @@ bool CapturePracticeMasks(Dx12Context& ctx, Win32Window& window, const std::file
     std::string error;
     if (!scene.Initialize(ctx,&error,1)) { std::fprintf(stderr,"Practice ID scene: %s\n",error.c_str()); return false; }
     std::ofstream manifest(dir/"manifest.csv");
-    manifest << "depth_m,side,frame,content_ns,silhouette_ns,head10_ns,center_ns,png\n";
+    manifest << "depth_m,side,frame,content_ns,body_silhouette_ns,silhouette_ns,head10_ns,center_ns,png\n";
     constexpr core::TimeNs dt = 4'166'667; // 240 content frames/s, not a display measurement
     for (const auto depth : core::kPracticeDepths) for (const int side : {-1,1}) {
-        const auto plan = core::BuildPractice({core::PathKind::CoverPeek,depth,side,false,false},6601);
-        const auto expected = (*plan.firstSilhouette+dt-1)/dt;
+        const auto plan = core::BuildPractice({core::PathKind::CoverPeek,depth,side,false,false,8,scene.GetAgentCoverClearances()},6601);
+        const auto expected = (*plan.firstBodySilhouette+dt-1)/dt;
         for (auto index = expected-2; index <= expected+3; ++index) {
             if (!window.ProcessMessages() || ctx.HasFailed()) return false;
             const auto time = index*dt;
@@ -1140,8 +1140,8 @@ bool CapturePracticeMasks(Dx12Context& ctx, Win32Window& window, const std::file
             if (FAILED(ctx.ExecutePresentTransaction(core::FrameKind::Readback,work).hr) || !saved) {
                 std::fprintf(stderr,"Practice ID readback: %s\n",error.c_str()); return false;
             }
-            manifest << depth << ',' << side << ',' << index << ',' << time << ',' << *plan.firstSilhouette << ','
-                << *plan.firstHead10 << ',' << *plan.firstCenter << ',' << name << '\n';
+            manifest << depth << ',' << side << ',' << index << ',' << time << ',' << *plan.firstBodySilhouette << ','
+                << *plan.firstSilhouette << ',' << *plan.firstHead10 << ',' << *plan.firstCenter << ',' << name << '\n';
         }
     }
     ctx.WaitForGpuIdle();

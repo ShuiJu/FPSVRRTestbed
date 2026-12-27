@@ -224,7 +224,7 @@ VRR_TEST(motion_experiment, target_lock_lifecycle) {
     VRR_CHECK(!experiment.IsFlickActive());
     experiment.Apply(state, {.stopFlick = true}, 1.16);
     VRR_CHECK(experiment.IsTargetLockActive() && state.targetLock.enabled);
-    VRR_CHECK(state.flick.status == "当前处于移动靶视角锁定，未重置视角。");
+    VRR_CHECK(state.flick.status == "当前处于移动靶锁定状态，保持当前视角。");
     const auto afterStop = experiment.Camera();
     VRR_CHECK_NEAR(afterStop.moveOffsetX, lockedCam.moveOffsetX, 1e-12);
     VRR_CHECK_NEAR(afterStop.moveOffsetZ, lockedCam.moveOffsetZ, 1e-12);
@@ -719,7 +719,7 @@ VRR_TEST(motion_experiment, blind_frame_rate_comparison_lifecycle) {
     const MotionActions start{.startBlind = true};
     experiment.Apply(state, start, 0.0);
     VRR_CHECK(!experiment.ActivePreset() && state.blind.phase == BlindPhase::Idle);
-    VRR_CHECK(state.blind.status == "测试帧率与对照帧率需不同，请调整后再开始。");
+    VRR_CHECK(state.blind.status == "请为测试组与对照组设置两个有差异的帧率。");
     state.blind.fpsTest = 1100.0;
     state.blind.fpsRef = 1001.0;
     experiment.Apply(state, start, 0.0);
@@ -1007,7 +1007,7 @@ VRR_TEST(motion_experiment, legacy_binding_rejects_invalid_input_without_replaci
         if (fault == 5) legacy.legacy.samples.back().timestampUs = 999;
         experiment.PreviewScore(state.score,std::move(legacy),0);
         experiment.Apply(state,{.bindLegacy = true},0);
-        VRR_CHECK(!state.score.bound && state.score.status.starts_with("配准失败"));
+        VRR_CHECK(!state.score.bound && state.score.status.starts_with("绑定失败"));
     }
 }
 
@@ -1070,7 +1070,7 @@ VRR_TEST(motion_experiment, legacy_fixture_never_starts_playback) {
     experiment.PreviewScore(state.score, std::move(legacy), 0);
     for (double now : {0., 1.1, 2.5}) {
         experiment.Advance(state, now);
-        VRR_CHECK(!experiment.IsScorePlaying() && state.score.status == "静态预览，未启动回放。");
+        VRR_CHECK(!experiment.IsScorePlaying() && state.score.status == "静态预览已就绪。");
     }
 }
 

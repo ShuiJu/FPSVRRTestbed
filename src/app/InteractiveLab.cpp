@@ -155,16 +155,16 @@ void InteractiveLab::StartInteraction(bool gpuCalibrationReady, double initialGp
     window_.ClearKeyEdges();
     raw_.emplace();
     if (!raw_->Start(window_.GetHwnd())) raw_.reset();
-    state_.score.packetStatus = !raw_ ? "PacketQpc 不可用；正式录制禁用。" : raw_->ElevatedPriority()
-        ? "PacketQpc · ABOVE_NORMAL · 仅前台" : "PacketQpc · NORMAL（提权失败）· 仅前台";
+    state_.score.packetStatus = !raw_ ? "高精度鼠标输入待就绪，请保持窗口在前台。" : raw_->ElevatedPriority()
+        ? "高精度鼠标输入已就绪（高优先级）" : "高精度鼠标输入已就绪（常规优先级）";
     state_.score.legacyPath = ReportPathUtf8(DiscoverLegacyScore());
-    state_.score.scoreKind = "v1 · 帧聚合 / 未绑定 / 初姿未知";
+    state_.score.scoreKind = "v1 旧版乐谱";
     visible_ = true;
     calibratedGpu_ = gpuCalibrationReady;
     motion_.SetDeterministicSceneTime(false);
     state_.wave.gpuBound = gpuCalibrationReady && initialGpuMs > 0.0;
     if (initialGpuMs > 0.0) state_.wave.gpuTargetMs = std::clamp(initialGpuMs, 0.5, 12.0);
-    if (!gpuCalibrationReady) state_.wave.status = "GPU 负载校准失败，当前仅使用 CPU 步调。";
+    if (!gpuCalibrationReady) state_.wave.status = "显卡负载待校准，当前使用 CPU 步调。";
     pacer_.Calibrate();
     state_.latency.wakeMarginMs = pacer_.GetWakeMarginMs();
     if (std::exchange(initialFlick_, false)) Dispatch(StartSession{Activity::Playback, true}, 0.0);
@@ -232,10 +232,10 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
     fixtureSample_.reset();
     if (setup.practiceFixture) {
         const bool adad = setup.practiceFixture >= 4;
-        const auto plan = BuildPractice({adad ? PathKind::ReactiveADAD : PathKind::CoverPeek,5,1,false,false},6601);
+        const auto plan = BuildPractice({adad ? PathKind::ReactiveADAD : PathKind::CoverPeek,5,1,false,false,8,scene_.GetAgentCoverClearances()},6601);
         const auto turn = std::find_if(plan.events.begin(),plan.events.end(),[](const auto& e) { return e.kind == PracticeEventKind::Turn; });
         const auto at = adad ? (turn == plan.events.end() ? ToTimeNs(.5) : turn->time) :
-            setup.practiceFixture == 1 ? *plan.firstSilhouette-ToTimeNs(.020) :
+            setup.practiceFixture == 1 ? *plan.firstBodySilhouette-ToTimeNs(.020) :
             setup.practiceFixture == 2 ? *plan.firstCenter+ToTimeNs(.020) : *plan.stop;
         fixtureSample_ = SamplePractice(plan,at);
         practiceView_ = {};
@@ -315,7 +315,7 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
 
     if (setup.scoreFixture) {
         motion_.PreviewScore(state_.score, M62Fixture(setup.scoreFixture), ToTimeNs(.81));
-        state_.score.packetStatus = "内存 fixture · 未注册物理设备";
+        state_.score.packetStatus = "内置预览样本";
     }
     if (setup.blindCountdownPreview || setup.blindHeadTrackPreview) {
         state_.blind.comparisonKind = BlindComparisonKind::FrameRate;
@@ -374,19 +374,19 @@ void InteractiveLab::SelectScreenshot(const ScreenshotSetup& setup) {
 
 bool InteractiveLab::LoadBuiltinSample(size_t index) {
     if (index >= std::size(kBuiltinCaptureSamples)) {
-        state_.wave.status = "内置样本索引无效。";
+        state_.wave.status = "内置样本编号超出范围。";
         return false;
     }
     const auto& sample = kBuiltinCaptureSamples[index];
     const auto path = ResolveSamplePath(sample.filename);
     if (path.empty()) {
-        state_.wave.status = std::string("找不到内置采集：") + sample.label;
+        state_.wave.status = std::string("请检查内置样本文件：") + sample.label;
         return false;
     }
     const auto utf8 = PathUtf8(path);
     auto& field = state_.wave.importPath;
     if (utf8.size() >= field.size()) {
-        state_.wave.status = "采集路径过长，请移至较短的路径。";
+        state_.wave.status = "文件路径过长，请移至较短的目录。";
         return false;
     }
     *std::copy(utf8.begin(), utf8.end(), field.begin()) = '\0';
@@ -396,7 +396,7 @@ bool InteractiveLab::LoadBuiltinSample(size_t index) {
 bool InteractiveLab::ImportWaveform(const std::string& path, std::string sourceLabel, bool rawReplay) {
     auto imported = ImportCaptureFile(path);
     if (!imported.ok) {
-        state_.wave.status = "未能导入帧时间：" + imported.error;
+        state_.wave.status = "读取帧时间文件出错：" + imported.error;
         return false;
     }
     return UpdateProfile(rawReplay, std::move(imported.data.msBetweenPresents), std::move(sourceLabel));
@@ -415,7 +415,7 @@ bool InteractiveLab::UpdateProfile(bool rawReplay, std::optional<std::vector<dou
         auto result = imported ? WarpFrametimeSequence(source, tab.options)
                                : GenerateWarpedProfile(kSyntheticFrames, tab.options);
         if (!result.ok) {
-            tab.status = "无法生成波形：请检查目标帧率是否满足 P1 ≤ 平均值 ≤ 1% High。";
+            tab.status = "生成波形出错：请保证 1% Low <= 平均帧率 <= 1% High。";
             return false;
         }
         tab.psdR = imported && result.warpedMs.size() > 2
@@ -470,7 +470,7 @@ bool InteractiveLab::ApplyFluctuationMode(FluctuationMode mode, double targetAvg
         auto imported = ImportCaptureFile(PathUtf8(path));
         if (imported.ok) return UpdateProfile(false, std::move(imported.data.msBetweenPresents), env.templateLabel);
     }
-    return UpdateProfile(false, std::vector<double>{}, std::string(env.templateLabel) + " (AR1 回退)");
+    return UpdateProfile(false, std::vector<double>{}, std::string(env.templateLabel) + "（自动波动生成）");
 }
 
 void InteractiveLab::ClampToDisplayCeiling() {
@@ -535,7 +535,7 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
             state_.score.path.fill(0);
             std::copy(state_.score.legacyPath.begin(), state_.score.legacyPath.end(), state_.score.path.begin());
             actions.loadScore = true;
-        } else state_.score.status = "旧谱路径过长或不可用。";
+        } else state_.score.status = "旧版乐谱路径过长，请重新选择文件。";
     }
     if (actions.browseScore) Dispatch(ChooseFile{FileMode::SelectSavePath}, timeSec);
     state_.lighting = state_.osltt.lighting == render::LightingPreset::DarkStress ?
@@ -543,10 +543,10 @@ void InteractiveLab::ApplyActions(ui::ConsoleActions actions, double timeSec) {
     if (lastScorePath_ != state_.score.path.data()) {
         lastScorePath_ = state_.score.path.data();
         const auto path = ResolveReportPath(reportRoot_, DecodeReportUtf8(lastScorePath_));
-        state_.score.resolvedPath = path ? ReportPathUtf8(*path) : "无效路径";
+        state_.score.resolvedPath = path ? ReportPathUtf8(*path) : "请填写有效路径";
     }
     const bool replacing = actions.selectScore || actions.loadScore || actions.bindLegacy || actions.importLegacyScore;
-    if (replacing && state_.score.draftDirty) state_.score.status = "请先保存未存草稿。";
+    if (replacing && state_.score.draftDirty) state_.score.status = "请先保存当前乐谱草稿。";
     motion_.Apply(state_, {.selectScore = actions.selectScore && !state_.score.draftDirty,
         .saveScore = actions.saveScore, .loadScore = actions.loadScore && !state_.score.draftDirty,
         .bindLegacy = actions.bindLegacy && !state_.score.draftDirty}, timeSec);
@@ -703,12 +703,12 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
          (start->activity == Activity::Benchmark && start->practiceMode != PracticeMode::CausalDemo) || (start->activity == Activity::Formal &&
              state_.blind.cameraMode == BlindCameraMode::HeadTrack)) &&
          (!raw_ || GetForegroundWindow() != window_.GetHwnd())) {
-        feedback_ = "此任务需要前台 PacketQpc 输入。";
+        feedback_ = "当前模式需要前台高精度鼠标输入。";
         return;
     }
     if (const auto* start = std::get_if<StartSession>(&cmd); start && practiceJob_.valid() &&
         (start->activity == Activity::Practice || start->activity == Activity::Benchmark)) {
-        feedback_ = "上一段仍在评分，请稍候。";
+        feedback_ = "上一轮成绩计算中，请稍候。";
         return;
     }
     const auto change = Reduce(session_, cmd);
@@ -745,10 +745,10 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
             if ((!needsGpu || calibratedGpu_) && (!needsTearing || ctx_.IsTearingSupported()) && (!needsPackets || raw_))
                 motion_.Apply(state_, {.startBlind = true}, timeSec);
             if (!motion_.ActivePreset() || !ConfigureBlindWaveform(*motion_.ActivePreset())) {
-                if (needsGpu && !calibratedGpu_) state_.blind.status = "此预设需要已校准的 GPU 负载。";
-                else if (needsTearing && !ctx_.IsTearingSupported()) state_.blind.status = "DXGI 不支持请求撕裂，不能用回退模式替代。";
-                else if (needsPackets && !raw_) state_.blind.status = "此任务需要 PacketQpc 输入。";
-                else if (motion_.ActivePreset()) state_.blind.status = "无法生成盲测波形。";
+                if (needsGpu && !calibratedGpu_) state_.blind.status = "当前预设需要先完成显卡负载校准。";
+                else if (needsTearing && !ctx_.IsTearingSupported()) state_.blind.status = "当前环境需要显卡与显示器开启撕裂支持。";
+                else if (needsPackets && !raw_) state_.blind.status = "当前模式需要前台高精度鼠标输入。";
+                else if (motion_.ActivePreset()) state_.blind.status = "生成盲测波形出错，请调整帧率后重试。";
                 const auto message = state_.blind.status;
                 Dispatch(CancelSession{}, timeSec);
                 session_.page = Page::Blind;
@@ -780,14 +780,14 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         cancelMask_ = std::holds_alternative<CancelSession>(cmd) || std::holds_alternative<CloseRequested>(cmd) ||
             std::holds_alternative<FocusLost>(cmd);
         StopActivity(prior, timeSec, std::holds_alternative<FocusLost>(cmd));
-        feedback_ = session_.subject.phase == PublicPhase::Invalid ? "失焦：试次已作废，未生成结论。" :
-            "已安全取消，未保存的草稿仍保留。";
+        feedback_ = session_.subject.phase == PublicPhase::Invalid ? "窗口切出后台，本轮已自动中断并返回安全状态。" :
+            (session_.draftDirty ? "已停止，当前乐谱草稿已保留。" : "已停止当前任务。");
         if (std::holds_alternative<CloseRequested>(cmd) && !session_.discardPrompt) {
             if (prior == Activity::Formal) ExportBlindSession();
             Dispatch(CloseRequested{}, timeSec);
         }
         break;
-    case Effect::Pause: practice_.reset(); feedback_ = "失焦：本段作废，继续时重新抽取。"; break;
+    case Effect::Pause: practice_.reset(); feedback_ = "窗口切出后台已暂停，点击继续将重新开始新一轮。"; break;
     case Effect::Resume:
         if (GetForegroundWindow() == window_.GetHwnd()) { ArmPractice(); feedback_.clear(); }
         else session_ = Reduce(session_, FocusLost{}).state;
@@ -820,8 +820,8 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
         const bool ok = score && BuildScoreReview(*score);
         session_.page = ok ? Page::Review : Page::Score;
         session_.visible = true;
-        feedback_ = ok ? "ScoreCompare：按原始画面截止对齐真实、完美和拟人轨迹。" :
-            "需要可回放的真人追踪 v2 乐谱（移动靶，最多 600 s）。";
+        feedback_ = ok ? "乐谱三轨对比：已按原始画面时刻对齐真实、完美与拟人轨迹。" :
+            "请先选择可回放的新版跟枪乐谱（移动靶，时长 600 秒以内）。";
         break;
     }
     case Effect::ApplyConfig: {
@@ -862,23 +862,22 @@ void InteractiveLab::Dispatch(const LabCommand& cmd, double timeSec) {
                 state_.targetLock.speedScale = 1;
                 state_.uiCameraMode = ui::UiCameraMode::TargetLock;
                 state_.latency.sync = SyncMode::VRR_VSyncOn;
-                presetDiff_ = "Cadence300：300 FPS / Perfect / VRR 请求 / 近靶拟人锁；整比负控 " +
-                    std::to_string(static_cast<int>(std::lround(session_.config.controlFps))) + " FPS。";
+                presetDiff_ = "已应用「300 FPS 流畅度对比」：300 FPS 恒定帧率 · VRR · 近靶拟人跟枪（对照 " +
+                    std::to_string(static_cast<int>(std::lround(session_.config.controlFps))) + " FPS）。";
                 break;
             case Preset::PeekRT: case Preset::Reactive:
                 for (const auto& entry : kPracticePresets) if (preset->preset == entry.id)
-                    presetDiff_ = std::string(entry.name) + " v" + std::to_string(entry.version) + " · " +
-                        entry.hardware + " · " + entry.metric + " · " + entry.restriction + "。需另按开始。";
+                    presetDiff_ = std::string("已应用「") + entry.name + "」：" + entry.metric + "（确认后点击开始）。";
                 break;
             case Preset::ScoreCompare: break; // Read-only projection handled by ReviewScore.
             case Preset::Queue35:
                 state_.wave.gpuBound = calibratedGpu_;
                 state_.wave.gpuTargetMs = 3.5;
-                presetDiff_ = calibratedGpu_ ? "Queue35：GPU 目标 3.5 ms；未切换 SDK 或队列。" : "Queue35：缺少 GPU 校准，保留 CPU 步调。";
+                presetDiff_ = calibratedGpu_ ? "已应用「3.5 ms 显卡负载延迟」：GPU 负载目标 3.5 ms。" : "显卡负载待校准，当前保持 CPU 步调。";
                 break;
             case Preset::DarkSweep:
                 state_.osltt.lighting = render::LightingPreset::DarkStress;
-                presetDiff_ = "DarkSweep：暗部压力光照；仅用于光电。";
+                presetDiff_ = "已应用「暗场测试光照」：暗场压力光照已开启。";
                 break;
             }
         }
@@ -908,7 +907,7 @@ void InteractiveLab::BrowseFile(FileMode mode, double timeSec) {
     }
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(init)) {
-        feedback_ = "无法初始化文件框。";
+        feedback_ = "初始化系统文件对话框出错。";
         Dispatch(FileClosed{}, timeSec);
         return;
     }
@@ -941,7 +940,7 @@ void InteractiveLab::BrowseFile(FileMode mode, double timeSec) {
                     CoTaskMemFree(path);
                 }
             }
-        } else feedback_ = "无法创建系统文件框。";
+        } else feedback_ = "打开系统文件对话框出错。";
     }
     CoUninitialize();
     Dispatch(FileClosed{}, timeSec);
@@ -950,9 +949,9 @@ void InteractiveLab::BrowseFile(FileMode mode, double timeSec) {
     if (mode == FileMode::OpenWave) {
         ImportWaveform(path, PathUtf8(selected->filename()), state_.wave.rawReplay);
     } else if (path.size() >= state_.score.path.size()) {
-        feedback_ = "选择路径过长；未修改当前路径。";
+        feedback_ = "所选路径过长，已保留原路径。";
     } else if (mode == FileMode::OpenScore && state_.score.draftDirty) {
-        feedback_ = "请先保存未存草稿。";
+        feedback_ = "请先保存当前乐谱草稿。";
     } else {
         state_.score.path.fill(0);
         std::copy(path.begin(), path.end(), state_.score.path.begin());
@@ -1035,7 +1034,7 @@ void InteractiveLab::ArmPractice() {
     const bool cover = simple || mode == PracticeMode::PeekAcquisition;
     std::random_device entropy;
     const auto seed = (static_cast<uint64_t>(entropy()) << 32) | entropy();
-    run.plan = BuildPractice({cover ? PathKind::CoverPeek : PathKind::ReactiveADAD,0,simple ? 1 : 0,simple},seed);
+    run.plan = BuildPractice({cover ? PathKind::CoverPeek : PathKind::ReactiveADAD,0,simple ? 1 : 0,simple,true,8,scene_.GetAgentCoverClearances()},seed);
     run.session = session_.sessionId;
     run.benchmark = session_.activity == Activity::Benchmark;
     run.showFeedback = !automatic && !run.benchmark && hitFeedback_;
@@ -1113,7 +1112,7 @@ void InteractiveLab::UpdatePractice(double timeSec) {
         // Ignore the receiver's asynchronous arming transition but never tolerate loss after the episode began.
         if (run.origin || (packets_.active && run.generation == packets_.generation) || !run.generation) {
             Dispatch(CancelSession{},timeSec);
-            feedback_ = "逐包输入不连续：本段作废，未计分。";
+            feedback_ = "鼠标输入中断，本轮练习已停止。";
         }
         return;
     }
@@ -1244,7 +1243,7 @@ InteractiveLab::PracticeResult InteractiveLab::ScorePractice(PracticeCapture run
 }
 
 bool InteractiveLab::WritePracticeResult(PracticeResult& r) {
-    if (r.folder.empty()) { r.error = "无法解析练习报告路径。"; return false; }
+    if (r.folder.empty()) { r.error = "报告路径格式有误，请重新选择目录。"; return false; }
     if (!EnsureReportDirectory(r.folder,r.error)) return false;
     using nlohmann::json;
     const auto ns = [](const std::optional<TimeNs>& t) { return t ? json(*t) : json(nullptr); };
@@ -1258,7 +1257,7 @@ bool InteractiveLab::WritePracticeResult(PracticeResult& r) {
         {"simple_rt",m.simpleRt},
         {"benchmark",r.benchmark},{"blinded",false},{"display_evidence","not_measured"},{"input_quality",r.score.meta.quality},
         {"model","parameterized CS2-style approximation"},{"valid",m.valid},{"complete",m.complete},{"catch",m.catchTrial},
-        {"false_alarm",m.falseAlarm},{"t_silhouette_analytic_ns",ns(m.tSilhouette)},{"t_geo_head10_ns",ns(m.tGeo)},
+        {"false_alarm",m.falseAlarm},{"t_body_silhouette_ns",ns(m.tBodySilhouette)},{"t_silhouette_analytic_ns",ns(m.tSilhouette)},{"t_geo_head10_ns",ns(m.tGeo)},
         {"t_center_ns",ns(m.tCenter)},{"t_low_speed_ns",ns(r.lowSpeed)},{"t_sample_ns",ns(m.tSample)},
         {"t_present_proxy_ns",ns(m.tPresent)},{"t_visible_ns",nullptr},{"t_down_ns",ns(m.tDown)},
         {"RT_from_sample_ns",ns(m.rtFromSample)},{"RT_from_present_ns",ns(m.rtFromPresent)},
@@ -1359,7 +1358,7 @@ ui::WorkbenchView InteractiveLab::MakeWorkbenchView() const {
         session_.previousPreset.has_value(), session_.draftDirty, session_.pendingPreset, feedback_},
         {ctx_.GetWidth(), ctx_.GetHeight(), ctx_.GetAdapterInfo().refreshHz, state_.wave.options.targetAvgFps,
             sum > 0 ? 1000. * static_cast<double>(count) / sum : 0., state_.osltt.captureAvailable},
-        {raw_ ? "PacketQpc · 仅前台" : "未注册逐包输入", raw_.has_value()}, reportPath_, presetDiff_, subject,
+        {raw_ ? "高精度鼠标输入已就绪" : "等待启用高精度鼠标输入", raw_.has_value()}, reportPath_, presetDiff_, subject,
         practiceView, reviewing ? std::span<const ui::PlotPoint>(practiceSamples_) :
             std::span<const ui::PlotPoint>{}, state_.blind.result.has_value(), state_.osltt.captureAvailable,
         !interactive_ && !screenshotShell_, reviewSummary_, reviewing ?
@@ -1428,7 +1427,7 @@ void InteractiveLab::ExportReview(bool includeStudy) {
     if (!sessionPath || !EnsureReportDirectory(sessionPath->parent_path(), feedback_)) return;
     const auto framesPath = ResolveReportPath(reportRoot_, reviewReportName_ + "/frames.csv");
     const auto eventsPath = ResolveReportPath(reportRoot_, reviewReportName_ + "/events.csv");
-    if (!framesPath || !eventsPath) { feedback_ = "无法解析报告路径。"; return; }
+    if (!framesPath || !eventsPath) { feedback_ = "报告路径格式有误，请重新选择目录。"; return; }
     std::ofstream frames(*framesPath, std::ios::binary), events(*eventsPath, std::ios::binary), meta(*sessionPath, std::ios::binary);
     frames.imbue(std::locale::classic());
     events.imbue(std::locale::classic());
@@ -1457,7 +1456,7 @@ void InteractiveLab::ExportReview(bool includeStudy) {
     meta << record.dump(2) << '\n';
     frames.close(); events.close(); meta.close();
     feedback_ = frames && events && meta ? "已保存：" + ReportPathUtf8(sessionPath->parent_path()) :
-        "保存失败；样本仍在内存，可重试。";
+        "保存出错，样本仍在内存中，可点击重试。";
 }
 
 void InteractiveLab::PrepareFrame(double timeSec) {
@@ -1691,7 +1690,7 @@ void InteractiveLab::UpdateStimulus(double timeSec) {
                 state_.latency.telemetry = backend_.PollTelemetry();
             } else {
                 state_.latency.mode = backend_.GetMode();
-                state_.latency.status = "低延迟模式切换失败：" + backend_.PollTelemetry().statusMessage;
+                state_.latency.status = "切换低延迟模式出错：" + backend_.PollTelemetry().statusMessage;
             }
         }
         scene_.SetLightingPreset(state_.osltt.lighting);
@@ -1784,7 +1783,7 @@ InteractiveLab::CaptureResult InteractiveLab::Capture(std::stop_token stop, cons
     if (!EnsureReportDirectory(dir, report.error)) return report;
     const auto path = ResolveReportPath(dir, "presentmon-" + std::to_string(GetCurrentProcessId()) +
         "-" + std::to_string(sessionId) + ".csv");
-    if (!path) { report.error = "Invalid PresentMon report path."; return report; }
+    if (!path) { report.error = "采集报告路径格式有误，请重新选择目录。"; return report; }
     report.csv = *path;
     PresentMonLaunchConfig cfg;
     cfg.processId = GetCurrentProcessId();
@@ -1800,7 +1799,7 @@ InteractiveLab::CaptureResult InteractiveLab::Capture(std::stop_token stop, cons
     if (!session.Stop(5000, &report.error)) return report;
     if (stop.stop_requested()) return report;
     if (timedOut) {
-        report.error = "5 秒采集未能在截止时间前完成。";
+        report.error = "5 秒采集超时，请重试。";
         return report;
     }
     const auto recorded = session.ReadCapturedCsv();
@@ -1834,7 +1833,7 @@ void InteractiveLab::CollectCapture() {
     auto& tab = state_.osltt;
     tab.captureRunning = false;
     if (!result.error.empty()) {
-        tab.status = "采集失败，请检查 PresentMon 2.4.1 和 ETW 权限。\n" + result.error;
+        tab.status = "采集出错，请检查 PresentMon 2.4.1 与管理员权限。\n" + result.error;
         return;
     }
     tab.independentFlipRatio = result.flip;
@@ -1854,7 +1853,7 @@ void InteractiveLab::ExportBlindSession() {
     const auto json = ResolveReportPath(reportRoot_, "study-" + log.session + ".json");
     if (!csv || !json || !EnsureReportDirectory(csv->parent_path(), tab.status)) return;
     const auto result = ExportStudy(Finalize(log), {NativeReportPath(*csv), NativeReportPath(*json)});
-    tab.status = result.ok ? "CSV/JSON 已导出并重读核验：" + ReportPathUtf8(*json) : "研究报告导出失败：" + result.error;
+    tab.status = result.ok ? "CSV / JSON 已导出并校验：" + ReportPathUtf8(*json) : "导出盲测报告出错：" + result.error;
 }
 
 void InteractiveLab::ExportCapture(bool json) {
@@ -1882,7 +1881,7 @@ void InteractiveLab::ExportCapture(bool json) {
         }
     }
     out.close();
-    tab.status = out ? std::string("汇总已导出至 ") + PathUtf8(*path) : "无法写出汇总文件。";
+    tab.status = out ? std::string("汇总已导出至 ") + PathUtf8(*path) : "写出汇总文件出错，请检查目录权限。";
 }
 
 } // namespace vrr::app

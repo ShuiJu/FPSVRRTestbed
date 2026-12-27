@@ -28,7 +28,7 @@ void BlindHudOverlay(const app::SubjectView& s, ImVec2 display, float scale) {
         } else if (countdown) {
             char round[96];
             std::snprintf(round, sizeof(round), "题目 %d · 准备片段 %s", s.ordinal, segment);
-            constexpr const char* tip = "准备就绪后开始";
+            constexpr const char* tip = "即将开始，请注视画面";
             const float width = std::min(maxTextWidth, std::max(ImGui::CalcTextSize(round).x, ImGui::CalcTextSize(tip).x));
             const auto centered = [&](const char* text, const ImVec4& color) {
                 ImGui::SetCursorPosX(left + std::max(0.0f, (width - ImGui::CalcTextSize(text).x) * 0.5f));
@@ -58,22 +58,22 @@ void PracticeHud(const WorkbenchView& view, ImVec2 display) {
     if (ImGui::Begin("##practiceHud",nullptr,ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration |
         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing)) {
         const bool cover = p.mode == app::PracticeMode::PeekAcquisition || p.mode == app::PracticeMode::PeekSimple;
-        if (p.warmup) ImGui::Text("熟悉 · %.1f s",p.remaining);
+        if (p.warmup) ImGui::Text("热身 · %.1f s",p.remaining);
         else if (benchmark) {
             // A CoverPeek countdown would reveal the random onset or the catch interval.
             if (cover) ImGui::TextUnformatted("基准进行中");
             else ImGui::Text("剩余 %.1f s",p.remaining);
         } else {
-            if (cover) ImGui::Text("CoverPeek · %.0f m",p.depth);
-            else ImGui::Text("ADAD · %.0f m · %.1f s",p.depth,p.remaining);
+            if (cover) ImGui::Text("掩体拉枪 · %.0f m",p.depth);
+            else ImGui::Text("急停追头 · %.0f m · %.1f s",p.depth,p.remaining);
             Notice(p.hitFeedback ? "命中反馈开启 · Esc 结束" : "命中反馈关闭 · Esc 结束");
             if (p.sampled) {
-                ImGui::Text("%s %.1f deg · 峰值 %.1f deg",p.signedYawError < 0 ? "向左" : "向右",p.error,p.peakError);
+                ImGui::Text("%s %.1f° · 峰值 %.1f°",p.signedYawError < 0 ? "向左" : "向右",p.error,p.peakError);
                 ImGui::ProgressBar(static_cast<float>(std::clamp(.5 + p.signedYawError/60,0.,1.)),{170,0},"");
-            } else Notice("角误差：—");
-            if (p.lastOnHeadPct) ImGui::Text("上次 On-Head %.1f%%",*p.lastOnHeadPct); else Notice("上次 On-Head：—");
-            if (p.lastRtMs) ImGui::Text("上次 RT (sample) %.1f ms",*p.lastRtMs); else Notice("上次 RT (sample)：—");
-            if (p.lastRecoveryMs) ImGui::Text("上次恢复 %.1f ms",*p.lastRecoveryMs); else Notice("上次恢复：—");
+            } else Notice("瞄准偏差：-");
+            if (p.lastOnHeadPct) ImGui::Text("上次锁头率 %.1f%%",*p.lastOnHeadPct); else Notice("上次锁头率：-");
+            if (p.lastRtMs) ImGui::Text("上次反应时间 %.1f ms",*p.lastRtMs); else Notice("上次反应时间：-");
+            if (p.lastRecoveryMs) ImGui::Text("上次恢复 %.1f ms",*p.lastRecoveryMs); else Notice("上次恢复：-");
         }
     }
     ImGui::End();

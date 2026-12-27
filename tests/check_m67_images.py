@@ -7,18 +7,18 @@ from PIL import Image
 
 
 def verify_review_label(image):
-    # The 1920x1080 fixture's fixed ECDF heading uses the bundled Chinese UI
-    # font. The ASCII hyphen is a short horizontal stroke; the old missing
-    # glyph rendered as a taller question mark with a detached dot.
+    # The 1920x1080 fixture's fixed heading "测试 - 对照 差值分布" uses the bundled
+    # Chinese UI font. The ASCII hyphen is a short horizontal stroke; the old
+    # missing glyph rendered as a taller question mark with a detached dot.
     if image.size != (1920, 1080):
         return
-    glyph = image.convert('RGB').crop((169, 206, 179, 223))
+    glyph = image.convert('RGB').crop((51, 206, 61, 223))
     ink = {(x, y) for y in range(glyph.height) for x in range(glyph.width)
            if min(glyph.getpixel((x, y))) > 100}
     xs, ys = {x for x, _ in ink}, {y for _, y in ink}
     assert 3 <= len(xs) <= 6 and 1 <= len(ys) <= 2 and max(xs) - min(xs) + 1 == len(xs), (
-        'm67_review.png: expected ASCII hyphen in 测试 - 对照, not a fallback glyph', sorted(ink))
-    print('m67_review.png: 测试 - 对照; hyphen ROI contains a horizontal stroke, no fallback dot')
+        'm67_review.png: expected ASCII hyphen in 测试 - 对照 差值分布, not a fallback glyph', sorted(ink))
+    print('m67_review.png: 测试 - 对照 差值分布; hyphen ROI contains a horizontal stroke, no fallback dot')
 
 
 def verify(directory):

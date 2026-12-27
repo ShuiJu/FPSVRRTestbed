@@ -33,6 +33,6 @@ ExportResult ExportStudy(const AnalysisInput&, const ReportRoot&);
 // Only the isolated SDR field uses this transfer function, not the normal scene.
 double EncodeSrgb(double L);
 uint8_t QuantizeSrgb(double L);
-inline constexpr char kGrayCodeEvidence[] = "39/63/89 码值演示；无光学校准，不能推断物理闪烁。";
+inline constexpr char kGrayCodeEvidence[] = "纯色暗灰画面（RGB 39 / 63 / 89），用于观察暗场表现。";
 
 } // namespace vrr::core

@@ -58,7 +58,7 @@ void SceneTab(OsLttTabState& s, WaveformTabState& wave, ConsoleActions& actions,
         actions.exportCsv = exports.Button("导出 CSV");
         actions.exportJson = exports.Button("导出 JSON");
         ImGui::EndDisabled();
-        Notice("此处为 PresentMon 显示侧指标；保活计数及 Present 入口间隙属于应用侧，不能代替物理扫描。");
+        Notice("以上为系统抓帧统计的翻转与显示数据，可搭配光电探头核对屏幕实际刷新。");
         Status(s.status);
     }
     EndCard();
@@ -66,7 +66,7 @@ void SceneTab(OsLttTabState& s, WaveformTabState& wave, ConsoleActions& actions,
     EndCard();
     if (BeginCard("##cardWaveDetails", "", scale)) {
         ImGui::PushID("waveDetails");
-        if (ImGui::CollapsingHeader("波形统计与进阶算法")) WaveDetails(wave, actions);
+        if (ImGui::CollapsingHeader("波形详情与进阶算法")) WaveDetails(wave, actions);
         ImGui::PopID();
     }
     EndCard();

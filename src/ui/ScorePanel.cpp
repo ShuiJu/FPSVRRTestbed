@@ -54,30 +54,30 @@ void MouseSensitivityControls(ScoreTabState& s) {
 
 void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
     const bool diagnostic = !s.packetStatus.empty();
-    if (diagnostic && BeginCard("##cardPacketQpc", "逐包 QPC / 乐谱证据", scale)) {
+    if (diagnostic && BeginCard("##cardPacketQpc", "高精度鼠标输入与乐谱信息", scale)) {
         Status(s.scoreKind);
         Notice(s.packetStatus.c_str());
         const auto& r = s.rate;
         if (ImGui::BeginTable("##packetRates", 4, ImGuiTableFlags_SizingStretchSame)) {
-            const char* labels[] = {"配置 Hz", "观测包 Hz", "活动报告 Hz", "物理 USB Hz"};
+            const char* labels[] = {"填写回报率", "平均回报率", "移动时回报率", "硬件回报率"};
             const double values[] = {r.configuredHz, r.observedPacketHz, r.activeReportHz, r.hardwarePollHz};
             for (int i = 0; i < 4; ++i) {
                 ImGui::TableNextColumn(); ImGui::TextWrapped("%s", labels[i]);
-                if (values[i] > 0) ImGui::Text("%.2f", values[i]); else ImGui::TextUnformatted("未知");
+                if (values[i] > 0) ImGui::Text("%.2f", values[i]); else ImGui::TextUnformatted("待采集");
             }
             ImGui::EndTable();
         }
-        ImGui::TextWrapped("包 %llu / 移动 %llu | 重复 tick %llu | 突发 %llu | 长间隔 %llu | 丢失 %llu",
+        ImGui::TextWrapped("总事件 %llu · 移动 %llu · 同刻 %llu · 扎堆 %llu · 长间隔 %llu · 丢包 %llu",
             static_cast<unsigned long long>(r.packetCount), static_cast<unsigned long long>(r.movingCount),
             static_cast<unsigned long long>(r.duplicateTicks), static_cast<unsigned long long>(r.bursts),
             static_cast<unsigned long long>(r.longGaps), static_cast<unsigned long long>(r.dropped));
         if (r.movingSpanHz > 0) {
-            ImGui::TextWrapped("250 ms 中位 %.1f Hz；IQR %.1f–%.1f Hz；活动全段 %.1f Hz",
+            ImGui::TextWrapped("250 ms 窗口中位 %.1f Hz · 常见 %.1f-%.1f Hz · 全程 %.1f Hz",
                 r.windowMedian, r.windowQ1, r.windowQ3, r.movingSpanHz);
-        } else ImGui::TextUnformatted("250 ms 统计：未知");
+        } else ImGui::TextUnformatted("250 ms 区间：待采集");
         if (r.histogramMaxUs > 0) {
             ImGui::TextWrapped("P50 / P95 (us): %.1f / %.1f", r.intervalP50Us, r.intervalP95Us);
-            ImGui::TextWrapped("众峰 (us): %.1f / %.1f / %.1f", r.intervalModesUs[0], r.intervalModesUs[1], r.intervalModesUs[2]);
+            ImGui::TextWrapped("常见间隔 (us): %.1f / %.1f / %.1f", r.intervalModesUs[0], r.intervalModesUs[1], r.intervalModesUs[2]);
             ImGui::PlotHistogram("##packetIntervals",r.intervalHistogram.data(),
                 static_cast<int>(r.intervalHistogram.size()),0,nullptr,0,FLT_MAX,{-FLT_MIN,50 * scale});
             ImGui::Text("%.1f us",r.histogramMinUs);
@@ -86,7 +86,7 @@ void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
             const auto right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
             ImGui::SameLine(std::max(ImGui::GetCursorPosX(),right - ImGui::CalcTextSize(end).x));
             ImGui::TextUnformatted(end);
-        } else ImGui::TextUnformatted("输入间隔：未知");
+        } else ImGui::TextUnformatted("输入间隔：待采集");
     }
     if (diagnostic) EndCard();
     if (BeginCard("##cardScorePlay", "内建乐谱与回放", scale)) {
@@ -97,12 +97,12 @@ void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
         };
         Notice(descriptions[s.builtin]);
         if (s.bound) {
-            ImGui::Checkbox("原始帧前缀（否则按事件时刻）", &s.originalCuts);
+            ImGui::Checkbox("按录制原始帧对齐回放", &s.originalCuts);
         } else {
-            constexpr const char* modes[] = {"平滑样条", "原始离散计数"};
-            EnumCombo("##playMode", "回放采样方式", s.mode, modes);
-            Field("虚拟采样率");
-            constexpr const char* rates[] = {"原始采样（关闭）", "125 Hz", "250 Hz", "500 Hz", "1000 Hz"};
+            constexpr const char* modes[] = {"平滑曲线", "逐包原始输入"};
+            EnumCombo("##playMode", "回放插值方式", s.mode, modes);
+            Field("模拟鼠标回报率");
+            constexpr const char* rates[] = {"按原始回报率", "125 Hz", "250 Hz", "500 Hz", "1000 Hz"};
             constexpr int hz[] = {0, 125, 250, 500, 1000};
             int index = 0;
             for (int i = 1; i < IM_ARRAYSIZE(hz); ++i) if (s.downsampleHz == hz[i]) index = i;
@@ -133,16 +133,16 @@ void ScoreTab(ScoreTabState& s, ConsoleActions& actions, float scale) {
             actions.browseScore = ImGui::Button("选择路径…");
             if (actions.browseScore) s.overwrite = false;
             ImGui::SameLine();
-            ImGui::Checkbox("确认覆盖目标文件（不能覆盖导入源）", &s.overwrite);
+            ImGui::Checkbox("允许覆盖同名输出文件", &s.overwrite);
             CommitNumberInline("##configuredReportHz", s.configuredHz, 0.0, 100000.0, "%.0f Hz");
-            ImGui::SameLine(); ImGui::TextUnformatted("设备配置率（0 = 未知）");
+            ImGui::SameLine(); ImGui::TextUnformatted("鼠标回报率 Hz（填 0 跳过）");
             if (!s.legacyPath.empty()) Notice(s.legacyPath.c_str());
             ImGui::BeginDisabled(s.legacyPath.empty());
-            actions.importLegacyScore = ImGui::Button("只读导入旧位置");
+            actions.importLegacyScore = ImGui::Button("导入旧版轨迹");
             ImGui::EndDisabled();
             ImGui::SameLine();
             ImGui::BeginDisabled(s.bound);
-            actions.bindLegacy = ImGui::Button("按当前镜头/靶手动配准为新副本");
+            actions.bindLegacy = ImGui::Button("绑定当前视角升级乐谱");
             ImGui::EndDisabled();
             ImGui::EndDisabled();
         }

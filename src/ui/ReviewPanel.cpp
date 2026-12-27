@@ -15,11 +15,11 @@ bool Turns(std::span<const PlotPoint> points, size_t i) {
 void PracticeReview(const WorkbenchView& view) {
     using namespace core;
     if (view.practiceResults.empty()) return;
-    Section(view.practiceReportMode == 2 ? "ADAD 自动被动对照" : view.practiceReportMode == 1 ? "无反馈基准" : "独立练习结果");
-    Notice("未测光：t_visible = NA。RT 是采样/提交代理，几何计分单独计算。深度、固定侧与随机侧不合并。");
+    Section(view.practiceReportMode == 2 ? "急停追头自动演示" : view.practiceReportMode == 1 ? "纯净基准结果" : "瞄准练习结果");
+    Notice("按距离和出靶方式分组统计反应时间与锁头表现。");
     auto& store = *ImGui::GetStateStorage();
     const auto key = ImGui::GetID("##result_task");
-    const char* labels[] = {"Reactive ADAD","PeekRT 随机侧","PeekRT 固定侧"};
+    const char* labels[] = {"急停变向追头","掩体拉枪（随机侧）","掩体拉枪（固定侧）"};
     SyncSelection(key,view.latestPracticeSession,static_cast<int>(view.latestPracticeMode));
     auto task = std::clamp(store.GetInt(key),0,2);
     if (view.practiceReportMode == 2) task = 0;
@@ -27,7 +27,7 @@ void PracticeReview(const WorkbenchView& view) {
     const auto path = task == 0 ? PathKind::ReactiveADAD : PathKind::CoverPeek;
     const auto fmt = [](std::optional<double> x, double scale = 1.) {
         char value[32];
-        if (!x) return std::string("NA");
+        if (!x) return std::string("-");
         std::snprintf(value,sizeof(value),"%.1f",*x*scale);
         return std::string(value);
     };
@@ -35,28 +35,28 @@ void PracticeReview(const WorkbenchView& view) {
     const auto qs = [&](const auto& q) { return ms(q[0])+" / "+ms(q[1])+" / "+ms(q[2]); };
     for (const auto& r : SummarizePractice(view.practiceResults,path,task == 2)) {
         ImGui::PushID(static_cast<int>(r.depth));
-        ImGui::Text("%.0f m · 有效有靶 %zu / %zu",r.depth,r.valid,r.total);
+        ImGui::Text("%.0f 米 · 有效出靶 %zu / %zu 轮",r.depth,r.valid,r.total);
         if (path == PathKind::CoverPeek) {
-            ImGui::Text("首发 %% %s · 截尾 %zu · 空靶误报 %zu / %zu",fmt(r.firstHitRate,100).c_str(),r.censored,r.falseAlarms,r.catches);
-            ImGui::Text("预按：采样 %zu / 提交 %zu / 几何 %zu",r.prepressSample,r.prepressPresent,r.prepress);
-            ImGui::Text("RT sample / present (ms, P50/P90/P95)");
-            ImGui::Text("%s | %s",qs(r.sampleRt).c_str(),qs(r.presentRt).c_str());
-            ImGui::Text("TTK (ms) %s · 排除几何预按 %s",qs(r.hitQuantile).c_str(),qs(r.hitQuantileWithoutPrepress).c_str());
+            ImGui::Text("首发命中率 %s%% · 超时 %zu · 空靶误触 %zu / %zu",fmt(r.firstHitRate,100).c_str(),r.censored,r.falseAlarms,r.catches);
+            ImGui::Text("抢跑开火：输入 %zu · 画面 %zu · 露头前 %zu",r.prepressSample,r.prepressPresent,r.prepress);
+            ImGui::Text("反应时间 P50/P90/P95（ms）");
+            ImGui::Text("输入 %s | 画面 %s",qs(r.sampleRt).c_str(),qs(r.presentRt).c_str());
+            ImGui::Text("击中用时 P50/P90/P95（ms）：全部 %s · 正常反应 %s",qs(r.hitQuantile).c_str(),qs(r.hitQuantileWithoutPrepress).c_str());
             if (r.valid) {
                 const auto curve = [&](const auto& c) {
                     std::string line;
                     for (auto v : c) { if (!line.empty()) line += " / "; line += fmt(v,100); }
                     return line;
                 };
-                ImGui::TextWrapped("250–1500 ms 累计命中 %%：%s",curve(r.cumulative).c_str());
-                ImGui::TextWrapped("排除几何预按：%s",curve(r.cumulativeWithoutPrepress).c_str());
+                ImGui::TextWrapped("250-1500 ms 累计命中率 (%%)：%s",curve(r.cumulative).c_str());
+                ImGui::TextWrapped("常规开火累计命中率 (%%)：%s",curve(r.cumulativeWithoutPrepress).c_str());
             }
         } else {
             const auto forced = r.commands ? std::optional{100.*static_cast<double>(r.forcedCommands)/static_cast<double>(r.commands)} : std::nullopt;
-            ImGui::Text("On-Head %% %s · RMS deg %s · 强制回头 %% %s",fmt(r.onHeadPct).c_str(),fmt(r.rms).c_str(),fmt(forced).c_str());
+            ImGui::Text("锁头率 %s%% · 平均偏差 %s° · 边界折返 %s%%",fmt(r.onHeadPct).c_str(),fmt(r.rms).c_str(),fmt(forced).c_str());
         }
-        ImGui::Text("恢复 (ms) %s · 250 ms %zu / %zu",qs(r.recoveryQuantile).c_str(),r.recover250,r.recoveries);
-        ImGui::Text("恢复删失 %zu · 未脱靶 %zu",r.recoveryCensored,r.neverLost);
+        ImGui::Text("转向追回用时 P50/P90/P95（ms）：%s · 250 ms 内追回 %zu / %zu",qs(r.recoveryQuantile).c_str(),r.recover250,r.recoveries);
+        ImGui::Text("超时才追回 %zu · 全程锁住 %zu",r.recoveryCensored,r.neverLost);
         ImGui::Separator();
         ImGui::PopID();
     }
@@ -65,17 +65,17 @@ void PracticeReview(const WorkbenchView& view) {
 bool StudyReview(const WorkbenchView& view, CommandSink& cmd) {
     if (!view.study || view.session.activity != app::Activity::Idle) return false;
     const auto& summary = *view.study;
-    Section("盲测 · 已锁定");
-    ImGui::Text("总计 %d 题 · 有效主效应 %d", summary.totalTrials, summary.binomial.trials);
+    Section("盲测结果（已锁定）");
+    ImGui::Text("总计 %d 题 · 有效对比 %d 题", summary.totalTrials, summary.binomial.trials);
     if (summary.missing) {
-        ImGui::TextColored(kWarning, "缺失 / 无效：%d 题；不以零填补", summary.missing);
-        Notice("导出保留取消、失焦、晚帧等原始原因。缺失可能影响估计。");
+        ImGui::TextColored(kWarning, "跳过或中断：%d 题（已单独记录原因）", summary.missing);
+        Notice("导出报告完整保留取消、切出后台与超时帧记录。");
     }
-    if (summary.practice) Notice("熟悉会话，不用于推断。");
+    if (summary.practice) Notice("本次为热身体验轮次，方便熟悉操作流程。");
     auto differences = summary.pairedDifferences;
     if (!differences.empty()) {
         std::sort(differences.begin(), differences.end());
-        ImGui::TextUnformatted("经验累积分布 ECDF · 测试 - 对照");
+        ImGui::TextUnformatted("测试 - 对照 差值分布");
         const ImVec2 size{std::max(1.0f, ImGui::GetContentRegionAvail().x), 84};
         ImGui::InvisibleButton("##study_ecdf", size);
         const auto lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
@@ -91,10 +91,10 @@ bool StudyReview(const WorkbenchView& view, CommandSink& cmd) {
             prev = {x, y};
         }
         draw->AddLine(prev, {hi.x, prev.y}, colors[0], 2);
-        ImGui::Text("%.3g … %.3g · %zu 对", differences.front(), differences.back(), differences.size());
-        Notice("单人会话描述；人是统计单元，不足以推断人体效应。");
-    } else Notice("无有效配对度量；ECDF = NA。");
-    if (ImGui::Button("导出研究 CSV / JSON")) cmd.emplace_back(app::SaveReport{app::ReportKind::Study});
+        ImGui::Text("%.3g - %.3g · 共 %zu 组配对", differences.front(), differences.back(), differences.size());
+        Notice("以上为本次单人测试的实测差值记录。");
+    } else Notice("完成成对对比测试后在此显示差值分布。");
+    if (ImGui::Button("导出盲测报告 CSV / JSON")) cmd.emplace_back(app::SaveReport{app::ReportKind::Study});
     return true;
 }
 
@@ -106,14 +106,14 @@ void ReviewPanel(const WorkbenchView& view, CommandSink& cmd) {
     PracticeReview(view);
     const auto points = view.decimated;
     if (points.empty()) {
-        if (view.practiceResults.empty()) Notice("暂无轨迹。完成独立练习或选择绑定 v2 乐谱后比较三轨。");
+        if (view.practiceResults.empty() && !studyShown) Notice("完成一次练习或载入跟枪乐谱后即可查看三轨对比。");
     }
     else {
         auto& store = *ImGui::GetStateStorage();
         const auto clockId = ImGui::GetID("##reviewClock");
         const auto zoomId = ImGui::GetID("##reviewZoom");
         bool picture = view.review.originalCuts && store.GetBool(clockId);
-        if (view.review.originalCuts && ImGui::Checkbox("画面时间（未选：世界时间）", &picture)) {
+        if (view.review.originalCuts && ImGui::Checkbox("按画面时刻对齐时间轴", &picture)) {
             store.SetBool(clockId, picture);
             store.SetInt(zoomId, -1);
         }
@@ -131,7 +131,7 @@ void ReviewPanel(const WorkbenchView& view, CommandSink& cmd) {
         ImGui::SameLine();
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(colors[2]), "拟人");
         ImGui::SameLine();
-        ImGui::TextUnformatted("（deg）");
+        ImGui::TextUnformatted("（°）");
         const double first = zoomed ? zoom - 500 : time(points.front());
         const double last = zoomed ? zoom + 500 : time(points.back());
         const double duration = std::max(1., last-first);
@@ -159,6 +159,7 @@ void ReviewPanel(const WorkbenchView& view, CommandSink& cmd) {
         for (size_t t = 0; t < std::size(tracks); ++t) for (size_t i = 1; i < points.size(); ++i)
             if (time(points[i-1]) <= last && time(points[i]) >= first)
                 draw->AddLine(at(points[i-1], tracks[t]), at(points[i], tracks[t]), colors[t], 1.4f);
+        const PlotPoint* hoveredPoint = nullptr;
         if (ImGui::IsItemHovered()) {
             const float x = std::clamp((ImGui::GetIO().MousePos.x-lo.x)/size.x, 0.0f, 1.0f);
             const auto t = first + x * duration;
@@ -176,25 +177,29 @@ void ReviewPanel(const WorkbenchView& view, CommandSink& cmd) {
                 }
                 store.SetInt(zoomId, static_cast<int>(selected));
             }
-            ImGui::BeginTooltip();
-            ImGui::Text("%.3f s · 角误差 %.2f deg · %s", time(*point)/1000., point->error,
-                point->onHead ? "命中" : "未命中");
-            if (point->intervalMs > 0) ImGui::Text("帧间隔 %.2f ms", point->intervalMs);
-            else ImGui::TextUnformatted("帧间隔：无数据");
-            if (point->packetAgeMs >= 0) ImGui::Text("输入包龄 %.2f ms", point->packetAgeMs);
-            else ImGui::TextUnformatted("输入包龄：无数据");
-            ImGui::EndTooltip();
+            hoveredPoint = &*point;
         }
         draw->PopClipRect();
-        Notice("点击时间轴查看前后 500 ms；竖线标记转向。");
-        ImGui::TextWrapped("有效采样 %zu / %zu · On-Head %.1f%%", points.size(), view.review.total, view.practice.onHeadPct);
+        if (hoveredPoint) {
+            char intervalBuf[32], ageBuf[32];
+            if (hoveredPoint->intervalMs > 0) std::snprintf(intervalBuf, sizeof(intervalBuf), "%.2f ms", hoveredPoint->intervalMs);
+            else std::snprintf(intervalBuf, sizeof(intervalBuf), "-");
+            if (hoveredPoint->packetAgeMs >= 0) std::snprintf(ageBuf, sizeof(ageBuf), "%.2f ms", hoveredPoint->packetAgeMs);
+            else std::snprintf(ageBuf, sizeof(ageBuf), "-");
+            ImGui::TextWrapped("%.3f 秒 · 瞄准偏差 %.2f° · %s · 帧间隔 %s · 输入到画面 %s",
+                time(*hoveredPoint)/1000., hoveredPoint->error,
+                hoveredPoint->onHead ? "命中头部" : "偏离头部", intervalBuf, ageBuf);
+        } else {
+            Notice("移动鼠标到曲线上查看各时刻误差明细；点击时间轴放大前后 500 ms，竖线标记转向。");
+        }
+        ImGui::TextWrapped("有效采样 %zu / %zu · 锁头率 %.1f%%", points.size(), view.review.total, view.practice.onHeadPct);
         const auto& q = view.review.quantile;
-        ImGui::TextWrapped("角误差 P50 %.2f / P90 %.2f / P95 %.2f deg", q[0], q[1], q[2]);
-        ImGui::TextWrapped("ECDF：0 至 %.2f deg · 置信区间：无数据", view.review.maxError);
+        ImGui::TextWrapped("瞄准偏差 P50 %.2f° / P90 %.2f° / P95 %.2f°", q[0], q[1], q[2]);
+        ImGui::TextWrapped("偏差范围：0 - %.2f°", view.review.maxError);
         ImGui::PlotLines("##errorEcdf", view.review.ecdf.data(), static_cast<int>(view.review.ecdf.size()), 0,
             nullptr, 0.f, 1.f, {size.x, 48});
     }
-    if (view.hasBlindResult && ImGui::Button("查看已完成盲测")) cmd.emplace_back(app::Navigate{app::Page::Blind});
+    if (!studyShown && view.hasBlindResult && ImGui::Button("查看已完成盲测")) cmd.emplace_back(app::Navigate{app::Page::Blind});
     if (view.hasDisplayResult && ImGui::Button("查看显示采集")) cmd.emplace_back(app::Navigate{app::Page::Measurement});
     if ((!points.empty() || view.hasDisplayResult || (studyShown && !view.practiceResults.empty()) || (!studyShown && view.hasBlindResult)) &&
         ImGui::Button(studyShown ? "保存其他报告" : "保存报告"))

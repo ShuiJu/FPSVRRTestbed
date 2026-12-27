@@ -119,3 +119,30 @@ VRR_TEST(practice_plan, adad_speed_markers_follow_actual_motion_phases) {
         VRR_CHECK(!e->twentyPct);
     }
 }
+
+VRR_TEST(practice_plan, humanoid_body_silhouette_precedes_head_and_respects_asymmetry) {
+    const auto base = BuildPractice({PathKind::CoverPeek, 5, 1, false, false}, 42);
+    VRR_CHECK(base.firstBodySilhouette == base.firstSilhouette);
+    constexpr std::array<CoverClearance, 3> asym{{{0.50, 0.28}, {0.50, 0.28}, {0.50, 0.28}}};
+    for (size_t di = 0; di < kPracticeDepths.size(); ++di) {
+        const double depth = kPracticeDepths[di];
+        const auto l = BuildPractice({PathKind::CoverPeek, depth, -1, false, false, 8, asym}, 42);
+        const auto r = BuildPractice({PathKind::CoverPeek, depth, 1, false, false, 8, asym}, 42);
+        const auto hidden = l.events.front().time;
+        VRR_CHECK(l.firstBodySilhouette && r.firstBodySilhouette && l.firstSilhouette && r.firstSilhouette);
+        VRR_CHECK(hidden < *l.firstBodySilhouette && *l.firstBodySilhouette < *l.firstSilhouette);
+        VRR_CHECK(hidden < *r.firstBodySilhouette && *r.firstBodySilhouette < *r.firstSilhouette);
+        VRR_CHECK(*l.firstSilhouette < *l.firstHead10 && *l.firstHead10 < *l.firstCenter);
+        VRR_CHECK(*l.firstBodySilhouette < *r.firstBodySilhouette);
+        VRR_CHECK(*l.firstSilhouette == *r.firstSilhouette);
+        const double slope = l.wall->bounds[3] / l.wall->bounds[2];
+        const auto bodyEdge = [&](const PracticePlan& p, TimeNs t, double clearance) {
+            const auto h = Evaluate(p.track, t).head;
+            return std::abs(h.x) - slope * h.z + clearance;
+        };
+        VRR_CHECK(bodyEdge(l, *l.firstBodySilhouette, asym[di].left) > 0 &&
+                  bodyEdge(l, *l.firstBodySilhouette - 1, asym[di].left) <= 0);
+        VRR_CHECK(bodyEdge(r, *r.firstBodySilhouette, asym[di].right) > 0 &&
+                  bodyEdge(r, *r.firstBodySilhouette - 1, asym[di].right) <= 0);
+    }
+}

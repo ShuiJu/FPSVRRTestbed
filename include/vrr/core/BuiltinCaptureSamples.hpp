@@ -27,7 +27,7 @@ inline constexpr BuiltinCaptureSample kBuiltinCaptureSamples[] = {
     {"RTSS Async 457 #2", "cs2_rtss_async_457_run2_044312.json"},
     {"RTSS Async 470", "cs2_rtss_async_470_044117.json"},
     {"RTSS Async 490", "cs2_rtss_async_490_044200.json"},
-    {"不锁帧 740 FPS", "cs2_uncapped_740_043722.json"},
+    {"全速 740 FPS", "cs2_uncapped_740_043722.json"},
     {"2026-12-25 Async 240", "cs2_20261225_async_240.csv"},
     {"2026-12-25 Async 457", "cs2_20261225_async_457.csv"},
     {"2026-12-25 Reflex 457", "cs2_20261225_reflex_457.csv"},

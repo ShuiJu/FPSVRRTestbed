@@ -103,6 +103,15 @@ void Cover(PracticePlan& p, Builder& b, Draws& rng) {
     CompiledTrack path{p.track.spec,b.keys,{},b.time};
     const auto at = [&](TimeNs t) { return Evaluate(path,t); };
     p.firstSilhouette = FirstTrue(hidden,b.time,[&](TimeNs t) { return PastTangent(p,at(t)); });
+    const size_t di = static_cast<size_t>(
+        std::find(kPracticeDepths.begin(), kPracticeDepths.end(), p.task.depth) - kPracticeDepths.begin());
+    const double m = p.wall->bounds[3] / p.wall->bounds[2];
+    const double bodyEff = std::max(p.side < 0 ? p.task.bodyClearance[di].left : p.task.bodyClearance[di].right,
+                                    kAgentHeadRadiusM * std::hypot(1.0, m));
+    p.firstBodySilhouette = FirstTrue(hidden, b.time, [&](TimeNs t) {
+        const auto h = at(t).head;
+        return std::abs(h.x) - m * h.z + bodyEff > 0;
+    });
     p.firstHead10 = FirstTrue(hidden,b.time,[&](TimeNs t) { return SampleExposure(*p.wall,at(t),p.eye).fraction >= .1; });
     p.firstCenter = FirstTrue(hidden,b.time,[&](TimeNs t) { return SampleExposure(*p.wall,at(t),p.eye).center; });
     b.AddSec(hold,0,2);
@@ -199,6 +208,11 @@ PracticePlan BuildPractice(TaskSpec task, uint64_t seed) {
         task.side < -1 || task.side > 1 || !(task.adadSeconds >= 6 && task.adadSeconds <= 10) ||
         (task.simpleRt && (task.kind != PathKind::CoverPeek || !task.side)))
         throw std::invalid_argument("invalid practice task");
+    for (const auto& clearance : task.bodyClearance) {
+        if (!std::isfinite(clearance.left) || !std::isfinite(clearance.right) ||
+            clearance.left < 0.0 || clearance.right < 0.0)
+            throw std::invalid_argument("invalid body clearance");
+    }
     Draws rng{SplitMix64(seed ^ 1)};
     const auto depthIndex = static_cast<size_t>(rng.In(0,3));
     if (task.depth == 0) task.depth = kPracticeDepths[depthIndex];

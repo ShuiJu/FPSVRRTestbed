@@ -301,17 +301,17 @@ ConsoleActions DebugConsoleUI::BuildImpl(ConsoleState* normal, ConsoleUiMode mod
             ImGui::SetNextWindowSize({std::min(350.0f, display.x - 24), 0}, ImGuiCond_Always);
             ImGui::SetNextWindowPos({display.x * .5f, display.y * .5f}, ImGuiCond_Always, {.5f, .5f});
             if (ImGui::BeginPopupModal("丢弃草稿？", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                Notice("有未保存的乐谱。Esc 保留草稿，返回工作台。");
+                Notice("当前有待保存的乐谱草稿，按 Esc 可保留草稿并返回工作台。");
                 if (ImGui::Button("保留草稿")) ui.commands.emplace_back(app::KeepDraft{});
                 if (ImGui::Button("确认丢弃并退出")) ui.commands.emplace_back(app::DiscardDraft{});
                 if (!view.session.discard || !ui.commands.empty()) ImGui::CloseCurrentPopup();
                 ImGui::EndPopup();
             }
             if (capture) {
-                Notice("正在采集显示数据。Esc 停止采集，保留先前结果。");
+                Notice("正在采集显示数据，按 Esc 可随时停止并保留已有结果。");
                 if (ImGui::Button("停止采集")) ui.commands.emplace_back(app::CancelSession{});
             } else if (invalid) {
-                Notice("输入焦点丢失，本次任务无效。未提交答案，未生成结论。");
+                Notice("窗口切出后台，本轮已自动中断并返回安全状态。");
                 if (ImGui::Button("确认并返回工作台")) ui.commands.emplace_back(app::Navigate{app::Page::Home});
             } else if (shell) {
                 if (view.session.page != app::Page::Home && ImGui::Button("返回工作台"))
@@ -360,7 +360,6 @@ ConsoleActions DebugConsoleUI::BuildImpl(ConsoleState* normal, ConsoleUiMode mod
                     else ui.commands.emplace_back(app::Navigate{PageForTab(tab.id)});
                     ui.waveformEdits = {};
                 }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) ImGui::SetTooltip("%s", tab.title);
             }
             for (const TabInfo& tab : kTabs) if (tab.id == ui.tab) active = &tab;
             ImGui::Spacing();

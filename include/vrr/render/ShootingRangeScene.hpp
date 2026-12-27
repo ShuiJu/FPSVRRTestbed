@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vrr/core/PracticePlan.hpp"
 #include "vrr/core/Trajectory.hpp"
 
 #include <cstdint>
@@ -47,6 +48,7 @@ public:
     double GetCs2FovDeg() const { return cs2FovDeg_; }
     core::AspectRatioPreset GetAspectRatioPreset() const { return aspectPreset_; }
     double GetMeshHeadCenterY() const;
+    std::array<core::CoverClearance, 3> GetAgentCoverClearances() const;
     std::string GetLastError() const { return lastError_; }
 
     // 1x draws directly, 2x/4x resolve; both leave the back buffer in RENDER_TARGET.
@@ -78,6 +80,7 @@ private:
         D3D12_INDEX_BUFFER_VIEW ibv{};
         uint32_t indexCount = 0;
         float headCenterY = 0.0f;
+        std::array<core::CoverClearance, 3> coverClearance{};
         bool textured = false;
         bool assetLoaded = false;
     };
@@ -100,7 +103,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer_;
     D3D12_VERTEX_BUFFER_VIEW vbv_{};
     uint32_t vertexCount_ = 0, doorBegin_ = 0, doorEnd_ = 0;
-    uint32_t wallBegin_ = 0, sphereBegin_ = 0, sphereEnd_ = 0;
+    uint32_t wallBegin_ = 0, wallEnd_ = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
     AgentMesh agents_[core::kTargetFactionCount];
 

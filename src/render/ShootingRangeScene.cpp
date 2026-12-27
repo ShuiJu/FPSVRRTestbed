@@ -625,22 +625,7 @@ void ShootingRangeScene::BuildCorridor() {
     wallBegin_ = static_cast<uint32_t>(vertices_.size());
     const float lo[3]{0,0,0}, hi[3]{1,1,1};
     AddBox(lo,hi,11.0f,true);
-    sphereBegin_ = static_cast<uint32_t>(vertices_.size());
-    constexpr int rings = 32, slices = 64;
-    const auto vertex = [&](int row, int col) {
-        const double a = core::kPi*row/rings, b = 2*core::kPi*col/slices;
-        const float xyz[]{static_cast<float>(std::sin(a)*std::cos(b)), static_cast<float>(std::cos(a)),
-                          static_cast<float>(std::sin(a)*std::sin(b))};
-        const float uv[]{0,0};
-        Vertex v{};
-        AddAgentVertex(v,xyz,xyz,uv,12.0f);
-        vertices_.push_back(v);
-    };
-    for (int r = 0; r < rings; ++r) for (int c = 0; c < slices; ++c) {
-        vertex(r,c); vertex(r+1,c); vertex(r+1,c+1);
-        vertex(r,c); vertex(r+1,c+1); vertex(r,c+1);
-    }
-    sphereEnd_ = static_cast<uint32_t>(vertices_.size());
+    wallEnd_ = static_cast<uint32_t>(vertices_.size());
 }
 
 bool ShootingRangeScene::CreateAgents(Dx12Context& ctx, std::string* outError) {
@@ -756,6 +741,19 @@ bool ShootingRangeScene::CreateAgents(Dx12Context& ctx, std::string* outError) {
         mesh.ibv = {mesh.indexBuffer->GetGPUVirtualAddress(), indexBytes, DXGI_FORMAT_R32_UINT};
         mesh.indexCount = static_cast<uint32_t>(geometry.indices.size());
         mesh.headCenterY = geometry.headCenterY;
+        const double practiceScale = geometry.headCenterY > 0.0f ? 1.60 / static_cast<double>(geometry.headCenterY) : 1.0;
+        for (size_t di = 0; di < core::kPracticeDepths.size(); ++di) {
+            const auto wall = core::CoverWall(core::kPracticeDepths[di]);
+            const double m = wall.bounds[3] / wall.bounds[2];
+            double leftClear = 0.0, rightClear = 0.0;
+            for (const auto& v : geometry.vertices) {
+                const double wx = static_cast<double>(v.pos[0]) * practiceScale;
+                const double wz = static_cast<double>(v.pos[2]) * practiceScale;
+                rightClear = std::max(rightClear, wx - m * wz);
+                leftClear = std::max(leftClear, -wx - m * wz);
+            }
+            mesh.coverClearance[di] = {leftClear, rightClear};
+        }
         mesh.texture = std::move(texture.texture);
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         srv.Format = kAgentTextureFormat;
@@ -829,6 +827,10 @@ double ShootingRangeScene::GetMeshHeadCenterY() const {
     return agents_[targetFaction_ == core::TargetFaction::T ? 1 : 0].headCenterY;
 }
 
+std::array<core::CoverClearance, 3> ShootingRangeScene::GetAgentCoverClearances() const {
+    return agents_[targetFaction_ == core::TargetFaction::T ? 1 : 0].coverClearance;
+}
+
 void ShootingRangeScene::RenderSdrGrayField(Dx12Context& ctx, double relativeLuminance) {
     // The target is RGBA8 UNORM, not sRGB. Quantize once and bypass all scene
     // draws, the resolve path, and overlays; this is a code, not measured Y.
@@ -891,17 +893,8 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
         cb.instanceOffset = {static_cast<float>(bounds[0]),static_cast<float>(bounds[1]),static_cast<float>(bounds[2]),1};
         cb.instanceState = {0,static_cast<float>(bounds[3]-bounds[0]), static_cast<float>(bounds[4]-bounds[1]), static_cast<float>(bounds[5]-bounds[2])};
         cmd->SetGraphicsRoot32BitConstants(0,kSceneRootConstants,&cb,0);
-        cmd->DrawInstanced(sphereBegin_-wallBegin_,1,wallBegin_,0);
+        cmd->DrawInstanced(wallEnd_-wallBegin_,1,wallBegin_,0);
     } else cmd->DrawInstanced(wallBegin_,1,0,0);
-    if (sample.practice && sample.practiceTarget.enabled) {
-        const auto& t = sample.practiceTarget;
-        cb.params.w = 0;
-        cb.instanceOffset = {static_cast<float>(t.head.x),static_cast<float>(t.head.y),static_cast<float>(t.head.z),
-                            static_cast<float>(t.radius)};
-        cb.instanceState = {static_cast<float>(t.hitMix),0,0,0};
-        cmd->SetGraphicsRoot32BitConstants(0,kSceneRootConstants,&cb,0);
-        cmd->DrawInstanced(sphereEnd_-sphereBegin_,1,sphereBegin_,0);
-    }
 
     if (agentPass) agentPass->begin();
     const int factionIndex = targetFaction_ == core::TargetFaction::T ? 1 : 0;
@@ -915,18 +908,22 @@ void ShootingRangeScene::Render(Dx12Context& ctx, const SceneCameraInput& cam, d
     cmd->IASetIndexBuffer(&mesh.ibv);
     cb.params.y = static_cast<float>(factionIndex);
     cb.params.z = mesh.textured ? 1.0f : 0.0f;
-    const auto drawAgent = [&](const core::TargetState& target) {
+    const auto drawAgent = [&](const core::TargetState& target, bool practiceTarget = false) {
         if (!target.enabled) return;
         const auto& head = target.head;
-        cb.params.w = idPass ? (head.z > 30.0 ? 12.0f : 11.0f) : kAgentMaterials[factionIndex];
+        const double scale = practiceTarget
+            ? (mesh.headCenterY > 0.0f ? head.y / static_cast<double>(mesh.headCenterY) : 1.0)
+            : target.scale;
+        cb.params.w = idPass ? ((practiceTarget || head.z > 30.0) ? 12.0f : 11.0f) : kAgentMaterials[factionIndex];
         cb.instanceOffset = {static_cast<float>(head.x), 0.0f, static_cast<float>(head.z),
-                             static_cast<float>(target.scale)};
+                             static_cast<float>(scale)};
         cb.instanceState = {static_cast<float>(target.hitMix), 0, 0, 0};
         cmd->SetGraphicsRoot32BitConstants(0, kSceneRootConstants, &cb, 0);
         cmd->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
     };
     for (const auto& target : sample.fixed) drawAgent(target);
     for (const auto& target : sample.moving) drawAgent(target);
+    if (sample.practice) drawAgent(sample.practiceTarget, true);
     if (agentPass) agentPass->end();
 
     if (sceneRecorded) sceneRecorded();

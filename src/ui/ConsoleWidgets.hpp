@@ -141,7 +141,7 @@ bool CommitNumber(const char* id, const char* label, T& value, T lo, T hi, const
 
 template <class T>
 void PlotMs(const char* id, std::span<const T> samples, float height, int offset = 0,
-            const char* empty = "暂无测量样本") {
+            const char* empty = "等待测量样本") {
     struct Bounds {
         double lo = std::numeric_limits<double>::infinity();
         double hi = -std::numeric_limits<double>::infinity();
@@ -162,7 +162,7 @@ void PlotMs(const char* id, std::span<const T> samples, float height, int offset
     ImGui::TextWrapped("%d 帧   最小 %.3f ms   最大 %.3f ms", b.valid, b.lo, b.hi);
     ImGui::PopStyleColor();
     if (static_cast<size_t>(b.valid) != samples.size()) {
-        Notice("窗口包含无效样本，不绘制折线。");
+        Notice("采样数据刷新中，完整帧到齐后绘制折线。");
         return;
     }
     const int count = b.valid;

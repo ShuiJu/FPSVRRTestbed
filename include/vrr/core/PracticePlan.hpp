@@ -10,6 +10,7 @@ inline constexpr double kPeekCritical = kPracticeV * kPracticeV * (1/kPeekA + 1/
 inline constexpr std::array<double, 3> kPracticeDepths{5, 10, 14};
 inline constexpr TimeNs kPeekFollowup = 1'500'000'000;
 
+struct CoverClearance { double left = 0.0, right = 0.0; };
 struct TaskSpec {
     PathKind kind = PathKind::ReactiveADAD;
     double depth = 0; // 0 draws one of the three strata
@@ -17,6 +18,7 @@ struct TaskSpec {
     bool simpleRt = false; // separate fixed-side block, not acquisition RT
     bool allowCatch = true;
     double adadSeconds = 8;
+    std::array<CoverClearance, 3> bodyClearance{};
 };
 enum class PracticeEventKind : uint32_t { Turn, Start, Stop, Retract };
 struct PracticeEvent {
@@ -34,7 +36,7 @@ struct PracticePlan {
     std::optional<WallBox> wall;
     Eye eye{0, kCameraEyeY, 0};
     std::vector<PracticeEvent> events;
-    std::optional<TimeNs> firstSilhouette, firstHead10, firstCenter, lowSpeed, stop;
+    std::optional<TimeNs> firstBodySilhouette, firstSilhouette, firstHead10, firstCenter, lowSpeed, stop;
     bool catchTrial = false;
     int side = 0;
     size_t commands = 0, forcedCommands = 0;

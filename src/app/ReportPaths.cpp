@@ -107,7 +107,7 @@ bool EnsureReportDirectory(const fs::path& dir, std::string& error) {
     const auto native = NativeReportPath(dir);
     if (!native.empty()) fs::create_directories(native,ec);
     if (!native.empty() && !ec && fs::is_directory(native,ec)) return true;
-    error = "Report directory unavailable: " + ReportPathUtf8(dir); return false;
+    error = "创建报告目录出错，请检查路径权限：" + ReportPathUtf8(dir); return false;
 }
 fs::path DiscoverLegacyScore() {
     const auto exe = ExecutableDirectory();
@@ -120,7 +120,7 @@ bool SaveReportScore(const fs::path& path, const core::ScoreDocument& doc, const
                      bool overwrite, std::string& error) {
     std::error_code ec;
     if (!IsAbsoluteReportDir(path.native()) || path.filename().empty() || path.filename() == L".") {
-        error = "Invalid score destination."; return false;
+        error = "请填写有效的乐谱保存路径。"; return false;
     }
     const auto destination = NativeReportPath(path);
     const auto occupied = fs::exists(destination,ec);
@@ -129,11 +129,11 @@ bool SaveReportScore(const fs::path& path, const core::ScoreDocument& doc, const
         if (protectedPath->empty()) continue;
         const auto p = Canonical(path,ec), q = Canonical(*protectedPath,ec);
         if ((!p.empty() && !q.empty() && SameComponent(p,q)) || fs::equivalent(destination,NativeReportPath(*protectedPath),ec)) {
-            error = "Imported score is read-only; save a different copy."; return false;
+            error = "已导入的乐谱为只读样本，请另存为新文件名。"; return false;
         }
         ec.clear();
     }
-    if (occupied && !overwrite) { error = "Destination exists; confirm overwrite."; return false; }
+    if (occupied && !overwrite) { error = "同名文件已存在，请勾选允许覆盖或更换文件名。"; return false; }
     if (!EnsureReportDirectory(path.parent_path(),error)) return false;
     fs::path tmp;
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -145,12 +145,12 @@ bool SaveReportScore(const fs::path& path, const core::ScoreDocument& doc, const
         if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); tmp = candidate; break; }
         if (GetLastError() != ERROR_FILE_EXISTS) break;
     }
-    if (tmp.empty()) { error = "Cannot stage score in output directory."; return false; }
+    if (tmp.empty()) { error = "目标目录写入受阻，请检查目录权限。"; return false; }
     core::ScoreDocument verified;
     const bool saved = core::SaveScoreV2(tmp,doc,&error) && core::LoadScoreDocument(tmp,verified,error);
     if (saved && MoveFileExW(tmp.c_str(),destination.c_str(),MOVEFILE_WRITE_THROUGH | (overwrite ? MOVEFILE_REPLACE_EXISTING : 0))) return true;
     fs::remove(tmp,ec);
-    if (saved) error = "Cannot atomically publish score; previous file kept.";
+    if (saved) error = "替换目标文件受阻，已保留原文件，请重试。";
     return false;
 }
 } // namespace vrr::app

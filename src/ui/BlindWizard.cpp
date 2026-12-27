@@ -8,9 +8,9 @@ namespace vrr::ui::detail {
 namespace {
 
 constexpr const char* kSyncLabels[] = {
-    "VRR + VSync", "固定刷新 / 允许撕裂", "固定刷新 + VSync", "固定刷新 / Fast Sync（模拟）",
+    "VRR + VSync", "固定刷新 + 允许撕裂", "固定刷新 + VSync", "固定刷新 + Fast Sync（模拟）",
 };
-constexpr const char* kStabilityLabels[] = {"理想恒定", "紧凑抖动", "宽尾抖动", "自定义"};
+constexpr const char* kStabilityLabels[] = {"完全恒定", "轻微波动", "剧烈波动", "自定义"};
 bool BlindFrameRateConfig(BlindTabState& s, double displayHz) {
     constexpr struct {
         const char* label;
@@ -53,11 +53,11 @@ bool BlindFrameRateConfig(BlindTabState& s, double displayHz) {
     if (!validFps) {
         Notice("请输入有效的测试帧率和对照帧率。", kWarning);
     } else if (!distinctFps) {
-        Notice("测试帧率与对照帧率至少需相差 1 FPS。", kWarning);
+        Notice("请让测试帧率与对照帧率相差至少 1 FPS。", kWarning);
     }
     if (validFps && displayHz > 0.0 && std::max(s.fpsTest, s.fpsRef) > displayHz) {
         char warning[128];
-        std::snprintf(warning, sizeof(warning), "至少一个目标帧率超过显示器刷新率（%.1f Hz），仍可开始。", displayHz);
+        std::snprintf(warning, sizeof(warning), "当前目标帧率高于显示器刷新率（%.1f Hz），可直接开始测试。", displayHz);
         Notice(warning, kWarning);
     }
     return distinctFps;
@@ -73,27 +73,27 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
     ImGui::TextUnformatted("对比维度");
     constexpr const char* comparisons[] = {"同步模式对比", "帧率对比"};
     EnumButtons(s.comparisonKind, comparisons, 7.5f);
-    ImGui::TextUnformatted("会话方案");
+    ImGui::TextUnformatted("轮次方案");
     ButtonRow rounds(5.5f, 3);
-    if (rounds.Button("探索 A", s.totalRounds == 24)) s.totalRounds = 24;
-    if (rounds.Button("探索 B", s.totalRounds == 30)) s.totalRounds = 30;
-    if (rounds.Button("熟悉", s.totalRounds < 8)) s.totalRounds = 4;
-    Notice("探索方案不代表统计功效；熟悉会话不进入主分析。");
+    if (rounds.Button("标准 24 轮", s.totalRounds == 24)) s.totalRounds = 24;
+    if (rounds.Button("进阶 30 轮", s.totalRounds == 30)) s.totalRounds = 30;
+    if (rounds.Button("热身 4 轮", s.totalRounds < 8)) s.totalRounds = 4;
+    Notice("24 / 30 轮用于正式双盲对比，4 轮适合快速熟悉流程。");
     ImGui::TextUnformatted("盲测任务");
-    constexpr const char* viewModes[] = {"乐谱横扫", "锁移动靶", "一次定位", "追头跟枪", "CoverPeek", "ADAD"};
+    constexpr const char* viewModes[] = {"自动横扫", "自动锁靶", "自动甩枪", "手跟移动靶", "掩体拉枪", "急停追头"};
     const auto previousCamera = s.cameraMode;
     if (EnumButtons(s.cameraMode, viewModes, 5.2f)) s.minimumEffect = 0;
     if (previousCamera == core::BlindCameraMode::TargetLock && s.cameraMode != core::BlindCameraMode::TargetLock && targetLock.human) {
         targetLock.human = false;
-        targetLock.status = "已解除拟人锁：盲测镜头已离开被动移动靶锁定。";
+        targetLock.status = "已切换为当前镜头模式，退出拟人跟枪演示。";
         s.status = targetLock.status;
     }
     if (s.cameraMode == core::BlindCameraMode::TargetLock) {
-        ImGui::Checkbox("拟人不完美锁（同题共享轨迹）", &targetLock.human);
-        ImGui::TextWrapped("继承：%s · 速度 %.2f×", core::GetMovingTargetDesc(targetLock.target).label,
+        ImGui::Checkbox("拟人跟枪（每题 A/B 路线一致）", &targetLock.human);
+        ImGui::TextWrapped("沿用靶场：%s · 速度 %.2f×", core::GetMovingTargetDesc(targetLock.target).label,
                            targetLock.speedScale);
     } else if (s.cameraMode == core::BlindCameraMode::SingleFlick) {
-        ImGui::TextWrapped("继承：%s · %.2f s · 加/减 %.2f:%.2f", core::GetStaticTargetDesc(flick.target).label,
+        ImGui::TextWrapped("沿用靶场：%s · %.2f 秒 · 加减速 %.2f:%.2f", core::GetStaticTargetDesc(flick.target).label,
                            flick.durationSec, flick.accelWeight, flick.decelWeight);
     } else if (s.cameraMode == core::BlindCameraMode::HeadTrack) {
         constexpr const char* targets[] = {"近距 5m", "中距 15m"};
@@ -105,12 +105,12 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
     const bool activeTask = s.cameraMode == core::BlindCameraMode::CoverPeek || s.cameraMode == core::BlindCameraMode::ReactiveADAD;
     if (activeTask) {
         s.protocol = core::BlindProtocol::TwoAFC;
-        Notice("主动任务使用不同但同层的轨迹；与流畅度偏好分开报告。CoverPeek 点击目标；ADAD 持续追头。");
-        constexpr const char* cohorts[] = {"族序组 1", "族序组 2"};
-        ImGui::Combo("按招募表交替分派", &s.activeCohort, cohorts, IM_ARRAYSIZE(cohorts));
+        Notice("每段生成同难度的随机路线：掩体拉枪点射露头人形靶，急停追头持续锁头。");
+        constexpr const char* cohorts[] = {"路线顺序 1", "路线顺序 2"};
+        ImGui::Combo("路线顺序", &s.activeCohort, cohorts, IM_ARRAYSIZE(cohorts));
     } else {
-        ImGui::TextUnformatted("试验协议");
-        constexpr const char* protocols[] = {"2AFC · 双选偏好", "ABX · 匹配辨别"};
+        ImGui::TextUnformatted("作答方式");
+        constexpr const char* protocols[] = {"二选一（选更流畅的）", "三段对比（判断 X 同 A 或 B）"};
         EnumButtons(s.protocol, protocols, 8.0f);
     }
     ImGui::TextWrapped("画面：CS2 FOV %.1f° · %s · %s", projection.cs2FovDeg,
@@ -122,8 +122,8 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         canStart = BlindFrameRateConfig(s, presets[0].displayHz);
     } else {
         ImGui::TextUnformatted("实验预设");
-        const char* const names[] = {"Exp-1", "Exp-2", "Exp-3", "Exp-4", "Exp-5"};
-        ButtonRow row(4.5f, IM_ARRAYSIZE(names));
+        const char* const names[] = {"恒定·VSync", "轻抖·撕裂", "剧抖·撕裂", "卡顿·VSync", "压载·Fast"};
+        ButtonRow row(6.2f, IM_ARRAYSIZE(names));
         for (int i = 0; i < IM_ARRAYSIZE(names); ++i) {
             if (row.Button(names[i], s.preset == i)) s.preset = i;
         }
@@ -131,32 +131,32 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         ImGui::BeginDisabled(!hasSource);
         ImGui::Checkbox("使用当前波形", &s.useImportedWaveform);
         ImGui::EndDisabled();
-        if (!hasSource) Notice("当前没有实测波形；将使用实验预设。");
+        if (!hasSource) Notice("当前使用内置实验预设波形，导入本地帧时间后可切换使用。");
 
         const auto& preset = presets[static_cast<size_t>(s.preset)];
-        const char* load = preset.gpuBound ? "GPU 满载" : "CPU 步调";
+        const char* load = preset.gpuBound ? "显卡压载" : "CPU 限帧";
         if (hasSource && s.useImportedWaveform) {
             ImGui::TextWrapped("来源：%s · %s（%.1f FPS）· %s", s.importedSourceName.c_str(),
-                               s.importedRawReplay ? "原样 1:1" : "保序映射", s.importedAvgFps, load);
+                               s.importedRawReplay ? "原样回放" : "按目标帧率缩放", s.importedAvgFps, load);
         } else {
             ImGui::TextWrapped("目标 %.1f FPS · %s · %s", preset.targetAvgFps,
                                kStabilityLabels[static_cast<int>(preset.stability)], load);
         }
         const char* modeA = kSyncLabels[static_cast<int>(preset.modeA)];
         const char* modeB = kSyncLabels[static_cast<int>(preset.modeB)];
-        if (preset.allowHitch) ImGui::TextWrapped("%s 对照 %s · 随机时间卡顿及无事件负控", modeA, modeB);
-        else ImGui::TextWrapped("%s 对照 %s · 无注入卡顿", modeA, modeB);
+        if (preset.allowHitch) ImGui::TextWrapped("%s 对比 %s · 含随机卡顿与对照轮次", modeA, modeB);
+        else ImGui::TextWrapped("%s 对比 %s · 平稳帧时间", modeA, modeB);
     }
-    Notice("每段统一遮罩和倒计时；逐题不反馈。请预注册终点、排除规则及停止点。");
+    Notice("全部轮次完成后统一揭晓结果。");
     if (!view.legacyLayout) {
-        Section("资格与锁定");
+        Section("开始前检查");
         const bool onHead = s.cameraMode == core::BlindCameraMode::HeadTrack || s.cameraMode == core::BlindCameraMode::ReactiveADAD;
-        ImGui::TextUnformatted(onHead ? "最小关注差 · On-Head 百分点" : "最小关注差 · 比例（0–1）");
+        ImGui::TextUnformatted(onHead ? "关注的最小差距（锁头率 %）" : "关注的最小差距（比例 0~1）");
         double minimum = s.minimumEffect > 0 ? s.minimumEffect : core::DefaultStudyMinimum(s.cameraMode);
         if (CommitNumberInline("##studyMinimum", minimum, .001, onHead ? 100. : 1., "%.3f")) s.minimumEffect = minimum;
         if (settings() != initial) preflight = false;
         const bool inputReady = (!activeTask && s.cameraMode != core::BlindCameraMode::HeadTrack) || view.input.packetQpc;
-        if (!inputReady) Notice("主动任务需要 PacketQpc 输入。", kWarning);
+        if (!inputReady) Notice("手动瞄准任务需保持窗口在前台，以接收原始鼠标输入。", kWarning);
         const auto selected = presets.empty() ? nullptr : &presets[static_cast<std::size_t>(
             std::clamp(s.preset, 0, static_cast<int>(presets.size()) - 1))];
         const bool syncCompare = s.comparisonKind == core::BlindComparisonKind::SyncMode;
@@ -164,12 +164,12 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
         const auto tears = [](core::SyncMode mode) { return mode == core::SyncMode::Fixed_VSyncOff_Tearing; };
         const bool needsTearing = syncCompare ? selected && (tears(selected->modeA) || tears(selected->modeB)) : tears(s.fpsSharedSync);
         const bool syncReady = !needsTearing || view.tearingAvailable;
-        if (!gpuReady) Notice("当前预设缺少已验证的 GPU 校准。", kWarning);
-        if (!syncReady) Notice("DXGI 不支持请求撕裂；不会静默替换此条件。", kWarning);
+        if (!gpuReady) Notice("当前预设需要先完成显卡负载校准。", kWarning);
+        if (!syncReady) Notice("当前环境需要显卡与显示器开启撕裂支持。", kWarning);
         canStart = canStart && gpuReady && syncReady;
-        Notice("正式播放关闭光电闪白与实时评分；条件表只在完成后揭盲。");
-        if (ImGui::Button("先做独立追头练习")) { preflight = false; cmd.emplace_back(app::Navigate{app::Page::Practice}); }
-        ImGui::Checkbox("已检查输入和光学设置，锁定条件", &preflight);
+        Notice("正式测试期间保持纯画面展示，全部完成后自动揭晓条件并生成报告。");
+        if (ImGui::Button("去瞄准练习热身")) { preflight = false; cmd.emplace_back(app::Navigate{app::Page::Practice}); }
+        ImGui::Checkbox("已核对设置，准备开始盲测", &preflight);
         canStart = canStart && inputReady && preflight;
     }
     ImGui::BeginDisabled(!canStart);
@@ -182,18 +182,18 @@ void BlindConfig(BlindTabState& s, ConsoleActions& actions, std::span<const core
 void BlindResults(const BlindTabState& s, ConsoleActions& actions) {
     if (s.result) {
         const auto& result = *s.result;
-        ImGui::Text("已锁定 · 共 %d 题 · 缺失/无效 %d", result.totalTrials, result.missing);
+        ImGui::Text("已锁定 · 共 %d 题 · 跳过/中断 %d", result.totalTrials, result.missing);
         ImGui::TextWrapped("测试条件：%s", s.testConditionLabel.c_str());
         ImGui::TextWrapped("对照条件：%s", s.referenceConditionLabel.c_str());
         const auto& b = result.binomial;
-        if (result.practice) Notice("熟悉会话，不进入主分析。");
+        if (result.practice) Notice("本次为热身体验轮次，用于熟悉双盲流程。");
         if (b.trials > 0) ImGui::Text("%s：%d / %d（%.1f%%）", s.protocol == core::BlindProtocol::ABX ?
             "X 匹配正确" : "偏好测试条件", b.successes, b.trials, b.accuracy * 100.0);
-        Notice("仅描述：未验证独立 Bernoulli 假设，不报告二项显著性或 d′。");
-        ImGui::Text("相同测试 %d · 相同对照 %d · 无靶 %d", result.sameTest, result.sameReference, result.noTarget);
+        Notice("以上为本次双盲测试的实际选择记录。");
+        ImGui::Text("校验轮：同为测试 %d · 同为对照 %d · 空靶 %d", result.sameTest, result.sameReference, result.noTarget);
         actions.exportBlindCsv = AccentButton("导出 CSV + JSON");
     } else {
-        Notice("完成试验后显示统计；作答期间不显示结果。");
+        Notice("全部轮次完成后在此查看汇总结果。");
     }
 }
 

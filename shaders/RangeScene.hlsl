@@ -40,7 +40,6 @@ VSOutput VSMain(VSInput vin) {
 float4 PSMain(VSOutput i) : SV_Target {
     int mat = (int)(i.mat + 0.5);
     if (mat == 11) return float4(96.0/255.0, 96.0/255.0, 96.0/255.0, 1.0);
-    if (mat == 12) return float4(lerp(float3(0.94, 0.39, 0.10), float3(1, 1, 1), g_InstanceState.x), 1.0);
     float3 wp = i.world;
     float3 base = float3(0.5, 0.5, 0.5);
 
@@ -191,7 +190,7 @@ float4 ReflectSceneLayout(float4 p : POSITION) : SV_Position {
 // Hidden readback fixtures only. Same vertex/depth/raster path as the color pair.
 float4 PSFixtureId(VSOutput i) : SV_Target {
     int mat = (int)(i.mat + 0.5);
-    if (mat == 12) return float4(1, 0, 0, 1); // red ID: far agent or practice head sphere
+    if (mat == 12) return float4(1, 0, 0, 1); // red ID: far agent or practice humanoid
     if (mat == 11 && g_InstanceState.y == 0) return float4(1, 1, 1, 1); // white ID: near/mid agent, not the practice wall
     return float4(0, 0, 0, 1); // corridor still writes depth
 }

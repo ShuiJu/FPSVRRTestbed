@@ -54,7 +54,7 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
                 s.visible = true;
             } else if (idle) t.effect = Effect::Exit;
         } else if constexpr (std::is_same_v<C, KeepDraft> || std::is_same_v<C, DiscardDraft>) {
-            if (!s.discardPrompt) return reject("没有待处理的退出确认。");
+            if (!s.discardPrompt) return reject("退出确认已关闭。");
             s.discardPrompt = false;
             if constexpr (std::is_same_v<C, DiscardDraft>) {
                 s.draftDirty = false;
@@ -63,7 +63,7 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
         } else if constexpr (std::is_same_v<C, CancelSession>) {
             if (s.discardPrompt) s.discardPrompt = false;
             else if (!idle) stop();
-            else reject("没有运行中的任务。");
+            else reject("当前处于空闲状态。");
         } else if constexpr (std::is_same_v<C, FocusLost>) {
             if (s.activity == Activity::Practice) {
                 s.paused = true;
@@ -75,15 +75,15 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
                 s.subject.phase = PublicPhase::Invalid;
             } else if (s.activity == Activity::Recording || s.activity == Activity::GrayField) stop();
         } else if constexpr (std::is_same_v<C, ResumeSession>) {
-            if (!s.paused || s.activity != Activity::Practice) return reject("没有暂停的练习。");
+            if (!s.paused || s.activity != Activity::Practice) return reject("请先开始一轮练习。");
             s.paused = s.visible = false;
             t.effect = Effect::Resume;
         } else if constexpr (std::is_same_v<C, StartSession>) {
             if (!available || s.pendingPreset || s.subject.phase == PublicPhase::Invalid || c.activity == Activity::Idle)
                 return reject("请先结束当前操作或确认预设。");
-            if (c.activity == Activity::GrayField && (c.grayStep < 1 || c.grayStep > 3)) return reject("无效灰阶档位。");
+            if (c.activity == Activity::GrayField && (c.grayStep < 1 || c.grayStep > 3)) return reject("请选择 1 至 3 号灰阶档位。");
             if (c.activity == Activity::Recording && s.draftDirty)
-                return reject("请先保存未存乐谱，再开始新录制。");
+                return reject("请先保存当前乐谱草稿，再开始新录制。");
             s.activity = c.activity;
             ++s.sessionId;
             s.plan = {s.plan.version + 1, c.activity, s.config};
@@ -100,9 +100,9 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
             s.subject = c.subject;
         } else if constexpr (std::is_same_v<C, CastVote>) {
             if (s.activity != Activity::Formal || s.subject.phase != PublicPhase::AwaitResponse || s.voteSubmitted)
-                return reject("当前不能重复提交作答。");
+                return reject("本轮作答已提交，正在进入下一环节。");
             if (c.choice < 0 || c.choice > 1 || c.ratingA < 0 || c.ratingA > 7 || c.ratingB < 0 || c.ratingB > 7)
-                return reject("请选择有效答案。");
+                return reject("请先在选项中做出选择。");
             s.voteSubmitted = true;
             t.effect = Effect::Vote;
         } else if constexpr (std::is_same_v<C, SessionFinished>) {
@@ -118,27 +118,27 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
             if (s.fileOpen || s.discardPrompt || s.activity == Activity::Formal || s.activity == Activity::Recording ||
                 s.activity == Activity::Benchmark || s.activity == Activity::Playback || s.paused ||
                 s.subject.phase == PublicPhase::Invalid)
-                return reject("当前任务锁定了工作台显隐。");
+                return reject("当前测试期间工作台保持锁定。");
             s.visible = !s.visible;
         } else if constexpr (std::is_same_v<C, Navigate>) {
-            if (!available) return reject("任务进行中，不能切页。");
+            if (!available) return reject("当前任务进行中，结束后可切换页面。");
             s.visible = true;
             s.page = c.page;
             s.subject = {};
         } else if constexpr (std::is_same_v<C, ChooseFile>) {
-            if (!available) return reject("只能在空闲时打开文件框。");
+            if (!available) return reject("请在任务结束后打开文件对话框。");
             s.fileOpen = true;
             t.effect = Effect::File;
         } else if constexpr (std::is_same_v<C, FileClosed>) {
             s.fileOpen = false;
         } else if constexpr (std::is_same_v<C, SaveReport>) {
-            if (!available) return reject("只能在空闲时保存。");
+            if (!available) return reject("请在任务结束后保存报告。");
             t.effect = Effect::Save;
         } else if constexpr (std::is_same_v<C, EditSetting>) {
-            if (!available) return reject("当前设置已锁定。");
+            if (!available) return reject("当前任务进行中，参数已锁定。");
             s.config = c.config;
         } else if constexpr (std::is_same_v<C, ApplyPreset>) {
-            if (!available) return reject("任务进行中，不能应用预设。");
+            if (!available) return reject("请在任务结束后应用预设。");
             if (c.preset == Preset::ScoreCompare) {
                 // Comparing a score projects a result; it is not a configuration edit.
                 t.effect = Effect::ReviewScore;
@@ -146,12 +146,12 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
             }
             if (c.preset == Preset::Cadence300 && std::abs(s.config.outputHz - 540.0) > 1.0 && !c.confirmed) {
                 s.pendingPreset = c.preset;
-                t.reason = "当前并非 540 Hz：保留实际输出，确认后使用整比负控。";
+                t.reason = "当前显示器刷新率与 540 Hz 有差异，确认后将按实际刷新率应用预设。";
                 return;
             }
             if (c.preset == Preset::DarkSweep && !c.confirmed) {
                 s.pendingPreset = c.preset;
-                t.reason = "请确认光电传感器已就绪，再应用暗部预设。";
+                t.reason = "请确认光电传感器已就绪，再应用暗场测试光照。";
                 return;
             }
             s.pendingPreset.reset();
@@ -168,9 +168,9 @@ Transition Reduce(const SessionState& before, const LabCommand& command) {
             }
             t.effect = Effect::ApplyConfig;
         } else if constexpr (std::is_same_v<C, UndoPreset>) {
-            if (!available) return reject("任务进行中，不能撤销预设。");
+            if (!available) return reject("请在任务结束后撤销预设。");
             if (s.pendingPreset) { s.pendingPreset.reset(); return; }
-            if (!s.previousPreset) return reject("没有可撤销的预设。");
+            if (!s.previousPreset) return reject("当前已是初始预设状态。");
             if (s.config.practiceMode != s.previousPreset->config.practiceMode) ++s.practicePresetRevision;
             s.config = s.previousPreset->config;
             s.page = s.previousPreset->page;

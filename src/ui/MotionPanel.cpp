@@ -50,9 +50,9 @@ void CameraControls(ConsoleState& s, ConsoleActions& actions) {
         }
         if (dragging) s.targetSpeedDraft = draft;
         else s.targetSpeedDraft.reset();
-        ImGui::Checkbox("拟人不完美锁（仅被动正弦演示）", &lock.human);
-        ImGui::TextWrapped(lock.human ? "目标 X %.2f m · Yaw %.1f° · Pitch %.1f° · 固定眼位" :
-                           "目标 X %.2f m · Yaw %.1f° · Pitch %.1f° · 可用 WASD 看视差",
+        ImGui::Checkbox("拟人跟枪演示（模拟过冲与回正）", &lock.human);
+        ImGui::TextWrapped(lock.human ? "目标 X %.2f m · 水平 %.1f° · 俯仰 %.1f° · 固定站位" :
+                           "目标 X %.2f m · 水平 %.1f° · 俯仰 %.1f° · WASD 可平移",
                            lock.liveTargetX, lock.liveYawDeg, lock.livePitchDeg);
         ImGui::PopID();
         break;

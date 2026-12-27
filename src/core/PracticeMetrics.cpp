@@ -64,7 +64,7 @@ EpisodeMetrics ScoreEpisode(const PracticePlan& plan, const InputTimeline& input
         (plan.task.kind == PathKind::ReactiveADAD && input.packets.empty()));
     out.complete = input.duration >= plan.track.duration;
     out.commands = plan.commands; out.forcedCommands = plan.forcedCommands;
-    out.tGeo = plan.firstHead10; out.tSilhouette = plan.firstSilhouette; out.tCenter = plan.firstCenter;
+    out.tGeo = plan.firstHead10; out.tBodySilhouette = plan.firstBodySilhouette; out.tSilhouette = plan.firstSilhouette; out.tCenter = plan.firstCenter;
     const auto end = std::clamp(input.duration,TimeNs{0},plan.track.duration);
     const bool cover = plan.task.kind == PathKind::CoverPeek;
     if (out.tGeo && *out.tGeo <= end) {

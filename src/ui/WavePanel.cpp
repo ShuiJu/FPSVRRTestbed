@@ -68,9 +68,9 @@ void FpsControls(WaveformTabState& s, ConsoleActions& actions, WaveformEdits& ed
         if (EnumButtons(s.fluctuationMode, kFluctuationLabels, 4.5f)) actions.applyFluctuationMode = s.fluctuationMode;
         const auto& f = s.stats;
         if (s.fluctuationMode == core::FluctuationMode::Perfect) {
-            ImGui::TextWrapped("绝对恒定：每帧 %.3f ms · 1%% Low %.1f · 抖动 SD 0.000 ms", f.avgMs, f.low1P1Fps);
+            ImGui::TextWrapped("完全恒定：每帧 %.3f ms · 1%% Low %.1f · 波动 0.000 ms", f.avgMs, f.low1P1Fps);
         } else {
-            ImGui::TextWrapped("1%% Low %.1f · 1%% High %.1f FPS · 抖动 SD %.3f ms", f.low1P1Fps, f.high1Fps, f.stdDevMs);
+            ImGui::TextWrapped("1%% Low %.1f · 1%% High %.1f FPS · 波动标准差 %.3f ms", f.low1P1Fps, f.high1Fps, f.stdDevMs);
         }
         const auto& e = s.envelope;
         if (e.willCapHit) {
@@ -78,7 +78,7 @@ void FpsControls(WaveformTabState& s, ConsoleActions& actions, WaveformEdits& ed
                                100.0 * e.estimatedCapHitRatio);
             const double safeFps = core::ComputeNonCappingFps(s.fluctuationMode, e.displayHz);
             char label[96];
-            std::snprintf(label, sizeof(label), "降至不撞顶上限 (%.1f FPS)", safeFps);
+            std::snprintf(label, sizeof(label), "降至刷新率安全上限 (%.1f FPS)", safeFps);
             actions.clampToCeiling = AccentButton(label);
         }
     }
@@ -89,9 +89,13 @@ void DisplayControls(ConsoleState& s) {
     ImGui::TextUnformatted("显示同步");
     EnumButtons(s.latency.sync, kSyncShort, 4.0f);
     if (s.latency.sync == core::SyncMode::Fixed_VSyncOff_Tearing) {
-        char notice[256];
-        std::snprintf(notice, sizeof(notice), "高频重复提交缓存帧（>%.0f Hz），维持最高刷新率并产生真实撕裂。", s.latency.cap.refreshHz);
-        Notice(notice, kWarning);
+        if (s.latency.queue.keepAlive.mode != core::KeepAlive::Off) {
+            char notice[256];
+            std::snprintf(notice, sizeof(notice), "高刷保活已开启：高频重复提交缓存帧（>%.0f Hz），维持最高刷新率并产生真实撕裂。", s.latency.cap.refreshHz);
+            Notice(notice, kWarning);
+        } else {
+            Notice("允许撕裂会立即输出新画面；如需重复提交维持高刷，请在启动参数中开启保活。", kWarning);
+        }
     }
     LowLatencyControls(s.latency);
     ImGui::TextUnformatted("靶场照明");
@@ -122,7 +126,7 @@ void DisplayControls(ConsoleState& s) {
 
 void FrameMonitor(WaveformTabState& s) {
     const auto& f = s.stats;
-    ImGui::TextWrapped("平均 %.1f FPS · 1%% Low %.1f · 抖动 SD %.3f ms", f.avgFps, f.low1P1Fps, f.stdDevMs);
+    ImGui::TextWrapped("平均 %.1f FPS · 1%% Low %.1f · 波动标准差 %.3f ms", f.avgFps, f.low1P1Fps, f.stdDevMs);
     ButtonRow plots(6.5f, 2);
     if (plots.Button("实时帧时间", !s.showPreviewPlot)) s.showPreviewPlot = false;
     if (plots.Button("波形预览", s.showPreviewPlot)) s.showPreviewPlot = true;
@@ -171,12 +175,12 @@ void WaveDetails(WaveformTabState& s, ConsoleActions& actions) {
                            f.low1P1Fps, f.low1AverageFps, f.low1IntegralFps);
         Notice("P1 取慢端分位；均值取最慢 1% 帧的平均帧时间；积分按最慢帧累计至总时长的 1%。");
         ImGui::TextWrapped("P01 / P50 / P99  %.3f / %.3f / %.3f ms", f.p01Ms, f.medianMs, f.p99Ms);
-        ImGui::Text("ACF(1)  %.3f", f.acf1);
+        ImGui::Text("相邻帧相关性  %.3f", f.acf1);
     } else {
-        Notice("暂无可统计的波形样本");
+        Notice("请先选择内置样本或导入帧时间文件");
     }
-    Metric("功率谱相关系数 R", s.psdR, "");
-    if (ImGui::TreeNode("算法微调")) {
+    Metric("频谱相似度 R", s.psdR, "");
+    if (ImGui::TreeNode("高级参数")) {
         ImGui::BeginDisabled(s.rawReplay);
         auto& o = s.options;
         bool edited = NumberField("##minMs", "帧时间下限（ms）", o.minFrametimeMs,
@@ -187,18 +191,18 @@ void WaveDetails(WaveformTabState& s, ConsoleActions& actions) {
         constexpr const char* labels[] = {"关闭", "101 帧", "501 帧", "1001 帧"};
         int window = static_cast<int>(std::lower_bound(std::begin(windows), std::end(windows) - 1,
                                                        o.detrendWindow) - std::begin(windows));
-        Field("滑动中值去趋势窗口");
+        Field("趋势平滑窗口");
         if (ImGui::Combo("##detrend", &window, labels, IM_ARRAYSIZE(labels))) {
             o.detrendWindow = windows[window];
             edited = true;
         }
-        edited |= ImGui::Checkbox("慢端软限幅（P99）", &o.winsorizeUpper);
-        edited |= ImGui::Checkbox("快端软限幅（P01）", &o.winsorizeLower);
-        edited |= NumberField("##rho", "AR(1) 相关系数", o.ar1Rho, -0.99, 0.99);
-        edited |= CommitNumber("##seed", "AR(1) 随机种子", o.syntheticSeed, uint32_t{0},
+        edited |= ImGui::Checkbox("抑制极端长帧（P99）", &o.winsorizeUpper);
+        edited |= ImGui::Checkbox("抑制极端短帧（P01）", &o.winsorizeLower);
+        edited |= NumberField("##rho", "波动延续系数", o.ar1Rho, -0.99, 0.99);
+        edited |= CommitNumber("##seed", "随机种子", o.syntheticSeed, uint32_t{0},
                                (std::numeric_limits<uint32_t>::max)(), "%u");
         actions.profileChanged = edited;
-        actions.generateAr = ImGui::Button("生成 AR(1)", {-FLT_MIN, 0});
+        actions.generateAr = ImGui::Button("重新生成随机波动", {-FLT_MIN, 0});
         ImGui::EndDisabled();
         ImGui::TreePop();
     }
@@ -206,30 +210,29 @@ void WaveDetails(WaveformTabState& s, ConsoleActions& actions) {
 }
 
 void LoadControls(WaveformTabState& s, ConsoleActions& actions) {
-    if (s.rawReplay) Notice("原样回放使用 CPU 步调，不叠加负载或卡顿。");
+    if (s.rawReplay) Notice("当前按导入帧时间原样回放。");
     ImGui::BeginDisabled(s.rawReplay);
     ButtonRow load(6.5f, 2);
-    if (load.Button("CPU 步调", s.rawReplay || !s.gpuBound)) s.gpuBound = false;
-    if (load.Button("GPU 满载", !s.rawReplay && s.gpuBound)) s.gpuBound = true;
+    if (load.Button("CPU 限帧", s.rawReplay || !s.gpuBound)) s.gpuBound = false;
+    if (load.Button("显卡压载", !s.rawReplay && s.gpuBound)) s.gpuBound = true;
     ImGui::BeginDisabled(!s.gpuBound);
-    SliderWithInput("##gpuTargetSlider", "##gpuTargetInput", "目标 GPU 负载", s.gpuTargetMs,
+    SliderWithInput("##gpuTargetSlider", "##gpuTargetInput", "目标显卡负载", s.gpuTargetMs,
                     0.5, 12.0, "%.2f ms", "%.2f");
     ImGui::EndDisabled();
-    ImGui::Checkbox("偏航扇区平滑降帧（20°–65°）", &s.yawSector);
+    ImGui::Checkbox("转向特定角度时模拟掉帧（20°-65°）", &s.yawSector);
     ImGui::BeginDisabled(!s.yawSector);
-    SliderWithInput("##fpsDropSlider", "##fpsDropInput", "扇区 FPS 降幅比例", s.fpsDropRatio,
+    SliderWithInput("##fpsDropSlider", "##fpsDropInput", "掉帧幅度", s.fpsDropRatio,
                     0.0, 0.9, "%.2f", "%.2f");
     ImGui::EndDisabled();
-    ImGui::TextUnformatted("立即注入卡顿");
+    ImGui::TextUnformatted("手动触发卡顿");
     ButtonRow hitches(5.5f, 4);
     if (hitches.Button("12 ms")) actions.hitchMs = 12.0;
     if (hitches.Button("20 ms")) actions.hitchMs = 20.0;
     if (hitches.Button("33 ms")) actions.hitchMs = 33.0;
-    if (hitches.Button("3 帧微卡顿")) {
+    if (hitches.Button("3 帧×4 ms")) {
         actions.hitchMs = 4.0;
         actions.hitchFrames = 3;
     }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) ImGui::SetTooltip("连续 3 帧，每帧增加 4 ms。");
     ImGui::EndDisabled();
 }
 

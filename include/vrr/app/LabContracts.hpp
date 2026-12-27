@@ -22,8 +22,8 @@ enum class PracticeMode { Reactive, PeekAcquisition, PeekSimple, CausalDemo };
 struct PracticePreset { Preset id; unsigned version; const char* name; PracticeMode mode;
     const char* hardware; const char* metric; const char* restriction; };
 inline constexpr PracticePreset kPracticePresets[] = {
-    {Preset::PeekRT, 1, "PeekRT", PracticeMode::PeekAcquisition, "前台逐包输入", "分深度 RT / 首发", "仅代理时钟；不合并固定侧与随机侧"},
-    {Preset::Reactive, 1, "Reactive", PracticeMode::Reactive, "前台逐包输入", "On-Head / RMS / 恢复", "真人不叠加自动跟枪"},
+    {Preset::PeekRT, 1, "掩体拉枪练习", PracticeMode::PeekAcquisition, "人形靶从掩体后急停拉出", "反应时间 / 首发命中", "按距离与出现方向分组记录"},
+    {Preset::Reactive, 1, "急停变向追头", PracticeMode::Reactive, "人形靶随机左右急停变向", "锁头率 / 平均偏差 / 转向追回", "实时记录玩家手动跟枪表现"},
 };
 // Read-only evidence fixture; never a request to change a live chain.
 enum class QueueEvidenceFixture { None, SimulatedDeep };

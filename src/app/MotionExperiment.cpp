@@ -34,7 +34,7 @@ const char* SyncConditionLabel(core::SyncMode mode) {
     case core::SyncMode::Fixed_VSyncOn: return "固定刷新 + VSync";
     case core::SyncMode::Fixed_FastSync_Sim: return "固定刷新 / Fast Sync（模拟）";
     }
-    return "未知同步模式";
+    return "默认同步模式";
 }
 
 const char* SyncModeToken(core::SyncMode mode) {
@@ -205,9 +205,9 @@ void MotionExperiment::UpdateLockPlan(TargetLockState& state, bool entering) {
                                                core::DemoBakeDuration(), params);
             }
             targetAnimTimeSec_ = 0;
-            state.status = "HumanLockV1：固定眼位。60 秒结束时将从头循环。";
+            state.status = "拟人跟枪演示：固定眼位，每 60 秒自动循环。";
         } else {
-            if (!entering && lockPlan_.curve) state.status = "已解除拟人锁，当前为完美锁定。";
+            if (!entering && lockPlan_.curve) state.status = "已切换为完美锁定。";
             // Preserve the visible phase when switching speed or entering perfect lock.
             const auto epoch = deterministicSceneTime_ ? 0 : core::ToTimeNs(targetAnimTimeSec_);
             lockPlan_ = core::MakeLockPlan(core::LegacySine(lockTarget_, targetSpeedScale_, epoch), style, pair, 0, params);
@@ -217,7 +217,7 @@ void MotionExperiment::UpdateLockPlan(TargetLockState& state, bool entering) {
         state.human = false;
         state.enabled = false;
         targetLockEnabled_ = false;
-        state.status = std::string("拟人锁计划不可用，已解除：") + ex.what();
+        state.status = std::string("拟人跟枪计划初始化出错，已切回常规模式：") + ex.what();
     }
 }
 
@@ -311,7 +311,7 @@ void MotionExperiment::StopFlick(MotionState& state) {
         scoreCamera_ = {};
         state.flick.status = hadFlick ? "已停止并复位初始视角。" : "已复位至初始视角。";
     } else {
-        state.flick.status = hadFlick ? "已停止一次定位。" : "当前处于移动靶视角锁定，未重置视角。";
+        state.flick.status = hadFlick ? "已停止一次定位。" : "当前处于移动靶锁定状态，保持当前视角。";
     }
 }
 
@@ -359,7 +359,7 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
             blind.testConditionLabel = lastBlindMeta_.testConditionLabel;
             blind.referenceConditionLabel = lastBlindMeta_.referenceConditionLabel;
             activePreset_.reset();
-            blind.status = "试验已中止并封存，缺失原因已保留。";
+            blind.status = "盲测已停止并封存记录。";
             ClearVote(blind);
         } else if (AwaitsVote() && actions.voteBlind &&
                    blind_.SubmitResponse(blind.choice, blind.ratingA, blind.ratingB)) {
@@ -371,7 +371,7 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
                     blind_.Abort(core::MissingReason::DeviceError);
                     blind.result = blind_.Analyze();
                     activePreset_.reset();
-                    blind.status = std::string("拟人锁计划不可用，已中止盲测：") + ex.what();
+                    blind.status = std::string("拟人跟枪计划初始化出错，盲测已停止：") + ex.what();
                 }
                 blindTickSec_ = nowSec;
             } else {
@@ -397,7 +397,7 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
     const bool releasedHuman = state.targetLock.human && incompatible;
     if (releasedHuman) {
         state.targetLock.human = false;
-        state.targetLock.status = "已解除拟人锁：当前任务不支持被动拟人刺激。";
+        state.targetLock.status = "已切出拟人跟枪演示，进入当前任务模式。";
         if (actions.triggerFlick || actions.playScore || actions.recordScore) state.targetLock.enabled = false;
     }
     if (actions.startBlind) {
@@ -410,7 +410,7 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
             blind.fpsTest = std::clamp(blind.fpsTest, 30.0, 1000.0);
             blind.fpsRef = std::clamp(blind.fpsRef, 30.0, 1000.0);
             if (std::abs(blind.fpsTest - blind.fpsRef) < 1.0) {
-                blind.status = "测试帧率与对照帧率需不同，请调整后再开始。";
+                blind.status = "请为测试组与对照组设置两个有差异的帧率。";
                 return;
             }
         }
@@ -479,10 +479,10 @@ void MotionExperiment::Apply(MotionState& state, const MotionActions& actions, d
         catch (const std::invalid_argument& ex) {
             blind_ = {};
             activePreset_.reset();
-            blind.status = std::string("拟人锁计划不可用，无法开始：") + ex.what();
+            blind.status = std::string("拟人跟枪计划初始化出错，请调整设置：") + ex.what();
             return;
         }
-        blind.status = releasedHuman ? "已解除拟人锁：此任务不兼容。盲测进行中。" : "盲测进行中。";
+        blind.status = releasedHuman ? "已切出拟人跟枪演示，盲测进行中。" : "盲测进行中。";
         ClearVote(blind);
         lastBlindMeta_ = {};
         lastBlindMeta_.protocol = blind.protocol;
@@ -586,7 +586,7 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
         recordConfigHz_ = state.configuredHz;
         state.recording = true;
         state.freeAim = true;
-        state.status = "等待 PacketQpc 开始边界；Esc 结束录制，保留草稿。";
+        state.status = "高精度鼠标输入准备就绪，按 Esc 结束录制并保留草稿。";
     } else if (actions.stopScore) {
         if (boundPlaying_) state.freeAim = resumeFreeAim_;
         else freeCamera_ = {};
@@ -607,9 +607,9 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
         ResolveReportPath(reportRoot_,DecodeReportUtf8(state.path.data())) : std::nullopt;
     if (actions.loadScore) {
         core::ScoreDocument loaded;
-        std::string error = "无效路径。";
+        std::string error = "请填写有效路径。";
         if (!path || !core::LoadScoreDocument(NativeReportPath(*path),loaded,error)) {
-            state.status = "乐谱载入失败：" + error;
+            state.status = "乐谱载入出错：" + error;
         } else {
             ResetScorePlayback();
             if (loaded.version == 1) SelectScore(std::move(loaded.legacy));
@@ -620,11 +620,11 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
     }
     if (actions.bindLegacy && !bound_ && !state.recording) {
         const auto& meta = selectedScore_.meta;
-        constexpr std::string_view suffix = " · 手动配准（帧聚合）";
+        constexpr std::string_view suffix = " · 视角已绑定";
         if (meta.name.size() > 4096 - suffix.size() || !std::isfinite(meta.sensitivity) || meta.sensitivity <= 0 ||
             !std::isfinite(meta.mYaw) || meta.mYaw <= 0 || !std::isfinite(meta.pollingHz) || meta.pollingHz < 0 ||
             !std::isfinite(meta.sensitivity * meta.mYaw * INT32_MAX * static_cast<double>(core::kMaxScoreRecords))) {
-            state.status = "配准失败：旧谱名称或鼠标元数据无效。";
+            state.status = "绑定失败：旧谱名称或鼠标参数有误。";
             return;
         }
         uint64_t prevTick = 0;
@@ -634,14 +634,14 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
             packetCount += sample.wasdMask == prevWasd ? 1u : 2u;
             if (sample.wasdMask > 15 || sample.timestampUs < prevTick || sample.timestampUs > INT64_MAX ||
                 packetCount > core::kMaxScoreRecords) {
-                state.status = "配准失败：旧谱按键、时间或包数无效。";
+                state.status = "绑定失败：旧谱按键、时间或包数有误。";
                 return;
             }
             prevTick = sample.timestampUs;
             prevWasd = sample.wasdMask;
         }
         if (selectedScore_.samples.size() >= core::kMaxScoreRecords) {
-            state.status = "配准失败：旧谱帧数超过上限。";
+            state.status = "绑定失败：旧版乐谱帧数超过上限。";
             return;
         }
         core::ScoreDocument d;
@@ -674,16 +674,16 @@ void MotionExperiment::ApplyScore(MotionState& console, const MotionActions& act
         }
         d.durationTicks = d.cuts.back().cutTick;
         ResetScorePlayback(); bound_ = std::move(d); DescribeScore(state);
-        state.status = "已手动配准到当前相机与靶时钟；请另存副本。不得用于正式同步。";
+        state.status = "已绑定到当前视角与移动靶，请另存为新版乐谱。";
     }
     if (actions.saveScore) {
-        std::string error = "无效路径。";
-        if (!bound_) state.status = "v1 为只读，请显式配准到新副本，或开始逐包录制。";
+        std::string error = "请填写有效路径。";
+        if (!bound_) state.status = "请先绑定为新版乐谱，或开始高精度录制。";
         else if (path && SaveReportScore(*path,*bound_,scoreSource_,state.overwrite,error)) {
             state.status = "乐谱已保存。";
             state.draftDirty = false;
         }
-        else state.status = "乐谱保存失败：" + error;
+        else state.status = "乐谱保存出错：" + error;
         state.overwrite = false;
     }
     if (actions.playScore && !state.recording) StartScore(state, nowSec);
@@ -705,11 +705,11 @@ void MotionExperiment::SelectScore(core::InputScoreData score) {
 void MotionExperiment::StartScore(ScoreTabState& state, double nowSec) {
     ResetScorePlayback();
     if (bound_) {
-        if (!core::CanReplay(*bound_)) { state.status = "此谱当前仅支持检查元数据。"; return; }
+        if (!core::CanReplay(*bound_)) { state.status = "当前乐谱仅含参数记录，请载入含轨迹的乐谱。"; return; }
         resumeFreeAim_ = freeAim_;
         boundReplay_.Reset(*bound_);
         boundSample_ = boundReplay_.AtCut(*bound_,0);
-        if (!boundSample_.evaluable) { state.status = "此谱不能求值。"; return; }
+        if (!boundSample_.evaluable) { state.status = "请载入包含完整轨迹的乐谱再回放。"; return; }
         boundPlaying_ = true;
     } else {
         scorePlayer_.Trigger();
@@ -732,12 +732,12 @@ void MotionExperiment::DescribeScore(ScoreTabState& state) {
     state.bound = bound_.has_value();
     state.canPlay = !bound_ || core::CanReplay(*bound_);
     if (!bound_) {
-        state.scoreKind = "v1 · 帧聚合 / 未绑定 / 初姿未知";
+        state.scoreKind = "v1 旧版乐谱";
         state.rate = {};
         return;
     }
-    state.scoreKind = state.canPlay ? "v2 · 场景绑定" : "v2 · 仅元数据（求值器未实现）";
-    if (bound_->meta.quality != core::PerPacket || bound_->meta.dropped) state.scoreKind += " · 非正式同步";
+    state.scoreKind = state.canPlay ? "场景绑定乐谱" : "仅参数乐谱";
+    if (bound_->meta.quality != core::PerPacket || bound_->meta.dropped) state.scoreKind += " · 常规精度";
     state.rate = core::EstimateRate(bound_->packets,bound_->qpcHz);
     state.rate.configuredHz = bound_->meta.configuredHz;
     state.rate.dropped = bound_->meta.dropped;
@@ -754,7 +754,7 @@ void MotionExperiment::StopRecordingOnFocusLoss(ScoreTabState& state) {
 
 void MotionExperiment::FinishRecording(ScoreTabState& state) {
     state.recording = false;
-    if (!recording_) { state.status = "未收到录制开始边界；保留原乐谱。"; return; }
+    if (!recording_) { state.status = "录制已取消，保留原乐谱。"; return; }
     ResetScorePlayback();
     auto& d = *recording_;
     d.durationTicks = d.cuts.back().cutTick;
@@ -764,7 +764,7 @@ void MotionExperiment::FinishRecording(ScoreTabState& state) {
     DescribeScore(state);
     bound_->meta.observedHz = state.rate.observedPacketHz;
     bound_->meta.activeHz = state.rate.activeReportHz;
-    state.status = "录制结束：" + std::to_string(count) + " 包；" + state.scoreKind;
+    state.status = "录制完成，共记录 " + std::to_string(count) + " 条鼠标事件。";
 }
 
 void MotionExperiment::ReadPackets(MotionState& state, const core::PacketBatch& b, uint64_t hz, bool controlled) {
@@ -862,7 +862,7 @@ void MotionExperiment::ReadPackets(MotionState& state, const core::PacketBatch& 
         recording_.emplace(); auto& d = *recording_;
         d.originQpc = b.cut; d.qpcHz = hz; recordDropped_ = b.dropped;
         d.meta.dpi = static_cast<uint32_t>(score.dpi); d.meta.sensitivity = score.sensitivity;
-        d.meta.configuredHz = recordConfigHz_; d.meta.name = "PacketQpc 录制";
+        d.meta.configuredHz = recordConfigHz_; d.meta.name = "高精度鼠标录制";
         d.scene.track = core::LegacySine(lockTarget_,targetSpeedScale_,core::ToTimeNs(lastSceneTimeSec_));
         d.scene.targetId = static_cast<uint32_t>(lockTarget_);
         d.scene.faction = static_cast<uint32_t>(state.projection.targetFaction);
@@ -875,7 +875,7 @@ void MotionExperiment::ReadPackets(MotionState& state, const core::PacketBatch& 
         d.plan.lighting = state.lighting;
         recordingTrack_ = core::Compile(d.scene.track,{},0);
         packetPose_ = atCut; packetTick_ = b.cut;
-        score.status = "PacketQpc 录制中；Esc 停止。";
+        score.status = "高精度鼠标录制中，按 Esc 停止。";
     } else if (recording_) {
         auto& d = *recording_;
         const int64_t tick = b.cut - d.originQpc;
@@ -893,7 +893,7 @@ void MotionExperiment::PreviewScore(ScoreTabState& state, core::ScoreDocument do
     else bound_ = std::move(doc);
     DescribeScore(state);
     if (!bound_ && state.fixture) {
-        state.status = "静态预览，未启动回放。";
+        state.status = "静态预览已就绪。";
         return;
     }
     StartScore(state,0.0);
@@ -901,7 +901,7 @@ void MotionExperiment::PreviewScore(ScoreTabState& state, core::ScoreDocument do
         boundPreview_ = true;
         boundSample_ = boundReplay_.At(*bound_,t,core::ReplayClock::OriginalCuts);
     }
-    if (state.fixture) state.status = "静态预览，未启动回放。";
+    if (state.fixture) state.status = "静态预览已就绪。";
 }
 
 void MotionExperiment::ReadInput(ScoreTabState& state, double nowSec, const RawInputSnapshot& input,
@@ -961,7 +961,7 @@ void MotionExperiment::Advance(MotionState& state, double nowSec, std::optional<
     if (targetLockEnabled_ && !activePreset_ && state.targetLock.enabled) UpdateLockPlan(state.targetLock);
     if (!targetLockEnabled_ && state.targetLock.human && IsScorePlaying()) {
         state.targetLock.human = false;
-        state.targetLock.status = "已解除拟人锁：乐谱回放不支持被动拟人刺激。";
+        state.targetLock.status = "已切出拟人跟枪演示，进入乐谱回放。";
     }
 
     const auto playback = scorePlayer_.GetState();
@@ -980,7 +980,7 @@ void MotionExperiment::Advance(MotionState& state, double nowSec, std::optional<
                 demoElapsedSec_ = std::fmod(demoElapsedSec_, period);
                 // Rounding may reach duration half a nanosecond before the double clock does.
                 if (DemoElapsed(nowSec) >= lockPlan_.curve->duration) demoElapsedSec_ = 0;
-                state.targetLock.status = "拟人锁已从头循环；每轮 60 秒（固定眼位）。";
+                state.targetLock.status = "拟人跟枪已从头循环，每轮 60 秒（固定眼位）。";
             }
             targetAnimTimeSec_ = SceneTime(nowSec);
         }
@@ -1016,13 +1016,13 @@ void MotionExperiment::AdvanceScore(ScoreTabState& state, double nowSec) {
         if (!boundEpoch_) {
             boundEpoch_ = nowSec;
             boundSample_ = boundReplay_.AtCut(*bound_,0);
-            state.status = "v2 同步回放中；Esc 退出。";
+            state.status = "正在同步回放，按 Esc 退出。";
             return;
         }
         const auto elapsed = core::ToTimeNs(nowSec - *boundEpoch_);
         boundSample_ = boundReplay_.At(*bound_,elapsed,state.originalCuts ? core::ReplayClock::OriginalCuts : core::ReplayClock::EventTime);
         const auto end = state.originalCuts ? bound_->cuts.back().sceneElapsedNs : core::TickToNs(bound_->durationTicks,bound_->qpcHz);
-        state.status = elapsed >= end ? "回放完成；停留在末帧，Esc 退出。" : "v2 同步回放中；Esc 退出。";
+        state.status = elapsed >= end ? "回放完成，按 Esc 返回。" : "正在同步回放，按 Esc 退出。";
         return;
     }
     const PlaybackState before = scorePlayer_.GetState();

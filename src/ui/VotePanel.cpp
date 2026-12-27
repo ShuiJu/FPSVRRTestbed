@@ -6,7 +6,7 @@ namespace vrr::ui::detail {
 namespace {
 
 void Rating(const char* id, const char* label, int& value) {
-    const char* const names[] = {"0 · 未作答", "1", "2", "3", "4", "5", "6", "7"};
+    const char* const names[] = {"跳过评分", "1", "2", "3", "4", "5", "6", "7"};
     value = std::clamp(value, 0, 7);
     Field(label);
     ImGui::Combo(id, &value, names, IM_ARRAYSIZE(names));
@@ -41,7 +41,7 @@ void VoteModal(Ballot s, ConsoleActions& actions, ImVec2 display, bool newRound)
             if (choices.Button(abx ? "X 与 B 相同" : "B 更流畅", s.choice == 1)) s.choice = 1;
         }
         Section("可选流畅度评分");
-        Notice("1 最低，7 最高；0 表示未作答，不影响提交选择。");
+        Notice("1 分最低，7 分最高，评分为选填项。");
         Rating("##ratingA", "A 段评分", s.ratingA);
         Rating("##ratingB", "B 段评分", s.ratingB);
         ImGui::Spacing();
@@ -49,7 +49,7 @@ void VoteModal(Ballot s, ConsoleActions& actions, ImVec2 display, bool newRound)
         ImGui::BeginDisabled(s.choice != 0 && s.choice != 1);
         actions.voteBlind = controls.Button("提交作答");
         ImGui::EndDisabled();
-        actions.abortBlind = controls.Button("中止试验");
+        actions.abortBlind = controls.Button("结束测试");
         if (actions.voteBlind || actions.abortBlind) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }

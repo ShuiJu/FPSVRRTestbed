@@ -48,7 +48,7 @@ struct EpisodeMetrics {
     double depth = 0;
     bool valid = false, complete = false, catchTrial = false, simpleRt = false;
     int side = 0;
-    std::optional<TimeNs> tSilhouette, tCenter, tGeo, tSample, tPresent, tVisible, tDown;
+    std::optional<TimeNs> tBodySilhouette, tSilhouette, tCenter, tGeo, tSample, tPresent, tVisible, tDown;
     std::optional<TimeNs> rtFromSample, rtFromPresent, timeToKill, lockHead;
     bool prepressSample = false, prepressPresent = false;
     bool prepress = false, falseAlarm = false, firstShotHit = false, rightCensored = false;
