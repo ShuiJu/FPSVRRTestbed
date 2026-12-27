@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VRR 靶场</string>
+    <string name="console_show">控制台</string>
+    <string name="console_hide">隐藏控制台</string>
+    <string name="frame_rate">帧率</string>
+    <string name="display_status">%1$d × %2$d　最高 %3$s　屏幕 %4$s</string>
+    <string name="frame_status">目标 %1$s 帧/秒　实测 %2$s 帧/秒</string>
+    <string name="view_status">垂直视角 %1$.1f°　水平视角 %2$.1f°</string>
+</resources>
